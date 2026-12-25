@@ -25,6 +25,10 @@ pub struct Agents {
     priv feed_pos: Vec<u32>
     priv feed_tail: Vec<u32>
     priv gr: Graph
+    /// The shared prefix, kept for the repetition penalty.
+    priv prefix: Vec<u32>
+    /// One sampler per agent, or none for greedy decoding.
+    priv samplers: Vec<Sampler>
 }
 
 /// Tail capacity T: the longest suffix plus `max_tokens`, rounded up to a multiple of 64.
@@ -79,6 +83,23 @@ pub fn Agents.open(g: Gpu, m: Model, prefix_ids: [u32], suffixes: Vec<Vec<u32>>,
         feed_pos: zeros.clone(),
         feed_tail: zeros,
         gr: gr,
+        prefix: prefix_ids.to_vec(),
+        samplers: [],
+    }
+}
+
+/// Samples instead of taking the argmax. Agent `a` uses seed `p.seed + a`, and its sampler has
+/// already seen the prefix and its suffix. Plain greedy parameters keep the GPU argmax path.
+pub fn Agents.set_sampling(mut ag: Agents, p: SampleParams) {
+    ag.samplers.clear()
+    if p.is_plain_greedy() { return }
+    for a in 0u64..ag.n_agents.to_u64() {
+        let q = p
+        q.seed = p.seed.wrapping_add(a)
+        let s = Sampler.new(q)
+        for t in ag.prefix { s.accept(t) }
+        for t in ag.suffixes[a] { s.accept(t) }
+        ag.samplers.push(s)
     }
 }
 
@@ -112,6 +133,12 @@ pub fn Agents.step(mut ag: Agents) -> Vec<bool> needs { GpuSys } fails { GpuErro
         // Outputs before the last suffix token are still reading the suffix.
         if s + 1 < ag.suffixes[a].len().to_u32() { continue }
         let t = out[a]
+        if !ag.samplers.is_empty() {
+            let row = ag.gr.logits_row(a.to_u32())?
+            if ag.ignore_eos { for e in ag.gr.eog { row[e.to_u64()] = -std.f32.MAX } }
+            t = ag.samplers[a].sample(mut row)
+            ag.samplers[a].accept(t)
+        }
         if !ag.ignore_eos && is_eog(t) {
             ag.done[a] = true
             continue

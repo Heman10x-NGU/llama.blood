@@ -1,4 +1,4 @@
 Workspace {
-    members: ["src", "gate0"]
+    members: ["src", "gate0", "gate1"]
     toolchain: "0.0.22"
 }

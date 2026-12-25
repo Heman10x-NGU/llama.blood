@@ -1,0 +1,159 @@
+/// Chat prompts in the three template styles we know. The prompt is built piece by piece:
+/// markers go in through `special_id`, and all plain text between two markers goes in through
+/// one `encode_text` call, as llama.cpp tokenizes the rendered template. A user who types
+/// `<|eot_id|>` therefore sends plain characters and cannot end the turn or fake a system message.
+namespace bcpp
+
+@derive(Copy, Eq)
+pub enum ChatStyle {
+    Llama3
+    ChatMl
+    Gemma
+}
+
+@derive(Copy, Eq)
+pub enum ChatRole {
+    System
+    User
+    Assistant
+}
+
+pub struct ChatMsg {
+    pub role: ChatRole
+    pub text: str
+}
+
+/// What `--chat-template` accepts.
+pub const CHAT_TEMPLATE_NAMES: str = "llama3|chatml|gemma"
+
+/// Picks a style from the text of `tokenizer.chat_template`.
+pub fn chat_style(template: str) -> Option<ChatStyle> {
+    if template.contains("<|start_header_id|>") { return .Some(ChatStyle.Llama3) }
+    if template.contains("<|im_start|>") { return .Some(ChatStyle.ChatMl) }
+    if template.contains("<start_of_turn>") { return .Some(ChatStyle.Gemma) }
+    .None
+}
+
+/// The style for a `--chat-template` name.
+pub fn chat_style_named(name: str) -> Option<ChatStyle> {
+    if name == "llama3" { return .Some(ChatStyle.Llama3) }
+    if name == "chatml" { return .Some(ChatStyle.ChatMl) }
+    if name == "gemma" { return .Some(ChatStyle.Gemma) }
+    .None
+}
+
+/// The style of the model whose GGUF header is `head`: `name` when given, else the detected one.
+pub fn chat_style_for(head: [u8], name: str) -> ChatStyle fails { GpuError } {
+    if name != "" {
+        let .Some(s) = chat_style_named(name) else { fail GpuError { message: "unknown chat template $name, use --chat-template $CHAT_TEMPLATE_NAMES" } }
+        return s
+    }
+    let template = gguf.get_str(head, "tokenizer.chat_template") ?? ""
+    let .Some(s) = chat_style(template) else {
+        fail GpuError { message: "cannot tell the chat template of this model, use --chat-template $CHAT_TEMPLATE_NAMES" }
+    }
+    s
+}
+
+priv fn role_name(r: ChatRole) -> str {
+    match r {
+        .System => "system",
+        .User => "user",
+        .Assistant => "assistant",
+    }
+}
+
+/// Plain text waiting to be encoded, and the tokens so far.
+priv struct ChatBuf {
+    ids: Vec<u32>
+    plain: str
+}
+
+priv fn ChatBuf.flush(mut b: ChatBuf, tok: Tokenizer) {
+    if b.plain.is_empty() { return }
+    for id in tok.encode_text(b.plain) { b.ids.push(id) }
+    b.plain = ""
+}
+
+priv fn ChatBuf.mark(mut b: ChatBuf, tok: Tokenizer, name: str) fails { GpuError } {
+    let .Some(id) = tok.special_id(name) else { fail GpuError { message: "this vocabulary has no special token $name" } }
+    b.flush(tok)
+    b.ids.push(id)
+}
+
+priv fn ChatBuf.text(mut b: ChatBuf, s: str) { b.plain.push(s) }
+
+/// Prompt tokens for `msgs`, ending where the assistant starts to write.
+pub fn chat_encode(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg]) -> Vec<u32> fails { GpuError } {
+    let b = ChatBuf { ids: [], plain: "" }
+    match style {
+        .Llama3 => {
+            b.ids.push(tok.bos)
+            // The system block is always there, with a fixed date so the same input gives the same tokens.
+            let start: u64 = 0
+            let sys: str = ""
+            if msgs.len() > 0 && msgs[0].role == ChatRole.System {
+                sys = msgs[0].text.trim()
+                start = 1
+            }
+            b.mark(tok, "<|start_header_id|>")?
+            b.text("system")
+            b.mark(tok, "<|end_header_id|>")?
+            b.text("\n\nCutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n")
+            b.text(sys)
+            b.mark(tok, "<|eot_id|>")?
+            for i in start..msgs.len() {
+                b.mark(tok, "<|start_header_id|>")?
+                b.text(role_name(msgs[i].role))
+                b.mark(tok, "<|end_header_id|>")?
+                b.text("\n\n")
+                b.text(msgs[i].text.trim())
+                b.mark(tok, "<|eot_id|>")?
+            }
+            b.mark(tok, "<|start_header_id|>")?
+            b.text("assistant")
+            b.mark(tok, "<|end_header_id|>")?
+            b.text("\n\n")
+        }
+        .ChatMl => {
+            for i in 0u64..msgs.len() {
+                b.mark(tok, "<|im_start|>")?
+                b.text(role_name(msgs[i].role))
+                b.text("\n")
+                b.text(msgs[i].text)
+                b.mark(tok, "<|im_end|>")?
+                b.text("\n")
+            }
+            b.mark(tok, "<|im_start|>")?
+            b.text("assistant\n")
+        }
+        .Gemma => {
+            b.ids.push(tok.bos)
+            // No system role: the system text goes before the first user text.
+            let sys: str = ""
+            for i in 0u64..msgs.len() {
+                let r = msgs[i].role
+                if r == ChatRole.System {
+                    sys.push(msgs[i].text.trim())
+                    continue
+                }
+                let who = if r == ChatRole.Assistant { "model" } else { "user" }
+                b.mark(tok, "<start_of_turn>")?
+                b.text(who)
+                b.text("\n")
+                if !sys.is_empty() && r != ChatRole.Assistant {
+                    b.text(sys)
+                    b.text("\n\n")
+                    sys = ""
+                }
+                b.text(msgs[i].text.trim())
+                b.mark(tok, "<end_of_turn>")?
+                b.text("\n")
+            }
+            b.mark(tok, "<start_of_turn>")?
+            b.text("model\n")
+        }
+    }
+    b.flush(tok)
+    b.ids
+}

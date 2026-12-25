@@ -75,3 +75,41 @@ test "decode_step rejects an empty tail" {
         assert r != "none"
     }
 }
+
+test "logits_row agrees with the decode argmax" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        let ids = france()
+        let gr = Graph.open(g, m, 5, 2, 1)?
+        gr.prefill(ids[0..5])?
+        let t = gr.decode_step([ids[5]], [5u32], [1u32], 1)?
+        let row = gr.logits_row(0)?
+        assert row.len() == 128256 && all_finite(row)
+        let s = Sampler.new(SampleParams.greedy())
+        assert s.sample(mut row) == t[0] && t[0] == 12366
+        let bad = try { let _x = gr.logits_row(1)?; "none" } catch { GpuError { message } => message }
+        assert bad != "none"
+    }
+}
+
+test "a one-token prompt decodes with an empty prefill" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        let bos: Vec<u32> = [128000u32]
+        let a = greedy(g, m, bos, 6)?
+        let b = greedy(g, m, bos, 6)?
+        assert a.len() == 6 && a == b
+        // Sampling on the same graph reads finite logits.
+        let gr = Graph.open(g, m, 0, 2, 1)?
+        gr.prefill(bos[0..0])?
+        assert gr.prefix_len == 0
+        let _t = gr.decode_step([128000u32], [0u32], [1u32], 1)?
+        let row = gr.logits_row(0)?
+        assert all_finite(row)
+        let s = Sampler.new(SampleParams { temperature: 0.8f32, top_k: 40, top_p: 0.95f32, min_p: 0.05f32, repeat_penalty: 1.0f32, repeat_last_n: 64, seed: 1 })
+        let tok = s.sample(mut row)
+        assert tok < 128256
+    }
+}

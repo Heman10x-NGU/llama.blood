@@ -8,6 +8,7 @@ target/
 *.metallib
 blood_cpp
 gate0_*
+gate1_*
 
 # Large model weights & third-party baseline binaries
 models/

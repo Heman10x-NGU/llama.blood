@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Run from the repo root: bash tests/verify_v2.sh pr1
+# Every stage first runs the frozen `bash tests/verify.sh m5`, then the zero-network seal check,
+# then its own checks. Raw output goes to verify-output/. The last line is PASS or FAIL.
+# Run one stage at a time: two GPU jobs at once distort the speed numbers.
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 1
+export PATH="$HOME/.blood/bin:$PATH"
+M1=models/l32-1b-q4_0.gguf
+M3=models/l32-3b-q4_0.gguf
+run() { printf '\n$ %s\n' "$*"; "$@" || { echo "FAILED: $*"; exit 1; }; }
+py() { run bash tests/py.sh "$@"; }
+
+base() {
+  # Old binaries go first, so a failed build cannot leave a stale one behind.
+  run rm -f blood_cpp gate0_run gate1_run
+  run bash tests/verify.sh m5
+  run bash tests/check_seal.sh
+  run blood build gate1.main --release -o gate1_run
+}
+pr1() {
+  base
+  py tests/check_sampler.py "$M1"
+  py tests/check_chat.py "$M1"
+  py tests/check_parity_v2.py "$M1" --bos 128000
+  py tests/check_generate.py "$M1" "$M3"
+}
+
+stage="${1:-}"
+case "$stage" in pr1) ;; *) echo "usage: bash tests/verify_v2.sh pr1"; exit 2 ;; esac
+mkdir -p verify-output
+log="verify-output/v2-$stage-$(date -u +%Y%m%dT%H%M%SZ).log"
+( "$stage" ) 2>&1 | tee "$log"
+if [ "${PIPESTATUS[0]}" -eq 0 ]; then echo PASS | tee -a "$log"; else echo FAIL | tee -a "$log"; exit 1; fi

@@ -59,6 +59,8 @@ pub struct Graph {
     priv argmax: Buf
     /// Reused host bytes for the small input buffers.
     priv io: Vec<u8>
+    /// Tokens that `ignore_eos` bans.
+    priv eog: Vec<u32>
 }
 
 /// What `Graph.debug_forward` returns for `tokens` of length `n`.
@@ -165,6 +167,7 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
         tail_len: g.buffer(r * 4)?,
         argmax: g.buffer(r * 4)?,
         io: [],
+        eog: [128001u32, 128008, 128009],
     }
     g.resident([gr.w, gr.inv_freq, gr.shared_k, gr.shared_v, gr.tail_k, gr.tail_v, gr.x, gr.xn, gr.q, gr.qr,
         gr.k, gr.v, gr.att, gr.o, gr.gate, gr.up, gr.act, gr.logits, gr.part_o, gr.part_ms,
@@ -413,13 +416,13 @@ pub fn Graph.decode_step_ex(mut gr: Graph, tokens: [u32], positions: [u32], tail
     if !ignore_eos { return out }
     let nv = gr.config.n_vocab.to_u64()
     for a in 0u64..out.len() {
-        if is_eog(out[a]) {
+        if gr.eog.contains(out[a]) {
             let row = read_f32(gr.logits, a * nv * 4, nv)?
             let best: u32 = 0
             let best_v = std.f32.from_bits(0xFF800000u32)
             for t in 0u64..nv {
                 let id = t.to_u32()
-                if !is_eog(id) && row[t] > best_v {
+                if !gr.eog.contains(id) && row[t] > best_v {
                     best = id
                     best_v = row[t]
                 }
@@ -428,6 +431,16 @@ pub fn Graph.decode_step_ex(mut gr: Graph, tokens: [u32], positions: [u32], tail
         }
     }
     out
+}
+
+/// Tokens that `ignore_eos` bans. Starts as the three Llama 3 IDs.
+pub fn Graph.set_eog(mut gr: Graph, ids: Vec<u32>) { gr.eog = ids.clone() }
+
+/// Logits of row `a` after the last decode step.
+pub fn Graph.logits_row(gr: Graph, a: u32) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    if a >= gr.rows { fail GpuError { message: "logits_row: row $a is outside 0 to ${gr.rows - 1}" } }
+    let nv = gr.config.n_vocab.to_u64()
+    read_f32(gr.logits, a.to_u64() * nv * 4, nv)?
 }
 
 /// Diagnostic for `gate0_run model`: prefill `tokens[0..n-1]`, run the last token through the
