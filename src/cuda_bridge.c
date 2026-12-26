@@ -32,6 +32,16 @@ typedef struct CUmod_st *CUmodule;
 typedef struct CUfunc_st *CUfunction;
 typedef struct CUstream_st *CUstream;
 typedef struct CUevent_st *CUevent;
+typedef struct CUgraph_st *CUgraph;
+typedef struct CUgraphNode_st *CUgraphNode;
+typedef struct CUgraphExec_st *CUgraphExec;
+typedef struct { // CUDA_KERNEL_NODE_PARAMS_v2
+    CUfunction fn;
+    unsigned gx, gy, gz, tx, ty, tz, shared_bytes;
+    void **args, **extra;
+    void *kern;
+    CUcontext ctx;
+} bc_node_params;
 enum { CU_FUNC_MAX_THREADS = 0, CU_FUNC_SHARED_BYTES = 1 };
 
 #define BC_CUDA_API(X)                                                                              \
@@ -65,7 +75,14 @@ enum { CU_FUNC_MAX_THREADS = 0, CU_FUNC_SHARED_BYTES = 1 };
     X(cuEventDestroy, "cuEventDestroy_v2", (CUevent))                                               \
     X(cuEventRecord, "cuEventRecord", (CUevent, CUstream))                                          \
     X(cuEventSynchronize, "cuEventSynchronize", (CUevent))                                          \
-    X(cuEventElapsedTime, "cuEventElapsedTime", (float *, CUevent, CUevent))
+    X(cuEventElapsedTime, "cuEventElapsedTime", (float *, CUevent, CUevent))                        \
+    X(cuGraphCreate, "cuGraphCreate", (CUgraph *, unsigned))                                        \
+    X(cuGraphDestroy, "cuGraphDestroy", (CUgraph))                                                  \
+    X(cuGraphAddKernelNode, "cuGraphAddKernelNode_v2", (CUgraphNode *, CUgraph, const CUgraphNode *, \
+                                                        size_t, const bc_node_params *))            \
+    X(cuGraphInstantiate, "cuGraphInstantiateWithFlags", (CUgraphExec *, CUgraph, unsigned long long)) \
+    X(cuGraphExecDestroy, "cuGraphExecDestroy", (CUgraphExec))                                      \
+    X(cuGraphLaunch, "cuGraphLaunch", (CUgraphExec, CUstream))
 
 static struct {
 #define X(field, symbol, args) CUresult (*field) args;
@@ -116,11 +133,26 @@ enum { BC_DEV = 0xB1D0, BC_QUEUE, BC_BUF, BC_LIB, BC_PIPE, BC_CB, BC_ENC };
 // Everything made from a device keeps it alive, as Metal objects do. The same holds for a library
 // and its pipelines.
 typedef struct { uint32_t kind; atomic_uint refs; CUdevice id; CUcontext ctx; uint64_t total; _Atomic uint64_t allocated; } bc_dev;
-typedef struct { uint32_t kind; bc_dev *dev; CUstream stream; CUevent epoch; uint64_t epoch_ns; } bc_queue;
 typedef struct { uint32_t kind; bc_dev *dev; CUdeviceptr ptr; uint64_t len; uint8_t *map; } bc_buf; // map: host view of a model file
 typedef struct { uint32_t kind; atomic_uint refs; bc_dev *dev; CUmodule mod; } bc_lib;
 typedef struct { uint32_t kind; bc_lib *lib; CUfunction fn; uint32_t consts[5]; uint32_t max_threads, shared_bytes, n_args, words_mask, req_tx, req_ty, req_tz, arg_bytes[BC_SLOTS + 1]; } bc_pipe;
-typedef struct { uint32_t kind; bc_queue *queue; CUevent start, end; int started; } bc_cb;
+
+// Dispatches are kept as a list and launched at commit, as on Metal. A decode step commits the same list
+// every time, because its inputs change in place, so the second time a list comes it is made into a CUDA
+// graph, and from then on one call launches all of it. In a graph, the kernels between two barriers run at
+// the same time. The list is compared as bytes, so a node has no padding and unused bytes are zero.
+enum { BC_ARG_BYTES = 160, BC_GRAPHS = 4 };
+typedef struct {
+    CUfunction fn;
+    uint32_t grid[3], block[3], shared_bytes, group; // group: barriers before it
+    uint32_t n_args, arg_at[BC_SLOTS];               // where each argument starts in args
+    _Alignas(8) uint8_t args[BC_ARG_BYTES];
+} bc_node;
+static_assert(sizeof(bc_node) == 8 + 4 * (9 + BC_SLOTS) + BC_ARG_BYTES, "bc_node has padding");
+typedef struct { bc_node *nodes; uint32_t n, cap; bc_lib *lib; } bc_list;           // lib: owner of the kernels, not counted
+typedef struct { bc_list list; CUgraphExec exec; uint64_t used; } bc_graph;         // holds a reference to list.lib
+typedef struct { uint32_t kind; bc_dev *dev; CUstream stream; CUevent epoch; uint64_t epoch_ns, commits; bc_graph graphs[BC_GRAPHS]; } bc_queue;
+typedef struct { uint32_t kind; bc_queue *queue; CUevent start, end; bc_list list; uint32_t group; int mixed; } bc_cb;
 
 // Arguments by index. The kernel receives index 0, 1, ... in order, buffers as pointers and u32 blocks
 // as structs by value, then the 5 constants. common.cuh lists the order for every kernel.
@@ -490,27 +522,108 @@ int32_t bc_enc_dispatch(uint64_t enc, uint32_t gx, uint32_t gy, uint32_t gz, uin
         snprintf(msg, sizeof msg, "bad block size (%u,%u,%u), kernel requires (%u,%u,%u)", tx, ty, tz, p->req_tx, p->req_ty, p->req_tz);
         return bc_fail(msg);
     }
-    if (bc_use(c->queue->dev) != 0) return -1;
-    if (!c->started) {
-        CU_TRY(cu.cuEventRecord(c->start, c->queue->stream), "cuEventRecord");
-        c->started = 1;
+    bc_list *l = &c->list;
+    if (l->n == l->cap) {
+        const uint32_t cap = l->cap ? 2 * l->cap : 256;
+        bc_node *grown = realloc(l->nodes, cap * sizeof *grown);
+        if (!grown) return bc_fail("out of memory");
+        l->nodes = grown; l->cap = cap;
     }
-    CU_TRY(cu.cuLaunchKernel(p->fn, gx, gy, gz, tx, ty, tz, e->shared_bytes, c->queue->stream, args, NULL), "cuLaunchKernel");
+    bc_node *k = &l->nodes[l->n];
+    memset(k, 0, sizeof *k);
+    k->fn = p->fn; k->shared_bytes = e->shared_bytes; k->group = c->group; k->n_args = n + 1;
+    k->grid[0] = gx; k->grid[1] = gy; k->grid[2] = gz;
+    k->block[0] = tx; k->block[1] = ty; k->block[2] = tz;
+    uint32_t at = 0;
+    for (uint32_t i = 0; i <= n; i++) {
+        if (at + p->arg_bytes[i] > BC_ARG_BYTES) return bc_fail("too many argument bytes for a kernel");
+        memcpy(k->args + at, args[i], p->arg_bytes[i]);
+        k->arg_at[i] = at;
+        at += (p->arg_bytes[i] + 7) / 8 * 8;
+    }
+    if (l->n && l->lib != p->lib) c->mixed = 1; // a graph keeps one library alive
+    l->lib = p->lib;
+    l->n++;
     return 0;
 }
-// One stream runs its kernels in order.
-int32_t bc_enc_barrier(uint64_t enc) { return bc_get(enc, BC_ENC) ? 0 : bc_fail("not an encoder"); }
+int32_t bc_enc_barrier(uint64_t enc) {
+    bc_enc *e = bc_get(enc, BC_ENC);
+    if (!e) return bc_fail("not an encoder");
+    bc_cb *c = e->cb;
+    if (c->list.n && c->list.nodes[c->list.n - 1].group == c->group) c->group++;
+    return 0;
+}
 
+static void bc_node_args(bc_node *k, void **args) {
+    for (uint32_t i = 0; i < k->n_args; i++) args[i] = k->args + k->arg_at[i];
+}
+static void bc_graph_drop(bc_graph *g) {
+    if (g->exec) cu.cuGraphExecDestroy(g->exec);
+    if (g->list.lib) bc_lib_unref(g->list.lib);
+    free(g->list.nodes);
+    *g = (bc_graph){0};
+}
+// Every node waits for all nodes of the group before its own.
+static CUresult bc_graph_build(const bc_list *l, CUgraphExec *exec) {
+    CUgraph graph = NULL;
+    CUgraphNode *ids = calloc(l->n, sizeof *ids);
+    if (!ids) return 2; // CUDA_ERROR_OUT_OF_MEMORY
+    CUresult r = cu.cuGraphCreate(&graph, 0);
+    uint32_t prev = 0, first = 0; // the group before is prev to first - 1, and this one starts at first
+    for (uint32_t i = 0; r == 0 && i < l->n; i++) {
+        bc_node *k = &l->nodes[i];
+        if (k->group != l->nodes[first].group) { prev = first; first = i; }
+        void *args[BC_SLOTS + 1];
+        bc_node_args(k, args);
+        const bc_node_params np = { .fn = k->fn, .gx = k->grid[0], .gy = k->grid[1], .gz = k->grid[2],
+            .tx = k->block[0], .ty = k->block[1], .tz = k->block[2], .shared_bytes = k->shared_bytes, .args = args };
+        r = cu.cuGraphAddKernelNode(&ids[i], graph, ids + prev, first - prev, &np);
+    }
+    if (r == 0) r = cu.cuGraphInstantiate(exec, graph, 0);
+    if (graph) cu.cuGraphDestroy(graph);
+    free(ids);
+    return r;
+}
+// Launches the list of c, through its graph when it has one.
+static int32_t bc_launch(bc_cb *c) {
+    bc_queue *q = c->queue;
+    bc_list *l = &c->list;
+    bc_graph *old = &q->graphs[0];
+    q->commits++;
+    for (int i = 0; i < BC_GRAPHS && l->n && !c->mixed; i++) {
+        bc_graph *g = &q->graphs[i];
+        if (g->list.n == l->n && g->list.lib == l->lib && memcmp(g->list.nodes, l->nodes, l->n * sizeof *l->nodes) == 0) {
+            if (!g->exec) CU_TRY(bc_graph_build(&g->list, &g->exec), "cannot build a CUDA graph");
+            g->used = q->commits;
+            CU_TRY(cu.cuGraphLaunch(g->exec, q->stream), "cuGraphLaunch");
+            return 0;
+        }
+        if (g->used < old->used) old = g;
+    }
+    for (uint32_t i = 0; i < l->n; i++) {
+        bc_node *k = &l->nodes[i];
+        void *args[BC_SLOTS + 1];
+        bc_node_args(k, args);
+        CU_TRY(cu.cuLaunchKernel(k->fn, k->grid[0], k->grid[1], k->grid[2], k->block[0], k->block[1], k->block[2],
+                                 k->shared_bytes, q->stream, args, NULL), "cuLaunchKernel");
+    }
+    // Remember the list in place of the one used longest ago, and build its graph if it comes again.
+    if (l->n && !c->mixed) {
+        bc_graph_drop(old);
+        atomic_fetch_add(&l->lib->refs, 1);
+        *old = (bc_graph){ .list = *l, .used = q->commits };
+        *l = (bc_list){0};
+    }
+    return 0;
+}
 int32_t bc_cb_commit(uint64_t cb, uint64_t enc) {
     bc_cb *c = bc_get(cb, BC_CB);
     bc_enc *e = bc_get(enc, BC_ENC);
     if (!c || !e) return bc_fail("commit without a command buffer");
     free(e);
     if (bc_use(c->queue->dev) != 0) return -1;
-    if (!c->started) {
-        CU_TRY(cu.cuEventRecord(c->start, c->queue->stream), "cuEventRecord");
-        c->started = 1;
-    }
+    CU_TRY(cu.cuEventRecord(c->start, c->queue->stream), "cuEventRecord");
+    if (bc_launch(c) != 0) return -1;
     CU_TRY(cu.cuEventRecord(c->end, c->queue->stream), "cuEventRecord");
     return 0;
 }
@@ -539,6 +652,7 @@ void bc_release(uint64_t h) {
         case BC_QUEUE: {
             bc_queue *q = p;
             cu.cuCtxSetCurrent(q->dev->ctx);
+            for (int i = 0; i < BC_GRAPHS; i++) bc_graph_drop(&q->graphs[i]);
             if (q->epoch) cu.cuEventDestroy(q->epoch);
             if (q->stream) cu.cuStreamDestroy(q->stream);
             bc_dev_unref(q->dev);
@@ -560,6 +674,7 @@ void bc_release(uint64_t h) {
             cu.cuCtxSetCurrent(c->queue->dev->ctx);
             if (c->start) cu.cuEventDestroy(c->start);
             if (c->end) cu.cuEventDestroy(c->end);
+            free(c->list.nodes);
             break;
         }
         default: break;

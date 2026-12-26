@@ -101,7 +101,10 @@ static void dispatch(void) {
     OK(bc_buffer_new(dev, 4, &y));
     OK(bc_buffer_write(w, 0, block, 18));
     OK(bc_buffer_write(x, 0, (const uint8_t *)in, sizeof in));
-    for (int i = 0; i < 2; i++) {
+    // The same list each time, so the third launch and later ones replay the graph that the second one builds.
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 32; j++) in[j] = (float)(j + i);
+        OK(bc_buffer_write(x, 0, (const uint8_t *)in, sizeof in));
         OK(bc_cb_begin(queue, &cb, &enc));
         REFUSES(bc_enc_dispatch(enc, 1, 1, 1, 256, 1, 1), "without a pipeline");
         OK(bc_enc_pipeline(enc, pipe));
@@ -131,8 +134,36 @@ static void dispatch(void) {
         CHECK(t1 > t0 && t0 >= prev && t1 - t0 < 1000000000u);
         prev = t0;
         OK(bc_buffer_read(y, 0, (uint8_t *)&out, 4));
-        CHECK(out == 496.0f); // 0 + 1 + ... + 31
+        CHECK(out == 496.0f + 32.0f * (float)i); // 0 + 1 + ... + 31, plus i each
     }
+    // A chain across barriers, with two kernels side by side: the weights are 1, so every y is the sum of its
+    // x. y2 and y3 are read as x of the last kernel, which needs 32 inputs, so they lie in one buffer.
+    uint64_t z, wide;
+    uint8_t blocks[32 * 18];
+    for (int i = 0; i < 32; i++) memcpy(blocks + 18 * i, block, 18);
+    OK(bc_buffer_new(dev, sizeof blocks, &wide));
+    OK(bc_buffer_write(wide, 0, blocks, sizeof blocks));
+    OK(bc_buffer_new(dev, 64 * 4, &z));
+    const uint32_t fan[4] = {32, 32, 1, 18};
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 32; j++) in[j] = (float)(i + 1);
+        OK(bc_buffer_write(x, 0, (const uint8_t *)in, sizeof in));
+        OK(bc_cb_begin(queue, &cb, &enc));
+        for (int j = 0; j < 3; j++) { // x to z[0..32], x to z[32..64], then z[32..64] to y
+            OK(bc_enc_pipeline(enc, pipe));
+            OK(bc_enc_buffer(enc, 0, j < 2 ? wide : w, 0));
+            OK(bc_enc_buffer(enc, 1, j < 2 ? x : z, j < 2 ? 0 : 128));
+            OK(bc_enc_buffer(enc, 2, j < 2 ? z : y, j == 1 ? 128 : 0));
+            OK(bc_enc_u32s(enc, 3, j < 2 ? fan : params, 4));
+            OK(bc_enc_dispatch(enc, 1, 1, 1, 256, 1, 1));
+            if (j == 1) { OK(bc_enc_barrier(enc)); OK(bc_enc_barrier(enc)); }
+        }
+        OK(bc_cb_commit(cb, enc));
+        OK(bc_cb_wait(cb, &t0, &t1));
+        OK(bc_buffer_read(y, 0, (uint8_t *)&out, 4));
+        CHECK(out == 1024.0f * (float)(i + 1));
+    }
+    bc_release(z); bc_release(wide);
     bc_release(w); bc_release(x); bc_release(y);
     bc_release(pipe);
     bc_release(lib);

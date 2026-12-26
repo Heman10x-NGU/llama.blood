@@ -47,6 +47,7 @@ static_assert(sizeof(NormParams) == 12 && sizeof(RopeParams) == 16 && sizeof(Vec
 
 // Blocks are only 2-byte aligned.
 static __device__ __forceinline__ float load_half(const uint8_t *p) { return __half2float(*(const __half *)p); }
+static __device__ __forceinline__ float half_bits(uint32_t v) { return __half2float(__ushort_as_half((unsigned short)v)); }
 static __device__ __forceinline__ uint32_t load_u32(const uint8_t *p) {
     const uint16_t *h = (const uint16_t *)p;
     return h[0] | ((uint32_t)h[1] << 16);

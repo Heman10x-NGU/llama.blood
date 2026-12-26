@@ -1,122 +1,205 @@
 // Attention: shared prefix, private tail, causal prefill, and the merge of partial results. The CUDA
-// port of ../attn_prefix.metal and ../attn_tail.metal.
+// port of ../attn_prefix.metal and ../attn_tail.metal, on the tensor cores.
 //
-// The first three share attend(). A block covers one KV head and M query rows, and walks the tokens in
-// steps of T, one token per thread. In each step:
-//   1. every thread scores its own token against all rows,
+// The first three share attend(). A block covers one KV head and its query rows, and walks the tokens in
+// rounds of T, 32 per warp. In each round:
+//   1. every warp scores its own 32 tokens against all rows (K times Q),
 //   2. each row's running maximum grows, and the scores become weights exp(score - maximum),
-//   3. every thread adds the weighted V of all T tokens for its own output column.
-// K and V are read once per group of ATTN_ROWS query rows, whatever the number of agents.
-#include "common.cuh"
+//   3. every warp adds the weighted V of all T tokens for its own share of the output columns.
+// K and V are read once per pass of up to 32 query rows, whatever the number of agents. Scores and sums are
+// float. The tensor cores take halves, so each query value and each weight is split into the nearest half
+// and the half nearest to the rest, and both parts are multiplied. K and V are halves already.
+//
+// A row gives the same bits alone as among 8 or 16 agents, so an agent gets the same tokens. nvcc may fuse a
+// product and a sum in one kernel and not in the other, so those here are __fmul_rn and __fadd_rn, which it
+// never fuses.
+#include "tensor.cuh"
 
-#define ATTN_ROWS 32u // query rows per pass. Keeps R = 8, B = 8, D = 128 at 33 KB of shared memory
-
-static __device__ __forceinline__ float half_bits(uint32_t v) { return __half2float(__ushort_as_half((unsigned short)v)); }
-// Four neighboring halves at an 8-byte aligned address, as every K and V row is.
-static __device__ __forceinline__ void load_half4(const __half *p, float *out) {
-    const uint2 u = *(const uint2 *)p;
-    out[0] = half_bits(u.x & 0xFFFFu); out[1] = half_bits(u.x >> 16);
-    out[2] = half_bits(u.y & 0xFFFFu); out[3] = half_bits(u.y >> 16);
-}
+#define ATTN_TILES 4u // query rows per pass, in tiles of 8
+#define ATTN_TOK 2u   // tokens per warp and round, in tiles of 16
 
 // Row r of a block is agent (or prefill query) r % B and query head r / B of the KV head. This is its
 // place among the [row, head] rows of q and of the output.
 static __device__ __forceinline__ uint32_t attn_row(uint32_t r, uint32_t b, uint32_t heads) { return r % b * heads + r / b; }
 
+// Places of column c in row r of qs and ws. Both permute runs of 4 within the row, so that the 32 threads
+// of a warp use each bank of shared memory twice.
+static __device__ __forceinline__ uint32_t q_at(uint32_t r, uint32_t c) { return c ^ (r % 8 * 4); }
+static __device__ __forceinline__ uint32_t w_at(uint32_t r, uint32_t c) { return c ^ (r % 4 * 16); }
+
+static __device__ __forceinline__ void split(float x, __half &hi, __half &lo) {
+    const __half h = __float2half_rn(x);
+    hi = h;
+    lo = __float2half_rn(x - __half2float(h));
+}
+
+// Maximum or sum over the 8 lanes of a warp that share lane % 4. Every lane gets the result.
+static __device__ __forceinline__ float group_max(float v) {
+    for (uint32_t o = 16; o > 2; o /= 2) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, o));
+    return v;
+}
+static __device__ __forceinline__ float group_sum(float v) {
+    for (uint32_t o = 16; o > 2; o /= 2) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+    return v;
+}
+
 // B * R rows of D columns, T threads. Row r sees tokens 0 to seen(r % B) - 1, all below `total`. When it
-// sees none, its q is not read, because it can lie past the last query. store(r, c, o, m, z) gets the sum o = Σ w * v of column c, with w = exp(score - m) and z = Σ w.
+// sees none, its q is not read, because it can lie past the last query. store(r, c, o, m, z) gets the sum
+// o = Σ w * v of column c, with w = exp(score - m) and z = Σ w.
 template <uint32_t B, uint32_t R, uint32_t D, uint32_t T, class Seen, class Store>
 static __device__ __forceinline__ void attend(const float *q, const __half *k, const __half *v, uint32_t heads, uint32_t total,
                                               float scale, const Seen &seen, const Store &store) {
-    constexpr uint32_t M = B * R;
-    constexpr uint32_t N = M < ATTN_ROWS ? (M + 3) / 4 * 4 : ATTN_ROWS; // rows per pass, in fours
-    constexpr uint32_t W = T / 32;
-    __shared__ float4 qs[D][N / 4];                                     // queries by column
-    __shared__ float4 ws[T][N / 4];                                     // weights by token
-    __shared__ float part[W][N];                                        // one value per warp and row
+    constexpr uint32_t M = B * R, W = T / 32;
+    constexpr uint32_t N = (M + 7) / 8 < ATTN_TILES ? (M + 7) / 8 : ATTN_TILES;
+    constexpr uint32_t C = 16 * ATTN_TOK * W; // tokens per round
+    constexpr uint32_t DW = D / W, DT = DW / 16; // output columns per warp, and tiles of them
+    __shared__ __align__(16) __half qs[2][8 * N][D]; // queries, in two parts
+    __shared__ __align__(16) __half ws[2][8 * N][C]; // weights, in two parts
+    __shared__ float part[W][8 * N];              // one value per warp and row
 
-    const uint32_t tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
-    for (uint32_t first = 0; first < M; first += N) {
-        for (uint32_t i = tid; i < N * D; i += T) {
+    // A thread's place in a tile (tensor.cuh). It holds the scores, maximums, and sums of rows 2t and
+    // 2t + 1 of each query tile.
+    const uint32_t tid = threadIdx.x, warp = tid / 32, lane = tid % 32, g = lane / 4, t = lane % 4;
+    for (uint32_t first = 0; first < M; first += 8 * N) {
+        for (uint32_t i = tid; i < 8 * N * D; i += T) {
             const uint32_t r = first + i / D, c = i % D;
-            ((float *)qs[c])[i / D] = r < M && seen(r % B) > 0 ? q[(size_t)attn_row(r, B, heads) * D + c] : 0.0f;
+            split(r < M && seen(r % B) > 0 ? q[(size_t)attn_row(r, B, heads) * D + c] : 0.0f, qs[0][i / D][q_at(i / D, c)], qs[1][i / D][q_at(i / D, c)]);
         }
-        float o[N], m[N], z[N];
+        float o[DT][N][4] = {}, m[N][2], z[N][2] = {};
 #pragma unroll
-        for (uint32_t r = 0; r < N; r++) { o[r] = 0.0f; m[r] = -FLT_MAX; z[r] = 0.0f; }
+        for (uint32_t n = 0; n < N; n++) m[n][0] = m[n][1] = -FLT_MAX;
         __syncthreads();
 
-        for (uint32_t t0 = 0; t0 < total; t0 += T) {
-            const uint32_t t = t0 + tid;
+        for (uint32_t t0 = 0; t0 < total; t0 += C) {
+            // A token past the end reads the first one of the round, and its weight is 0.
+            uint4 kw[ATTN_TOK][2][D / 32];
+            uint32_t tok[ATTN_TOK][2];
+#pragma unroll
+            for (uint32_t u = 0; u < ATTN_TOK; u++) {
+#pragma unroll
+                for (uint32_t h = 0; h < 2; h++) {
+                    tok[u][h] = t0 + 16 * (warp * ATTN_TOK + u) + 8 * h + g;
+                    const uint4 *p = (const uint4 *)(k + (size_t)(tok[u][h] < total ? tok[u][h] : t0) * D + D / 4 * t);
+#pragma unroll
+                    for (uint32_t i = 0; i < D / 32; i++) kw[u][h][i] = p[i];
+                }
+            }
+            // Columns 2j and 2j + 1 of this thread for tile j, of the four tokens it holds in step i.
+            uint32_t vw[C / 16][4][DT];
+#pragma unroll
+            for (uint32_t i = 0; i < C / 16; i++) {
+#pragma unroll
+                for (uint32_t j = 0; j < 4; j++) {
+                    const uint32_t at = t0 + 16 * i + 4 * t + j;
+                    const __half *p = v + (size_t)(at < total ? at : t0) * D + warp * DW + 2 * DT * g;
+                    if (DT == 2) {
+                        const uint2 e = *(const uint2 *)p;
+                        vw[i][j][0] = e.x;
+                        vw[i][j][DT - 1] = e.y;
+                    } else {
+                        vw[i][j][0] = *(const uint32_t *)p;
+                    }
+                }
+            }
             // 1. Scores.
-            float s[N];
+            float s[ATTN_TOK][N][4] = {};
 #pragma unroll
-            for (uint32_t r = 0; r < N; r++) s[r] = 0.0f;
-            if (t < total) {
-                const __half *kt = k + (size_t)t * D;
-                for (uint32_t c = 0; c < D; c += 4) {
-                    float kv[4];
-                    load_half4(kt + c, kv);
+            for (uint32_t i = 0; i < D / 16; i++) {
 #pragma unroll
-                    for (uint32_t j = 0; j < 4; j++) {
+                for (uint32_t n = 0; n < N; n++) {
+                    const uint2 b = *(const uint2 *)&qs[0][8 * n + g][q_at(g, D / 4 * t + 4 * i)];
+                    const uint2 l = *(const uint2 *)&qs[1][8 * n + g][q_at(g, D / 4 * t + 4 * i)];
 #pragma unroll
-                        for (uint32_t i = 0; i < N / 4; i++) {
-                            const float4 x = qs[c + j][i];
-                            s[4 * i] += x.x * kv[j];
-                            s[4 * i + 1] += x.y * kv[j];
-                            s[4 * i + 2] += x.z * kv[j];
-                            s[4 * i + 3] += x.w * kv[j];
-                        }
+                    for (uint32_t u = 0; u < ATTN_TOK; u++) {
+                        const uint4 &x = kw[u][0][i / 2], &y = kw[u][1][i / 2];
+                        const uint32_t a0 = i & 1 ? x.z : x.x, a1 = i & 1 ? y.z : y.x, a2 = i & 1 ? x.w : x.y, a3 = i & 1 ? y.w : y.y;
+                        mma(s[u][n], a0, a1, a2, a3, b.x, b.y);
+                        mma(s[u][n], a0, a1, a2, a3, l.x, l.y);
                     }
                 }
             }
             // 2. Maximum of each row, then weights.
 #pragma unroll
-            for (uint32_t r = 0; r < N; r++) {
-                const bool valid = first + r < M && t < seen((first + r) % B);
-                s[r] = valid ? s[r] * scale : -FLT_MAX;
-                const float top = warp_max(s[r]);
-                if (lane == 0) part[warp][r] = top;
+            for (uint32_t n = 0; n < N; n++) {
+#pragma unroll
+                for (uint32_t e = 0; e < 2; e++) {
+                    const uint32_t r = first + 8 * n + 2 * t + e, end = r < M ? seen(r % B) : 0;
+                    float top = -FLT_MAX;
+#pragma unroll
+                    for (uint32_t i = 0; i < 2 * ATTN_TOK; i++) {
+                        float &x = s[i / 2][n][i % 2 * 2 + e];
+                        x = tok[i / 2][i % 2] < end ? __fmul_rn(x, scale) : -FLT_MAX;
+                        top = fmaxf(top, x);
+                    }
+                    top = group_max(top);
+                    if (lane < 4) part[warp][8 * n + 2 * t + e] = top;
+                }
             }
             __syncthreads();
 #pragma unroll
-            for (uint32_t r = 0; r < N; r++) {
-                const float old = m[r];
-                for (uint32_t i = 0; i < W; i++) m[r] = fmaxf(m[r], part[i][r]);
-                const float f = expf(old - m[r]);
-                const float w = s[r] > -FLT_MAX ? expf(s[r] - m[r]) : 0.0f;
-                ((float *)ws[tid])[r] = w;
-                o[r] *= f;
-                z[r] = z[r] * f + warp_sum(w);
-            }
-            __syncthreads();
-            // 3. Weighted V.
-            if (tid < D) {
-                const uint32_t used = min(T, total - t0);
-                const __half *vt = v + (size_t)t0 * D + tid;
-                for (uint32_t j = 0; j < used; j++) {
-                    const float x = __half2float(vt[(size_t)j * D]);
+            for (uint32_t n = 0; n < N; n++) {
 #pragma unroll
-                    for (uint32_t i = 0; i < N / 4; i++) {
-                        const float4 w = ws[j][i];
-                        o[4 * i] += w.x * x;
-                        o[4 * i + 1] += w.y * x;
-                        o[4 * i + 2] += w.z * x;
-                        o[4 * i + 3] += w.w * x;
+                for (uint32_t e = 0; e < 2; e++) {
+                    const uint32_t r = 8 * n + 2 * t + e;
+                    const float old = m[n][e];
+#pragma unroll
+                    for (uint32_t i = 0; i < W; i++) m[n][e] = fmaxf(m[n][e], part[i][r]);
+                    const float f = expf(old - m[n][e]);
+                    z[n][e] = __fmul_rn(z[n][e], f);
+#pragma unroll
+                    for (uint32_t i = 0; i < DT; i++) { o[i][n][e] *= f; o[i][n][2 + e] *= f; }
+#pragma unroll
+                    for (uint32_t i = 0; i < 2 * ATTN_TOK; i++) {
+                        const float x = s[i / 2][n][i % 2 * 2 + e], w = x > -FLT_MAX ? expf(x - m[n][e]) : 0.0f;
+                        z[n][e] = __fadd_rn(z[n][e], w);
+                        const uint32_t at = w_at(r, tok[i / 2][i % 2] - t0);
+                        split(w, ws[0][r][at], ws[1][r][at]);
                     }
                 }
             }
             __syncthreads();
+            // 3. Weighted V.
+#pragma unroll
+            for (uint32_t i = 0; i < C / 16; i++) {
+#pragma unroll
+                for (uint32_t n = 0; n < N; n++) {
+                    const uint2 b = *(const uint2 *)&ws[0][8 * n + g][w_at(g, 16 * i + 4 * t)];
+                    const uint2 l = *(const uint2 *)&ws[1][8 * n + g][w_at(g, 16 * i + 4 * t)];
+#pragma unroll
+                    for (uint32_t j = 0; j < DT; j++) {
+                        const uint32_t v0 = vw[i][0][j], v1 = vw[i][1][j], v2 = vw[i][2][j], v3 = vw[i][3][j];
+                        const uint32_t a0 = lo16(v0, v1), a1 = hi16(v0, v1), a2 = lo16(v2, v3), a3 = hi16(v2, v3);
+                        mma(o[j][n], a0, a1, a2, a3, b.x, b.y);
+                        mma(o[j][n], a0, a1, a2, a3, l.x, l.y);
+                    }
+                }
+            }
         }
 
-        if (lane == 0)
-            for (uint32_t r = 0; r < N; r++) part[warp][r] = z[r];
+        __syncthreads(); // the last round's weights may still be in use, and part must be free
+#pragma unroll
+        for (uint32_t n = 0; n < N; n++) {
+#pragma unroll
+            for (uint32_t e = 0; e < 2; e++) {
+                const float sum = group_sum(z[n][e]);
+                if (lane < 4) part[warp][8 * n + 2 * t + e] = sum;
+            }
+        }
         __syncthreads();
 #pragma unroll
-        for (uint32_t r = 0; r < N; r++) {
-            float sum = 0.0f;
-            for (uint32_t i = 0; i < W; i++) sum += part[i][r];
-            if (first + r < M && tid < D) store(first + r, tid, o[r], m[r], sum);
+        for (uint32_t n = 0; n < N; n++) {
+#pragma unroll
+            for (uint32_t e = 0; e < 2; e++) {
+                const uint32_t r = 8 * n + 2 * t + e;
+                float sum = 0.0f;
+#pragma unroll
+                for (uint32_t i = 0; i < W; i++) sum += part[i][r];
+                if (first + r < M) {
+#pragma unroll
+                    for (uint32_t i = 0; i < 2 * DT; i++)
+                        store(first + r, warp * DW + 2 * DT * g + i, o[i / 2][n][i % 2 * 2 + e], m[n][e], sum);
+                }
+            }
         }
         // The next pass overwrites part and qs.
         __syncthreads();
