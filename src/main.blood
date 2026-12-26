@@ -162,6 +162,7 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
     let g = Gpu.open()?
     let m = Model.open(g, a.model)?
     let tok = Tokenizer.from_head(m.head)?
+    tok.check_model(m.config.n_vocab)?
     let text = if a.have_prompt { a.prompt.clone() } else { read_file(a.file)? }
     let ids: Vec<u32> = []
     if a.chat {
@@ -180,7 +181,7 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
     let sampler = Sampler.new(a.sp)
     if sampling { for t in ids { sampler.accept(t) } }
     let gr = Graph.open(g, m, (np - 1).to_u32(), n + 1, 1)?
-    gr.set_eog(tok.eog)
+    gr.set_eog(tok.eog)?
     let t0 = std.perf.now_ns()
     gr.prefill(ids[0..np - 1])?
     let t1 = std.perf.now_ns()
@@ -273,6 +274,7 @@ priv fn agents(model: str, prefix_file: str, suffix_file: str, n: u32, ignore_eo
     let g = Gpu.open()?
     let m = Model.open(g, model)?
     let tok = Tokenizer.from_head(m.head)?
+    tok.check_model(m.config.n_vocab)?
     let prefix = tok.encode(read_file(prefix_file)?, true)
     let texts = parse_suffixes_json(read_file(suffix_file)?)?
     let sufs: Vec<Vec<u32>> = []
@@ -282,6 +284,7 @@ priv fn agents(model: str, prefix_file: str, suffix_file: str, n: u32, ignore_eo
     }
     let lens: Vec<u32> = [sufs[a].len().to_u32() for a in 0u64..sufs.len()]
     let ag = Agents.open(g, m, prefix, sufs, n, ignore_eos)?
+    ag.set_eog(tok.eog)?
     ag.set_sampling(sp)
     ag.run()?
     let decode_ns: u64 = 0

@@ -116,3 +116,30 @@ test "sixteen agents on 1B match single-agent runs" {
         }
     }
 }
+
+test "a tokenizer end-of-generation id stops agents and is banned under ignore_eos" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, SM1)?
+        let suf: Vec<u32> = [12366u32]
+        let base = run_agents(g, m, [suf.clone()], 6)?
+        let g0 = base.generated[0].clone()
+        assert g0.len() == 6
+        // Treat the token greedy decoding gives third as the only end-of-generation id.
+        let x = g0[2]
+        let k: u64 = 0
+        while g0[k] != x { k += 1 }
+        let before: Vec<u32> = g0[0..k].to_vec()
+        let stop = Agents.open(g, m, france_ids(), [suf.clone()], 6, false)?
+        stop.set_eog([x])?
+        stop.run()?
+        assert stop.generated[0] == before && stop.done[0]
+        let ban = Agents.open(g, m, france_ids(), [suf.clone()], 6, true)?
+        ban.set_eog([x])?
+        ban.run()?
+        assert ban.generated[0].len() == 6 && !ban.generated[0].contains(x)
+        assert ban.generated[0][0..k].to_vec() == before
+        let bad = try { ban.set_eog([m.config.n_vocab])?; "none" } catch { GpuError { message } => message }
+        assert bad != "none"
+    }
+}

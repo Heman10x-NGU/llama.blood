@@ -13,12 +13,16 @@ if [ "$rc" -eq 0 ]; then echo "network access declared in the CLI package"; exit
 syms=$(nm -u "$bin") || { echo "nm failed on $bin"; exit 1; }
 [ -n "$syms" ] || { echo "nm listed no undefined symbols in $bin, so the check proves nothing"; exit 1; }
 bad='_?(socket|socketpair|connect|bind|listen|accept|getaddrinfo|gethostbyname|send|sendto|sendmsg|recv|recvfrom|recvmsg)(@.*)?$'
-rc=0; hits=$(printf '%s\n' "$syms" | awk '{print $NF}' | grep -E "^$bad") || rc=$?
+names=$(printf '%s\n' "$syms" | awk '{print $NF}') || { echo "awk failed on the nm output"; exit 1; }
+[ -n "$names" ] || { echo "no symbol names parsed from the nm output"; exit 1; }
+rc=0; hits=$(printf '%s\n' "$names" | grep -E "^$bad") || rc=$?
 if [ "$rc" -eq 0 ]; then echo "network symbols in the CLI:"; echo "$hits"; exit 1; fi
 [ "$rc" -eq 1 ] || { echo "symbol scan failed (exit $rc)"; exit 1; }
 if [ "$(uname)" = Darwin ]; then
   libs=$(otool -L "$bin") || { echo "otool failed on $bin"; exit 1; }
-  rc=0; extra=$(printf '%s\n' "$libs" | tail -n +2 | awk '{print $1}' | grep -vE '/(Metal|Foundation|libSystem\.B\.dylib|libobjc\.A\.dylib)$') || rc=$?
+  paths=$(printf '%s\n' "$libs" | tail -n +2 | awk '{print $1}') || { echo "otool parse failed"; exit 1; }
+  [ -n "$paths" ] || { echo "otool listed no libraries for $bin, so the check proves nothing"; exit 1; }
+  rc=0; extra=$(printf '%s\n' "$paths" | grep -vE '/(Metal|Foundation|libSystem\.B\.dylib|libobjc\.A\.dylib)$') || rc=$?
   if [ "$rc" -eq 0 ]; then echo "unexpected library: $extra"; exit 1; fi
   [ "$rc" -eq 1 ] || { echo "library scan failed (exit $rc)"; exit 1; }
 fi

@@ -103,6 +103,10 @@ pub fn Agents.set_sampling(mut ag: Agents, p: SampleParams) {
     }
 }
 
+/// Sets the end-of-generation ids that stop an agent, or that `ignore_eos` bans, usually
+/// `tok.eog`. Fails on an id outside the model's vocabulary.
+pub fn Agents.set_eog(mut ag: Agents, ids: Vec<u32>) fails { GpuError } { ag.gr.set_eog(ids)? }
+
 /// True once every agent has stopped.
 pub fn Agents.finished(ag: Agents) -> bool {
     for d in ag.done { if !d { return false } }
@@ -137,7 +141,7 @@ pub fn Agents.step(mut ag: Agents) -> Vec<bool> needs { GpuSys } fails { GpuErro
             t = ag.samplers[a].sample(mut row)?
             ag.samplers[a].accept(t)
         }
-        if !ag.ignore_eos && is_eog(t) {
+        if !ag.ignore_eos && ag.gr.eog.contains(t) {
             ag.done[a] = true
             continue
         }

@@ -113,3 +113,24 @@ test "a one-token prompt decodes with an empty prefill" {
         assert tok < 128256
     }
 }
+
+test "token and end-of-generation ids outside the model's vocabulary are refused" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        let nv = m.config.n_vocab
+        let gr = Graph.open(g, m, 4, 4, 1)?
+        let p = try { gr.prefill([128000u32, nv])?; "none" } catch { GpuError { message } => message }
+        assert p != "none"
+        assert gr.prefix_len == 0
+        let d = try { let _x = gr.decode_step_ex([nv], [0u32], [1u32], 1, false)?; "none" } catch { GpuError { message } => message }
+        assert d != "none"
+        let e = try { gr.set_eog([128001u32, nv])?; "none" } catch { GpuError { message } => message }
+        assert e != "none"
+        gr.set_eog([128001u32, 128009])?
+        let tok = Tokenizer.from_head(m.head)?
+        tok.check_model(nv)?
+        let small = try { tok.check_model(128001)?; "none" } catch { GpuError { message } => message }
+        assert small != "none"
+    }
+}

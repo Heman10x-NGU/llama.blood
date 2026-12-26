@@ -314,6 +314,7 @@ priv fn demo_screen(g: Gpu, m: Model, tok: Tokenizer, prefix: [u32], sufs: Vec<V
     let st = DemoStatus { n_agents: na, prefix_len: prefix.len(), step: 0, steps: total, last_step_ns: 0, tokens: 0, decode_ns: 0, info: "prefilling ${prefix.len()} shared tokens once for $na agents..." }
     write_frame(demo_frame(lay, st, texts, counts, done).view_of())?
     let ag = Agents.open(g, m, prefix, sufs, n, ignore_eos)?
+    ag.set_eog(tok.eog)?
     ag.set_sampling(sp)
     let draw_ns: Vec<u64> = []
     let max_draw: u64 = 0

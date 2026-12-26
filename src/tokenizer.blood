@@ -168,6 +168,16 @@ pub fn Tokenizer.from_head(head: [u8]) -> Tokenizer fails { GpuError } {
     tok
 }
 
+/// Fails unless BOS, EOS, and every end-of-generation id fit the model's `n_vocab` logits and
+/// embedding rows. The tokenizer's own vocabulary can be larger than the model's.
+pub fn Tokenizer.check_model(tok: Tokenizer, n_vocab: u32) fails { GpuError } {
+    if tok.bos >= n_vocab { fail GpuError { message: "BOS token ${tok.bos} is outside the model's vocabulary of $n_vocab tokens" } }
+    if tok.eos >= n_vocab { fail GpuError { message: "EOS token ${tok.eos} is outside the model's vocabulary of $n_vocab tokens" } }
+    for id in tok.eog {
+        if id >= n_vocab { fail GpuError { message: "end-of-generation token $id is outside the model's vocabulary of $n_vocab tokens" } }
+    }
+}
+
 /// True for an end-of-generation token of this vocabulary.
 pub fn Tokenizer.is_eog(tok: Tokenizer, id: u32) -> bool { tok.eog.contains(id) }
 

@@ -14,7 +14,7 @@
    a shared machine, more than the 3 percent this would need to resolve. It must still be at least
    0.50, which catches a sampler that is broken rather than slow. Runs go in blocks of four,
    greedy, sampled, sampled, greedy, so a run's place in a burst and slow drift cancel. Every run
-   must give exactly SPEED_N tokens and finite timings, with decode time above zero.
+   must give exactly SPEED_N tokens and finite timings, with decode and prefill time above zero.
 
 Any failure exits nonzero. The last line is PASS or FAIL.
 """
@@ -122,7 +122,7 @@ def decode_tps(m3, prompt_file, extra):
     if n != SPEED_N:
         raise RuntimeError(f"generate {' '.join(extra)} gave {n} tokens, not {SPEED_N}")
     dec, pre = float(j["decode_ms"]), float(j["prefill_ms"])
-    if not (math.isfinite(dec) and math.isfinite(pre) and dec > 0 and pre >= 0):
+    if not (math.isfinite(dec) and math.isfinite(pre) and dec > 0 and pre > 0):
         raise RuntimeError(f"generate {' '.join(extra)} reported bad timings: decode_ms {dec}, prefill_ms {pre}")
     return SPEED_N * 1000.0 / dec
 
@@ -147,7 +147,11 @@ def check_speed(m3, tmp):
         raise RuntimeError(f"sample-bench exited {b.returncode}: {b.stderr.strip()[-300:]}")
     words = b.stderr.split()
     us = float(words[words.index("median") + 1])
+    if not (math.isfinite(us) and us > 0):
+        raise RuntimeError(f"sample-bench reported a bad median: {b.stderr.strip()}")
     step_us = 1e6 / max(greedy)
+    if not (math.isfinite(step_us) and step_us > 0):
+        raise RuntimeError(f"bad fastest greedy step: {step_us} us")
     share = us / step_us
     ok = share <= SPEED_SLACK
     print(f"{'ok ' if ok else 'BAD'} speed: sampling adds {us:.0f} us per token ({b.stderr.strip()}), "
