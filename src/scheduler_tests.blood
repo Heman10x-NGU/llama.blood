@@ -99,6 +99,17 @@ test "Agents.open rejects empty and too many suffixes" {
     }
 }
 
+test "Agents.open rejects more tokens than the context holds" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, SM1)?
+        for n in [131072u32, 4294967295u32] {
+            let e = try { let _x = Agents.open(g, m, france_ids(), [[12366u32]], n, true)?; "none" } catch { GpuError { message } => message }
+            assert e.contains("more than the context limit of 131072")
+        }
+    }
+}
+
 test "sixteen agents on 1B match single-agent runs" {
     provide { GpuSys } {
         let g = Gpu.open()?

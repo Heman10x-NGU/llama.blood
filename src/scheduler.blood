@@ -53,6 +53,7 @@ pub fn Agents.open(g: Gpu, m: Model, prefix_ids: [u32], suffixes: Vec<Vec<u32>>,
         if suffixes[a].len() == 0 { fail GpuError { message: "suffix $a has no tokens" } }
         if suffixes[a].len().to_u32() > longest { longest = suffixes[a].len().to_u32() }
     }
+    m.config.check_context(prefix_ids.len() + longest.to_u64(), max_tokens)?
     let np = prefix_ids.len().to_u32()
     let gr = Graph.open(g, m, np, tail_cap(longest, max_tokens), n.to_u32())?
     let t0 = std.perf.now_ns()

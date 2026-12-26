@@ -242,6 +242,7 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
         rope_base: rope_base,
         norm_eps: need_f32(head, "$arch.attention.layer_norm_rms_epsilon")?,
         data_offset: info.data_offset,
+        context_length: gguf.get_u32(head, "$arch.context_length") ?? 0,
     }
     Meta {
         config: config,

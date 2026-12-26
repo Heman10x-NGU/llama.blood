@@ -4,27 +4,16 @@
 
 **LLM inference written from scratch in [Blood `0.0.22`](https://github.com/anomalyco/blood), on Apple Metal and NVIDIA CUDA**
 
-Reads GGUF files · A CLI that cannot open a network connection (enforced by the Blood compiler) · An OpenAI and Anthropic API server · Up to **16 local agents** that read one shared prompt **once per step**
+Reads GGUF files · A CLI with no network code · An OpenAI and Anthropic API server · Up to **16 local agents** on one shared prompt, which **8 agents read together**
 
 <p>
   <a href="https://github.com/Heman10x-NGU/llama.blood/stargazers"><img src="https://img.shields.io/github/stars/Heman10x-NGU/llama.blood?style=flat-square&color=E81728" alt="GitHub stars"></a>
   <img src="https://img.shields.io/badge/Blood-0.0.22-E81728?style=flat-square" alt="Blood 0.0.22">
   <img src="https://img.shields.io/badge/Apple_Silicon-Metal-111111?style=flat-square" alt="Apple Silicon Metal">
   <img src="https://img.shields.io/badge/NVIDIA-CUDA-111111?style=flat-square" alt="NVIDIA CUDA">
-  <img src="https://img.shields.io/badge/CLI_binary-669_KB-E81728?style=flat-square" alt="669 KB CLI binary">
+  <img src="https://img.shields.io/badge/CLI_binary-685_KB-E81728?style=flat-square" alt="685 KB CLI binary">
   <img src="https://img.shields.io/badge/network-zero_.Net_cap-111111?style=flat-square" alt="Zero network capability">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License"></a>
-</p>
-
-<p>
-  <a href="https://github.com/Heman10x-NGU/llama.blood/releases/download/v0.1.0/llama_blood_launch_demo_v2_38s.mp4">
-    <img src="assets/demo_v2_preview.gif" alt="llama.blood launch demo (v2, 38s)" width="760">
-  </a>
-</p>
-
-<p>
-  <a href="https://github.com/Heman10x-NGU/llama.blood/releases/download/v0.1.0/llama_blood_launch_demo_v2_38s.mp4"><b>Watch with sound (v2, 38s · 1080p60)</b></a> ·
-  <a href="https://github.com/Heman10x-NGU/llama.blood/releases/download/v0.1.0/llama_blood_launch_demo_v1_31s.mp4">Alternative cut (v1, 31.5s · 1080p60)</a>
 </p>
 
 <p>
@@ -36,11 +25,11 @@ Reads GGUF files · A CLI that cannot open a network connection (enforced by the
 
 ---
 
-**`llama.blood`** is an LLM inference engine written in [Blood `0.0.22`](https://github.com/anomalyco/blood), with its own Metal and CUDA kernels. It is built to run up to **16 agents that share one long prompt**: it reads the shared KV cache (the model's memory of the prompt) **once per step**, instead of once per agent.
+**`llama.blood`** is an LLM inference engine written in [Blood `0.0.22`](https://github.com/anomalyco/blood), with its own Metal and CUDA kernels. It is built to run up to **16 agents that share one long prompt**: one GPU thread group handles up to 8 agents, so 1 to 8 agents read the shared KV cache (the model's memory of the prompt) **once per step**, and 9 to 16 agents read it twice.
 
-- **Two small binaries:** on macOS, the CLI is 669 KB (`684,838` bytes) with its Metal shaders inside, and the server is 1.5 MB.
+- **Two small binaries:** on macOS, the CLI is 685 KB (`701,366` bytes) with its Metal shaders inside, and the server is 1.5 MB.
 - **Unmodified GGUF files** from Hugging Face: Llama 3.2, Llama 3.1, and Qwen3, with `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `BF16` weights.
-- **A CLI without network access:** `src/package.blood` declares `caps: [.Env, .Fs, .Process, .Stdio, .Tty]`, so the Blood compiler rejects network code in it. `tests/check_seal.sh` also scans the binary: 0 network symbols in `blood_cpp`, and 6 in `llama-blood-server`, which needs them.
+- **A CLI with no network code:** `src/package.blood` leaves out the `.Net` capability, so the Blood compiler rejects network calls in the CLI's Blood code. It does declare `.Process`, for Ctrl-C handling, and the native GPU bridges (Objective-C and C) are outside Blood's capability checker. So `tests/check_seal.sh` also scans the compiled binary: 0 network symbols in `blood_cpp`, and 6 in `llama-blood-server`, which needs them.
 - **Checked against references:** every kernel is compared with NumPy, and greedy tokens with `llama-server b13707`. See [Verification](#verification).
 
 ## Quick start
@@ -53,11 +42,12 @@ mkdir -p models && curl -L -o models/l32-3b-q4_0.gguf \
   https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_0.gguf
 
 bash tools/build_cuda.sh   # Linux only: compiles the CUDA kernels
+blood pkg fetch            # once per clone: fetches the locked dependencies
 blood build bcpp.main --release -o blood_cpp
 blood build llama_blood_server.main --release -o llama-blood-server
 ```
 
-**1. Chat in the terminal, with no network access**
+**1. Chat in the terminal**
 
 ```sh
 ./blood_cpp generate models/l32-3b-q4_0.gguf --chat --prompt "Name three rivers." -n 200
@@ -132,7 +122,7 @@ We checked that Claude Code connects and answers. A 4B model is far weaker at co
 
 When several agents share a long prompt, most engines keep one copy of its KV cache in memory. Many still **read** that copy once per agent on every step, and those reads take most of the time.
 
-`llama.blood` reads it once per step for all agents. One GPU thread group handles the query rows of 8 agents together (two groups cover 16), and each agent's private reply sits in a small cache of its own. The quantized weights are also decoded once per step and used for every row. The kernels are in `src/kernels/` (Metal) and `src/kernels/cuda/` (CUDA tensor cores).
+In `llama.blood`, one GPU thread group handles the query rows of up to 8 agents together. So 1 to 8 agents read the shared cache once per step, and 9 to 16 agents read it twice. For 16 agents, that is 2 reads in place of 16, or 8 times fewer. Qwen3 32B has more query heads for each KV head, so each group of 8 reads it twice there. Each agent's private reply sits in a small cache of its own. The quantized weights are also decoded once per step and used for every row. The kernels are in `src/kernels/` (Metal) and `src/kernels/cuda/` (CUDA tensor cores).
 
 On CUDA, an agent gets the same bits from every attention and matrix kernel whether it runs alone or among 16, except for `Q4_0` and `Q4_1` weights with 2 to 8 agents, whose sums are added in another order.
 
@@ -278,7 +268,7 @@ Each restored run starts a new server process. The files are still in the memory
 | 1 user, short prompt | 42.2 tok/s | 40.8 tok/s | 40.0 tok/s | **1.04×** |
 | Start to first token, warm | 254 ms | 1,429 ms | 1,364 ms | **5.4×** |
 
-`llama.cpp` reads a 3,072-token prompt faster on the M4: 336.4 tok/s against 276.6 tok/s. We did not measure energy.
+`llama.cpp` reads a 3,072-token prompt faster on the M4: 336.4 tok/s against 276.6 tok/s. We did not measure energy. In the last row, `llama-completion` ran with its default warmup, because the benchmark does not pass `--no-warmup`.
 
 ---
 
@@ -305,17 +295,19 @@ Greedy tokens on CUDA are compared with `llama-server` on the same weights store
 On a Mac, add Blood to your path with `export PATH="$HOME/.blood/bin:$PATH"`. On Linux, run `bash tools/build_cuda.sh` before each build that follows a kernel change. `bench/modal_cuda.py` has the full list of Linux packages.
 
 ```sh
-# More models. The 1B file is for the full verification suite.
+# More models. `blood test` needs this 1B file and the 3B file from the quick start.
 curl -L -o models/l32-1b-q4_0.gguf \
   https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_0.gguf
 # Qwen3 0.6B, Qwen3 4B, and Llama 3.1 8B (about 8.5 GB, checksums verified)
 bash tests/fetch_models_v2.sh
 
-# Type-check, unit tests, and a check of the kernels in the binary
+# Type-check, unit tests, and checks of the built binaries
+blood pkg fetch   # once per clone, before the first check or build
 blood check
 blood test src
 blood test server
 ./blood_cpp selfcheck
+bash tests/check_cli.sh
 ```
 
 ### Usage
@@ -372,7 +364,7 @@ modal run bench/modal_bench.py::h100
 
 ### HTTP server
 
-`llama-blood-server` is a second binary with the OpenAI and Anthropic chat APIs. `blood_cpp` stays without network access.
+`llama-blood-server` is a second binary with the OpenAI and Anthropic chat APIs. `blood_cpp` has no network code.
 
 ```sh
 curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
@@ -390,7 +382,7 @@ Any API key works. [Use it from your tools](#use-it-from-your-tools) has the set
 
 Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request), `--agents 16` (requests that run at once), `--chat-template`, `--no-think`, `--allow-origin URL`, and `--kv-cache-dir DIR` with `--kv-cache-size GB` (below).
 
-**How requests share the GPU.** Requests that arrive within 5 ms of each other and start with the same tokens run together, and read the shared part once per step. A later request joins them when it starts with the same shared part and has at most 256 tokens after it. Every other request waits for the running group to end. Two cases to know:
+**How requests share the GPU.** Requests that arrive within 5 ms of each other and start with the same tokens run together, and read the shared part together, up to 8 requests per read. A later request joins them when it starts with the same shared part and has at most 256 tokens after it. Every other request waits for the running group to end. Two cases to know:
 
 - A request that starts alone shares nearly its whole prompt with nobody, so a request with a different question waits for it, even when both have the same system prompt.
 - Agents with long private histories take turns.

@@ -17,6 +17,18 @@ pub struct Config {
     pub rope_base: f32
     pub norm_eps: f32
     pub data_offset: u64
+    /// Most tokens the model was trained for, or 0 when the file does not say.
+    pub context_length: u32
+}
+
+/// Fails when `prompt` tokens plus `n` new ones do not fit the model's context. A file without a
+/// context length still gets a limit that keeps later u32 token counts from overflowing.
+pub fn Config.check_context(c: Config, prompt: u64, n: u32) -> () fails { GpuError } {
+    let total = prompt + n.to_u64()
+    let most: u64 = if c.context_length > 0 { c.context_length.to_u64() } else { 2_147_483_647 }
+    if total > most {
+        fail GpuError { message: "$prompt prompt tokens plus -n $n is $total tokens, more than the context limit of $most" }
+    }
 }
 
 /// The weights of one transformer block. `off` is an absolute byte offset into the model buffer.

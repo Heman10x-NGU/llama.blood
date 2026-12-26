@@ -58,6 +58,26 @@ test "1B opens with the right config and weights" {
     }
 }
 
+/// The error `check_context` gives, or "none".
+priv fn context_error(c: Config, prompt: u64, n: u32) -> str {
+    try { c.check_context(prompt, n)?; "none" } catch { GpuError { message } => message }
+}
+
+test "check_context keeps to the model's context and never overflows" {
+    provide { GpuSys } {
+        let c = head_1b()?.config
+        assert c.context_length == 131072
+        assert context_error(c, 72, 131000) == "none"
+        assert context_error(c, 73, 131000).contains("more than the context limit of 131072")
+        assert context_error(c, 131072, 0) == "none"
+        assert context_error(c, 1, 4294967295).contains("4294967296 tokens")
+        // A file that gives no context length.
+        c.context_length = 0
+        assert context_error(c, 73, 131000) == "none"
+        assert context_error(c, 1, 4294967295).contains("more than the context limit")
+    }
+}
+
 test "3B opens with the right config" {
     provide { GpuSys } {
         let g = Gpu.open()?

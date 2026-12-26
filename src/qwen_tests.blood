@@ -218,7 +218,9 @@ test "a scaled Llama without rope_freqs is refused, an unscaled one opens" {
     }
     for scale in ["", "none", "short"] { assert load_error(tiny_llama(scale, false)) == "none" }
     let .Some(c) = parsed(tiny_llama("", false)).1 else { assert false; return }
-    assert !c.split_rope && c.bos == 6
+    assert !c.split_rope && c.bos == 6 && c.context_length == 0
+    let .Some(short) = parsed(tiny_llama("short", false)).1 else { assert false; return }
+    assert short.context_length == 8192
 }
 
 /// The GPT-2 text of byte `b`.
