@@ -73,20 +73,41 @@ priv fn weight_type_ok(t: u32) -> bool { t == 1 || t == 2 || t == 3 || t == 8 ||
 /// Norms and `rope_freqs` are read as plain floats.
 priv fn vector_type_ok(t: u32) -> bool { t == 0 }
 
-priv fn need_weight(names: [str], refs: [TensorRef], name: str) -> TensorRef fails { GpuError } {
+priv fn need_weight(names: [str], refs: [TensorRef], name: str, want_in: u32, want_out: u32) -> TensorRef fails { GpuError } {
     let t = need_tensor(names, refs, name)?
     if !weight_type_ok(t.ggml_type) {
         fail GpuError { message: "unsupported tensor type ${t.ggml_type} (${type_name(t.ggml_type)}) in $name, want F16, Q4_0, Q4_1, Q8_0, Q4_K, Q6_K, or BF16" }
     }
+    if t.n_in != want_in || t.n_out != want_out {
+        fail GpuError { message: "unexpected shape [${t.n_in}, ${t.n_out}] for $name, want [$want_in, $want_out]" }
+    }
     t
 }
 
-priv fn need_vector(names: [str], refs: [TensorRef], name: str) -> TensorRef fails { GpuError } {
+priv fn need_vector(names: [str], refs: [TensorRef], name: str, want_in: u32) -> TensorRef fails { GpuError } {
     let t = need_tensor(names, refs, name)?
     if !vector_type_ok(t.ggml_type) {
         fail GpuError { message: "unsupported tensor type ${t.ggml_type} (${type_name(t.ggml_type)}) in $name, want F32" }
     }
+    if t.n_in != want_in || t.n_out != 1 {
+        fail GpuError { message: "unexpected shape [${t.n_in}, ${t.n_out}] for $name, want [$want_in, 1]" }
+    }
     t
+}
+
+priv fn check_no_overlaps(names: [str], starts: [u64], ends: [u64]) -> () fails { GpuError } {
+    let n = names.len()
+    for i in 0u64..n {
+        let a0 = starts[i]
+        let a1 = ends[i]
+        for j in (i + 1u64)..n {
+            let b0 = starts[j]
+            let b1 = ends[j]
+            if a0 < b1 && b0 < a1 {
+                fail GpuError { message: "overlapping tensor payloads: ${names[i]} and ${names[j]}" }
+            }
+        }
+    }
 }
 
 /// Validates a GGUF header held in `head` and builds the Llama config and weight table.
@@ -109,54 +130,86 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
 
     let names: Vec<str> = []
     let refs: Vec<TensorRef> = []
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
     let it = gguf.TensorIter.new(info)
     while it.next(head) is .Some(t) {
         let .Some(name) = t.name.to_str(head) else { fail GpuError { message: "tensor name is not UTF-8" } }
         if !weight_type_ok(t.elem_type) && !vector_type_ok(t.elem_type) {
             fail GpuError { message: "unsupported tensor type ${t.elem_type} (${type_name(t.elem_type)}) in $name, want F32, F16, Q4_0, Q4_1, Q8_0, Q4_K, Q6_K, or BF16" }
         }
+        if t.n_dims == 0 || t.n_dims > 4 {
+            fail GpuError { message: "unsupported tensor rank ${t.n_dims} in $name" }
+        }
+        if (t.n_dims >= 3 && t.dims[2] != 1) || (t.n_dims >= 4 && t.dims[3] != 1) {
+            fail GpuError { message: "unexpected higher dimensions in $name" }
+        }
+        let start = info.data_offset + t.offset
+        let end = start + t.byte_len
+        if end < start || end > file_len {
+            fail GpuError { message: "tensor $name extends past end of file" }
+        }
         names.push(name)
         refs.push(to_ref(t, info.data_offset))
+        starts.push(start)
+        ends.push(end)
     }
     if names.len() != info.tensor_count { fail GpuError { message: "tensor table ended early" } }
+
+    let n_layers = need_u32(head, "llama.block_count")?
+    let n_embd = need_u32(head, "llama.embedding_length")?
+    let n_ff = need_u32(head, "llama.feed_forward_length")?
+    let heads = need_u32(head, "llama.attention.head_count")?
+    let kv_heads = need_u32(head, "llama.attention.head_count_kv")?
+    if heads == 0 || kv_heads == 0 || n_embd == 0 || n_ff == 0 {
+        fail GpuError { message: "invalid zero model dimension in GGUF metadata" }
+    }
+    let head_dim = gguf.get_u32(head, "llama.attention.key_length") ?? (n_embd / heads)
+    if head_dim == 0 || head_dim % 2 != 0 {
+        fail GpuError { message: "invalid head_dim $head_dim in GGUF metadata" }
+    }
+    let q_dim = heads * head_dim
+    let kv_dim = kv_heads * head_dim
 
     let token_embd = need_tensor(names, refs, "token_embd.weight")?
     // Q4_1 has a matrix product kernel but no embed kernel.
     if !weight_type_ok(token_embd.ggml_type) || token_embd.ggml_type == 3 {
         fail GpuError { message: "token_embd.weight has type ${token_embd.ggml_type} (${type_name(token_embd.ggml_type)}), want F16, Q4_0, Q8_0, Q4_K, Q6_K, or BF16" }
     }
-    let rope_freqs = need_vector(names, refs, "rope_freqs.weight")?
-    let output_norm = need_vector(names, refs, "output_norm.weight")?
-    let output = if names.contains("output.weight") { need_weight(names, refs, "output.weight")? } else { token_embd }
+    if token_embd.n_in != n_embd || token_embd.n_out == 0 {
+        fail GpuError { message: "unexpected shape [${token_embd.n_in}, ${token_embd.n_out}] for token_embd.weight, want [$n_embd, >0]" }
+    }
+    let n_vocab = token_embd.n_out
+    let rope_freqs = need_vector(names, refs, "rope_freqs.weight", head_dim / 2)?
+    let output_norm = need_vector(names, refs, "output_norm.weight", n_embd)?
+    let output = if names.contains("output.weight") { need_weight(names, refs, "output.weight", n_embd, n_vocab)? } else { token_embd }
 
-    let n_layers = need_u32(head, "llama.block_count")?
     let layers: Vec<Layer> = []
     for l in 0u32..n_layers {
         let p = "blk.$l."
         layers.push(Layer {
-            attn_norm: need_vector(names, refs, "${p}attn_norm.weight")?,
-            attn_q: need_weight(names, refs, "${p}attn_q.weight")?,
-            attn_k: need_weight(names, refs, "${p}attn_k.weight")?,
-            attn_v: need_weight(names, refs, "${p}attn_v.weight")?,
-            attn_output: need_weight(names, refs, "${p}attn_output.weight")?,
-            ffn_norm: need_vector(names, refs, "${p}ffn_norm.weight")?,
-            ffn_gate: need_weight(names, refs, "${p}ffn_gate.weight")?,
-            ffn_up: need_weight(names, refs, "${p}ffn_up.weight")?,
-            ffn_down: need_weight(names, refs, "${p}ffn_down.weight")?,
+            attn_norm: need_vector(names, refs, "${p}attn_norm.weight", n_embd)?,
+            attn_q: need_weight(names, refs, "${p}attn_q.weight", n_embd, q_dim)?,
+            attn_k: need_weight(names, refs, "${p}attn_k.weight", n_embd, kv_dim)?,
+            attn_v: need_weight(names, refs, "${p}attn_v.weight", n_embd, kv_dim)?,
+            attn_output: need_weight(names, refs, "${p}attn_output.weight", q_dim, n_embd)?,
+            ffn_norm: need_vector(names, refs, "${p}ffn_norm.weight", n_embd)?,
+            ffn_gate: need_weight(names, refs, "${p}ffn_gate.weight", n_embd, n_ff)?,
+            ffn_up: need_weight(names, refs, "${p}ffn_up.weight", n_embd, n_ff)?,
+            ffn_down: need_weight(names, refs, "${p}ffn_down.weight", n_ff, n_embd)?,
         })
     }
 
-    let n_embd = need_u32(head, "llama.embedding_length")?
-    let heads = need_u32(head, "llama.attention.head_count")?
-    let head_dim = gguf.get_u32(head, "llama.attention.key_length") ?? (n_embd / heads)
+    check_no_overlaps(names, starts, ends)?
+
     let config = Config {
         layers: n_layers,
         n_embd: n_embd,
-        n_ff: need_u32(head, "llama.feed_forward_length")?,
+        n_ff: n_ff,
         heads: heads,
-        kv_heads: need_u32(head, "llama.attention.head_count_kv")?,
+        kv_heads: kv_heads,
         head_dim: head_dim,
-        n_vocab: token_embd.n_out,
+        n_vocab: n_vocab,
         bos: need_u32(head, "tokenizer.ggml.bos_token_id")?,
         eos: need_u32(head, "tokenizer.ggml.eos_token_id")?,
         rope_base: need_f32(head, "llama.rope.freq_base")?,
