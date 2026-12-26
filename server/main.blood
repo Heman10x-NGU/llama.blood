@@ -55,8 +55,10 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
 
 /// The file name without `.gguf`.
 priv fn model_name(path: str) -> str {
-    let i = std.text.rfind(path, "/") ?? std.u64.MAX
-    let name: str = if i == std.u64.MAX { path.clone() } else { path[i + 1..path.len()].clone() }
+    let a = std.text.rfind(path, "/") ?? std.u64.MAX
+    let b = std.text.rfind(path, "\\") ?? std.u64.MAX
+    let sep = if a == std.u64.MAX { b } else if b == std.u64.MAX { a } else if a > b { a } else { b }
+    let name: str = if sep == std.u64.MAX { path.clone() } else { path[sep + 1..path.len()].clone() }
     if name.ends_with(".gguf") { name[0..name.len() - 5].clone() } else { name }
 }
 
