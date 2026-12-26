@@ -47,7 +47,7 @@ priv fn sampler(dir: str) -> bcpp.Sampler needs { std.sys.Fs } fails { bcpp.GpuE
 }
 
 priv fn save_dist(s: bcpp.Sampler, mut logits: Vec<f32>, dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
-    let c = s.dist(mut logits)
+    let c = s.dist(mut logits)?
     let b: Vec<u8> = []
     for x in c {
         b.push_u32_le(x.id)
@@ -95,7 +95,7 @@ priv fn sample_bench(model: str) needs { bcpp.GpuSys, std.sys.Stdio } fails { bc
     for _i in 0u32..300 {
         let t0 = std.perf.now_ns()
         let row = gr.logits_row(0)?
-        let tok = s.sample(mut row)
+        let tok = s.sample(mut row)?
         s.accept(tok)
         times.push(std.perf.now_ns() - t0)
     }

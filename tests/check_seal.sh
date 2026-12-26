@@ -1,14 +1,25 @@
 #!/usr/bin/env bash
+# The CLI must stay unable to open a socket (V2_UPGRADE_PLAN.md section 2.4). Run it after a build.
+# Fails closed: a missing binary, or nm or otool failing, is a failure. Only grep's "no match"
+# (exit 1) is allowed where a match would be the fault.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-grep -qxF '    caps: [.Env, .Fs, .Process, .Stdio, .Tty]' src/package.blood
-# `! grep` does not stop a script under `set -e`, so test it explicitly.
-if grep -nE '\.Net|"http"' src/package.blood; then echo "network access declared in the CLI package"; exit 1; fi
+bin=blood_cpp
+[ -f "$bin" ] && [ -x "$bin" ] || { echo "no executable $bin: build it first"; exit 1; }
+grep -qxF '    caps: [.Env, .Fs, .Process, .Stdio, .Tty]' src/package.blood || { echo "the CLI package capability list changed"; exit 1; }
+rc=0; grep -nE '\.Net|"http"' src/package.blood || rc=$?
+if [ "$rc" -eq 0 ]; then echo "network access declared in the CLI package"; exit 1; fi
+[ "$rc" -eq 1 ] || { echo "grep failed on src/package.blood (exit $rc)"; exit 1; }
+syms=$(nm -u "$bin") || { echo "nm failed on $bin"; exit 1; }
+[ -n "$syms" ] || { echo "nm listed no undefined symbols in $bin, so the check proves nothing"; exit 1; }
 bad='_?(socket|socketpair|connect|bind|listen|accept|getaddrinfo|gethostbyname|send|sendto|sendmsg|recv|recvfrom|recvmsg)(@.*)?$'
-n=$(nm -u blood_cpp | awk '{print $NF}' | grep -cE "^$bad" || true)
-[ "$n" -eq 0 ] || { echo "network symbols in the CLI: $n"; exit 1; }
+rc=0; hits=$(printf '%s\n' "$syms" | awk '{print $NF}' | grep -E "^$bad") || rc=$?
+if [ "$rc" -eq 0 ]; then echo "network symbols in the CLI:"; echo "$hits"; exit 1; fi
+[ "$rc" -eq 1 ] || { echo "symbol scan failed (exit $rc)"; exit 1; }
 if [ "$(uname)" = Darwin ]; then
-  extra=$(otool -L blood_cpp | tail -n +2 | awk '{print $1}' | grep -vE '/(Metal|Foundation|libSystem\.B\.dylib|libobjc\.A\.dylib)$' || true)
-  [ -z "$extra" ] || { echo "unexpected library: $extra"; exit 1; }
+  libs=$(otool -L "$bin") || { echo "otool failed on $bin"; exit 1; }
+  rc=0; extra=$(printf '%s\n' "$libs" | tail -n +2 | awk '{print $1}' | grep -vE '/(Metal|Foundation|libSystem\.B\.dylib|libobjc\.A\.dylib)$') || rc=$?
+  if [ "$rc" -eq 0 ]; then echo "unexpected library: $extra"; exit 1; fi
+  [ "$rc" -eq 1 ] || { echo "library scan failed (exit $rc)"; exit 1; }
 fi
 echo "seal ok"

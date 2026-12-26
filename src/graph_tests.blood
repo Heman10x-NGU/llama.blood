@@ -87,7 +87,7 @@ test "logits_row agrees with the decode argmax" {
         let row = gr.logits_row(0)?
         assert row.len() == 128256 && all_finite(row)
         let s = Sampler.new(SampleParams.greedy())
-        assert s.sample(mut row) == t[0] && t[0] == 12366
+        assert s.sample(mut row)? == t[0] && t[0] == 12366
         let bad = try { let _x = gr.logits_row(1)?; "none" } catch { GpuError { message } => message }
         assert bad != "none"
     }
@@ -109,7 +109,7 @@ test "a one-token prompt decodes with an empty prefill" {
         let row = gr.logits_row(0)?
         assert all_finite(row)
         let s = Sampler.new(SampleParams { temperature: 0.8f32, top_k: 40, top_p: 0.95f32, min_p: 0.05f32, repeat_penalty: 1.0f32, repeat_last_n: 64, seed: 1 })
-        let tok = s.sample(mut row)
+        let tok = s.sample(mut row)?
         assert tok < 128256
     }
 }

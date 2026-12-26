@@ -1,9 +1,12 @@
 """PR 1 sampler check. Usage (from the repo root): check_sampler.py MODEL
 
-Part 1: 200 random logit vectors, a third of them with many equal logits, and random settings
-for every filter. `gate1_run sample-dist DIR` runs `Sampler.dist`; a NumPy version of the same
-chain (penalties, top-k, top-p, min-p, temperature; float32 like the Blood code) is the
+Part 1: 200 random logit vectors, a third of them with many equal logits, some with banned
+tokens (-FLT_MAX or -Inf, as `ignore_eos` masks), and random settings for every filter.
+`gate1_run sample-dist DIR` runs `Sampler.dist`; a NumPy version of the same chain (penalties,
+top-k, top-p, min-p, temperature; f32 logits and f64 normalization like the Blood code) is the
 reference. The kept IDs must be equal, in order, and each probability must agree within 1e-5.
+Then 4 vectors the sampler must refuse (empty of drawable tokens, NaN, +Inf): `sample-dist`
+must exit nonzero.
 
 Part 2: 20 real prompts (tests/expected/greedy_1b.json) on MODEL. `gate1_run prompt-dist MODEL DIR`
 runs the prompt through the real graph and samples the first new token's distribution. That
@@ -12,9 +15,12 @@ llama-server b13707 with `post_sampling_probs: true` and `n_probs: 40` within 0.
 either side keeps (an ID the other side drops counts as 0). The settings rotate over four sets,
 one with a repeat penalty over the prompt tokens.
 
-Any failure exits nonzero. The last line is PASS or FAIL.
+Every distribution is validated first: finite probabilities in (0, 1], summing to 1 within 1e-4,
+unique IDs inside the vocabulary, and as many IDs as probabilities. Logits read back must be
+finite. Any failure exits nonzero. The last line is PASS or FAIL.
 """
 import json
+import math
 import os
 import socket
 import struct
@@ -42,28 +48,38 @@ REAL_SETTINGS = [
 ]
 
 F32 = np.float32
+FLT_MAX = F32(np.finfo(np.float32).max)
+SUM_TOL = 1e-4
 
 
 def ref_dist(logits, temp, top_k, top_p, min_p, penalty, last_n, recent):
-    """The chain of src/sampler.blood in float32, ties toward the lower ID."""
+    """The chain of src/sampler.blood, ties toward the lower ID. None when nothing can be drawn."""
     l = np.array(logits, dtype=F32)
+    n = len(l)
     if penalty != 1.0:
         window = recent[-last_n:] if last_n > 0 else []
         for t in dict.fromkeys(window):
+            if t >= n or l[t] <= -FLT_MAX:
+                continue
             v = l[t]
-            l[t] = v * F32(penalty) if v <= 0 else v / F32(penalty)
-    n = len(l)
+            with np.errstate(over="ignore"):
+                w = v * F32(penalty) if v <= 0 else v / F32(penalty)
+            l[t] = min(w, FLT_MAX)
     if temp <= 0:
-        return [int(np.argmax(l))], [1.0]
+        best = int(np.argmax(l))
+        return None if l[best] <= -FLT_MAX else ([best], [1.0])
     k = n if top_k == 0 or top_k > n else top_k
     order = np.lexsort((np.arange(n), -l))[:k]
+    order = order[l[order] > -FLT_MAX]
+    if len(order) == 0:
+        return None
     vals = l[order]
     if top_p < 1.0:
-        p = softmax32(vals, F32(1.0))
-        s, keep = F32(0.0), len(order)
+        p = softmax(vals, 1.0)
+        s, keep = 0.0, len(order)
         for i in range(len(order)):
-            s = F32(s + p[i])
-            if s >= F32(top_p):
+            s += float(p[i])
+            if s >= float(F32(top_p)):
                 keep = i + 1
                 break
         order, vals = order[:keep], vals[:keep]
@@ -73,14 +89,19 @@ def ref_dist(logits, temp, top_k, top_p, min_p, penalty, last_n, recent):
         while keep < len(vals) and vals[keep] >= floor:
             keep += 1
         order, vals = order[:keep], vals[:keep]
-    return [int(x) for x in order], [float(x) for x in softmax32(vals, F32(temp))]
+    p = softmax(vals, float(F32(temp)))
+    keep = len(p)
+    while keep > 1 and p[keep - 1] <= 0:
+        keep -= 1
+    return [int(x) for x in order[:keep]], [float(x) for x in p[:keep]]
 
 
-def softmax32(vals, temp):
-    e = np.exp((vals - vals[0]) / temp).astype(F32)
-    s = F32(0.0)
+def softmax(vals, temp):
+    """Probabilities as f32, normalized in f64 like src/sampler.blood."""
+    e = np.exp((vals.astype(np.float64) - float(vals[0])) / temp)
+    s = 0.0
     for x in e:
-        s = F32(s + x)
+        s += float(x)
     return (e / s).astype(F32)
 
 
@@ -104,11 +125,37 @@ def run(cmd):
         raise RuntimeError(f"{' '.join(cmd)} exited {r.returncode}: {r.stderr.strip()[-400:]}")
 
 
-def same_dist(ids, ps, rids, rps):
+def valid_dist(ids, ps, n_vocab):
+    """None when (ids, ps) is a well-formed distribution, else what is wrong."""
+    if len(ids) != len(ps):
+        return f"{len(ids)} IDs but {len(ps)} probabilities"
+    if not ids:
+        return "no tokens kept"
+    if len(set(ids)) != len(ids):
+        return "an ID is kept twice"
+    if any(t < 0 or t >= n_vocab for t in ids):
+        return "an ID is outside the vocabulary"
+    for p in ps:
+        if math.isnan(p) or math.isinf(p) or p <= 0.0 or p > 1.0:
+            return f"bad probability {p!r}"
+    total = math.fsum(ps)
+    if not abs(total - 1.0) <= SUM_TOL:
+        return f"probabilities sum to {total!r}"
+    return None
+
+
+def same_dist(ids, ps, ref, n_vocab):
+    """None when ours is valid and equals the reference, else what is wrong."""
+    err = valid_dist(ids, ps, n_vocab)
+    if err:
+        return f"ours is invalid: {err}"
+    if ref is None:
+        return "the reference has nothing to draw, but ours kept tokens"
+    rids, rps = ref
     if ids != rids:
         return f"kept IDs differ: ours {ids[:8]}... ({len(ids)}), ref {rids[:8]}... ({len(rids)})"
-    worst = max((abs(a - b) for a, b in zip(ps, rps)), default=0.0)
-    if worst > PROB_TOL:
+    worst = max(abs(a - b) for a, b in zip(ps, rps))
+    if not worst <= PROB_TOL:
         return f"probability differs by {worst:.2e}"
     return None
 
@@ -124,36 +171,67 @@ def random_case(rng, k):
         logits = rng.uniform(-10, 10, n).astype(F32)
     if k % 17 == 0:
         logits[:] = F32(1.25)
+    if k % 5 == 0 and n > 1:
+        # Bans, as ignore_eos masks them, but never all of them.
+        m = rng.integers(0, n, max(1, n // 10))
+        logits[m] = -FLT_MAX if k % 2 == 0 else -np.inf
+        logits[int(rng.integers(0, n))] = F32(0.5)
     temp = float(rng.choice([0.0, 0.3, 0.8, 1.0, 1.7]))
     top_k = int(rng.choice([0, 1, 5, 40, n + 3]))
     top_p = float(rng.choice([1.0, 0.95, 0.7, 0.5, 0.1, 0.0]))
     min_p = float(rng.choice([0.0, 0.0, 0.05, 0.2, 0.9]))
     penalty = float(rng.choice([1.0, 1.0, 1.1, 0.8, 2.0]))
     last_n = int(rng.choice([0, 4, 64]))
-    recent = [int(x) for x in rng.integers(0, n, int(rng.integers(0, 12)))]
+    recent = [int(x) for x in rng.integers(0, n + 5, int(rng.integers(0, 12)))]
     return logits, (temp, top_k, top_p, min_p, penalty, last_n, recent)
+
+
+def gate1_dist(d, logits, prm):
+    """Runs sample-dist; returns (ok, ids, ps)."""
+    logits.astype("<f4").tofile(os.path.join(d, "logits.bin"))
+    write_params(d, *prm)
+    r = subprocess.run(["./gate1_run", "sample-dist", d], capture_output=True, text=True)
+    if r.returncode != 0:
+        return False, [], []
+    ids, ps = read_dist(d)
+    return True, ids, ps
 
 
 def part_random(tmp):
     rng = np.random.default_rng(20261226)
-    bad, ties = 0, 0
+    bad, ties, banned = 0, 0, 0
     for k in range(N_RANDOM):
         logits, prm = random_case(rng, k)
         d = os.path.join(tmp, f"r{k}")
         os.makedirs(d)
-        logits.astype("<f4").tofile(os.path.join(d, "logits.bin"))
-        write_params(d, *prm)
-        run(["./gate1_run", "sample-dist", d])
-        ids, ps = read_dist(d)
-        rids, rps = ref_dist(logits, *prm)
+        ran, ids, ps = gate1_dist(d, logits, prm)
+        ref = ref_dist(logits, *prm)
         if len(set(logits.tolist())) < len(logits):
             ties += 1
-        err = same_dist(ids, ps, rids, rps)
-        if err:
+        if (logits <= -FLT_MAX).any():
+            banned += 1
+        err = same_dist(ids, ps, ref, len(logits)) if ran else ("sample-dist failed" if ref is not None else None)
+        if err is not None:
             print(f"FAIL random case {k} (n {len(logits)}, settings {prm[:6]}): {err}")
             bad += 1
-    print(f"part 1: {N_RANDOM - bad}/{N_RANDOM} random vectors match NumPy ({ties} have equal logits)")
-    return bad == 0
+    print(f"part 1: {N_RANDOM - bad}/{N_RANDOM} random vectors match NumPy ({ties} have equal logits, {banned} have banned tokens)")
+    refuse = {
+        "all banned": np.array([-FLT_MAX, -np.inf, -FLT_MAX], dtype=F32),
+        "all banned, greedy": np.array([-np.inf, -np.inf], dtype=F32),
+        "NaN": np.array([1.0, np.nan, 0.5], dtype=F32),
+        "+Inf": np.array([1.0, np.inf], dtype=F32),
+    }
+    refused_bad = 0
+    for i, (name, logits) in enumerate(refuse.items()):
+        d = os.path.join(tmp, f"x{i}")
+        os.makedirs(d)
+        temp = 0.0 if "greedy" in name else 0.8
+        ran, _, _ = gate1_dist(d, logits, (temp, 40, 0.95, 0.05, 1.0, 64, []))
+        if ran:
+            print(f"FAIL refuse case {name}: sample-dist accepted it")
+            refused_bad += 1
+    print(f"part 1: {len(refuse) - refused_bad}/{len(refuse)} vectors with nothing valid to draw are refused")
+    return bad == 0 and refused_bad == 0
 
 
 def free_port():
@@ -200,7 +278,7 @@ def part_server(model, tmp):
         srv.terminate()
         srv.wait()
     bad, worst_all = 0, 0.0
-    for k, (e, ref) in enumerate(zip(entries, refs)):
+    for k, (e, server) in enumerate(zip(entries, refs)):
         temp, top_k, top_p, min_p, pen, last_n = REAL_SETTINGS[k % len(REAL_SETTINGS)]
         ids = [int(x) for x in e["prompt_ids"]]
         d = os.path.join(tmp, f"p{k}")
@@ -211,23 +289,30 @@ def part_server(model, tmp):
         run(["./gate1_run", "prompt-dist", model, d])
         ours_ids, ours_ps = read_dist(d)
         logits = np.fromfile(os.path.join(d, "logits.bin"), "<f4")
-        rids, rps = ref_dist(logits, temp, top_k, top_p, min_p, pen, last_n, ids)
-        err = same_dist(ours_ids, ours_ps, rids, rps)
-        if err:
-            print(f"FAIL prompt {k}: Blood and NumPy disagree on our logits: {err}")
+        if len(logits) == 0 or not np.isfinite(logits).all():
+            print(f"FAIL prompt {k}: the logits read back are empty or not finite")
+            bad += 1
+            continue
+        ref = ref_dist(logits, temp, top_k, top_p, min_p, pen, last_n, ids)
+        err = same_dist(ours_ids, ours_ps, ref, len(logits))
+        if err is None:
+            err = valid_dist(list(server), list(server.values()), len(logits))
+            err = f"the server's distribution is invalid: {err}" if err else None
+        if err is not None:
+            print(f"FAIL prompt {k}: {err}")
             bad += 1
             continue
         ours = dict(zip(ours_ids, ours_ps))
         # The server lists at most N_PROBS IDs; compare everything it lists and everything we keep
         # that ranks within N_PROBS.
-        keys = set(ref) | set(ours_ids[:N_PROBS])
-        worst = max(abs(ours.get(t, 0.0) - ref.get(t, 0.0)) for t in keys)
+        keys = set(server) | set(ours_ids[:N_PROBS])
+        worst = max(abs(ours.get(t, 0.0) - server.get(t, 0.0)) for t in keys)
+        ok = worst <= SERVER_TOL
         worst_all = max(worst, worst_all)
-        dropped = sorted(set(ref) ^ set(ours_ids))
-        status = "ok " if worst <= SERVER_TOL else "BAD"
-        print(f"{status} prompt {k:2}: kept ours {len(ours_ids):2} server {len(ref):2}, worst prob gap {worst:.4f}"
+        dropped = sorted(set(server) ^ set(ours_ids))
+        print(f"{'ok ' if ok else 'BAD'} prompt {k:2}: kept ours {len(ours_ids):2} server {len(server):2}, worst prob gap {worst:.4f}"
               + (f", kept by one side only {dropped}" if dropped else ""))
-        if worst > SERVER_TOL:
+        if not ok:
             bad += 1
     print(f"part 2: {len(entries) - bad}/{len(entries)} prompts within {SERVER_TOL} of llama-server, worst gap {worst_all:.4f}")
     return bad == 0 and len(entries) == 20

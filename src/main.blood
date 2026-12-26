@@ -122,6 +122,7 @@ priv fn SampleFlags.params(mut f: SampleFlags, chat: bool) -> SampleParams needs
     let p = f.p
     if p.temperature < 0.0f32 { fail GpuError { message: "--temp must be 0 or more, got ${p.temperature}" } }
     if p.top_p < 0.0f32 || p.top_p > 1.0f32 { fail GpuError { message: "--top-p must be from 0 to 1, got ${p.top_p}" } }
+    if p.min_p < 0.0f32 || p.min_p > 1.0f32 { fail GpuError { message: "--min-p must be from 0 to 1, got ${p.min_p}" } }
     if p.repeat_penalty <= 0.0f32 { fail GpuError { message: "--repeat-penalty must be more than 0, got ${p.repeat_penalty}" } }
     if !f.any && !chat { return SampleParams.greedy() }
     if !f.have_seed && !p.is_plain_greedy() {
@@ -193,8 +194,8 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
         if sampling {
             let _argmax = gr.decode_step([cur], [pos], [s + 1], 1)?
             let row = gr.logits_row(0)?
-            if a.ignore_eos { for e in tok.eog { row[e.to_u64()] = -std.f32.MAX } }
-            t = sampler.sample(mut row)
+            if a.ignore_eos { ban(mut row, tok.eog)? }
+            t = sampler.sample(mut row)?
             sampler.accept(t)
         } else {
             t = gr.decode_step_ex([cur], [pos], [s + 1], 1, a.ignore_eos)?[0]

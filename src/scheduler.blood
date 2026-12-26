@@ -125,8 +125,6 @@ pub fn Agents.step(mut ag: Agents) -> Vec<bool> needs { GpuSys } fails { GpuErro
     }
     let t0 = std.perf.now_ns()
     let out = ag.gr.decode_step_ex(ag.feed_tok, ag.feed_pos, ag.feed_tail, ag.n_agents, ag.ignore_eos)?
-    let t1 = std.perf.now_ns()
-    ag.step_ns.push(t1 - t0)
     ag.step_gpu_ns.push(ag.gr.last_gpu_ns)
     for a in 0u64..n {
         if ag.done[a] { continue }
@@ -135,8 +133,8 @@ pub fn Agents.step(mut ag: Agents) -> Vec<bool> needs { GpuSys } fails { GpuErro
         let t = out[a]
         if !ag.samplers.is_empty() {
             let row = ag.gr.logits_row(a.to_u32())?
-            if ag.ignore_eos { for e in ag.gr.eog { row[e.to_u64()] = -std.f32.MAX } }
-            t = ag.samplers[a].sample(mut row)
+            if ag.ignore_eos { ban(mut row, ag.gr.eog)? }
+            t = ag.samplers[a].sample(mut row)?
             ag.samplers[a].accept(t)
         }
         if !ag.ignore_eos && is_eog(t) {
@@ -147,6 +145,8 @@ pub fn Agents.step(mut ag: Agents) -> Vec<bool> needs { GpuSys } fails { GpuErro
         got[a] = true
         if ag.generated[a].len() >= ag.max_tokens.to_u64() { ag.done[a] = true }
     }
+    // Wall time of the whole step: the GPU work plus every row's readback and draw.
+    ag.step_ns.push(std.perf.now_ns() - t0)
     ag.steps += 1
     got
 }

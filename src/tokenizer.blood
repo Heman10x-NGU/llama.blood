@@ -155,6 +155,9 @@ pub fn Tokenizer.from_head(head: [u8]) -> Tokenizer fails { GpuError } {
         eos: need_u32_kv(head, "tokenizer.ggml.eos_token_id")?,
         eog: [],
     }
+    let nv = tok.vocab.len()
+    if tok.bos.to_u64() >= nv { fail GpuError { message: "BOS token ${tok.bos} is outside the vocabulary of $nv tokens" } }
+    if tok.eos.to_u64() >= nv { fail GpuError { message: "EOS token ${tok.eos} is outside the vocabulary of $nv tokens" } }
     tok.eog.push(tok.eos)
     for name in eog_names() {
         if tok.special_id(name) is .Some(id) {

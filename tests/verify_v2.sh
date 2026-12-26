@@ -31,4 +31,5 @@ case "$stage" in pr1) ;; *) echo "usage: bash tests/verify_v2.sh pr1"; exit 2 ;;
 mkdir -p verify-output
 log="verify-output/v2-$stage-$(date -u +%Y%m%dT%H%M%SZ).log"
 ( "$stage" ) 2>&1 | tee "$log"
-if [ "${PIPESTATUS[0]}" -eq 0 ]; then echo PASS | tee -a "$log"; else echo FAIL | tee -a "$log"; exit 1; fi
+rc=("${PIPESTATUS[@]}")
+if [ "${rc[0]}" -eq 0 ] && [ "${rc[1]}" -eq 0 ]; then echo PASS | tee -a "$log" || exit 1; else printf 'stage exit %s, tee exit %s\nFAIL\n' "${rc[0]}" "${rc[1]}" | tee -a "$log"; exit 1; fi

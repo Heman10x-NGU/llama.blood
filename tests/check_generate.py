@@ -2,20 +2,24 @@
 
 1. Seeds: the same seed twice gives the same bytes, and two seeds give different text, for
    `generate` (plain and `--chat`) and for `agents`, where agent i samples with seed + i, so two
-   agents with the same suffix must differ.
+   agents with the same suffix must differ, and agent 1 of a `--seed 5` run must give the same
+   tokens as a separate one-agent run with `--seed 6`.
 2. Streaming: `generate` on MODEL_3B runs in a pseudo-terminal, and its first output must
    arrive before half of the total run time.
 3. Speed: what sampling adds to a decode step on MODEL_3B must be within 3 percent of a greedy
    step. `gate1_run sample-bench` times that work directly (the logits readback plus one draw at
    `--temp 0.8`), which another GPU job on the machine barely affects. It is compared with the
    fastest greedy step seen, since contention only makes steps slower. The end-to-end ratio of
-   `--temp 0.8` to greedy decode tok/s is printed, not gated: runs swing by 15 to 30 percent on a
-   shared machine, more than the 3 percent this would need to resolve. Runs go in blocks of four,
-   greedy, sampled, sampled, greedy, so a run's place in a burst and slow drift cancel.
+   `--temp 0.8` to greedy decode tok/s is not held to 3 percent: runs swing by 15 to 30 percent on
+   a shared machine, more than the 3 percent this would need to resolve. It must still be at least
+   0.50, which catches a sampler that is broken rather than slow. Runs go in blocks of four,
+   greedy, sampled, sampled, greedy, so a run's place in a burst and slow drift cancel. Every run
+   must give exactly SPEED_N tokens and finite timings, with decode time above zero.
 
 Any failure exits nonzero. The last line is PASS or FAIL.
 """
 import json
+import math
 import os
 import pty
 import select
@@ -28,6 +32,7 @@ import time
 SPEED_BLOCKS = 3
 SPEED_N = 128
 SPEED_SLACK = 0.03
+RATIO_FLOOR = 0.50
 
 
 def run(args):
@@ -64,8 +69,16 @@ def check_seeds(m1, tmp):
         print("BAD agents: seed 5 twice gave different tokens"); bad += 1
     if p[0] == p[1]:
         print("BAD agents: agents 0 and 1 share a suffix and seeds 5 and 6, but gave the same tokens"); bad += 1
+    one = os.path.join(tmp, "one.json")
+    with open(one, "w") as f:
+        json.dump([" Once"], f)
+    solo = ["agents", m1, "--prefix", prefix, "--suffixes", one, "-n", "32", "--ignore-eos", "--json", "--temp", "0.9"]
+    r = json.loads(run(solo + ["--seed", "6"]).decode().strip().splitlines()[-1])["tokens"]
+    if len(r) != 1 or r[0] != p[1]:
+        print("BAD agents: agent 1 of --seed 5 differs from a one-agent run with --seed 6"); bad += 1
     if bad == 0:
-        print("ok  seeds: same seed same bytes, other seed other text (generate, generate --chat, agents)")
+        print("ok  seeds: same seed same bytes, other seed other text (generate, generate --chat, agents), "
+              "agent i uses seed + i")
     return bad
 
 
@@ -105,7 +118,13 @@ def check_stream(m3):
 def decode_tps(m3, prompt_file, extra):
     out = run(["generate", m3, "--file", prompt_file, "-n", str(SPEED_N), "--ignore-eos", "--json"] + extra)
     j = json.loads(out.decode().strip().splitlines()[-1])
-    return SPEED_N * 1000.0 / float(j["decode_ms"])
+    n = len(j["tokens"])
+    if n != SPEED_N:
+        raise RuntimeError(f"generate {' '.join(extra)} gave {n} tokens, not {SPEED_N}")
+    dec, pre = float(j["decode_ms"]), float(j["prefill_ms"])
+    if not (math.isfinite(dec) and math.isfinite(pre) and dec > 0 and pre >= 0):
+        raise RuntimeError(f"generate {' '.join(extra)} reported bad timings: decode_ms {dec}, prefill_ms {pre}")
+    return SPEED_N * 1000.0 / dec
 
 
 def check_speed(m3, tmp):
@@ -134,11 +153,12 @@ def check_speed(m3, tmp):
     print(f"{'ok ' if ok else 'BAD'} speed: sampling adds {us:.0f} us per token ({b.stderr.strip()}), "
           f"{share * 100:.2f}% of the fastest greedy step ({step_us:.0f} us), limit {SPEED_SLACK * 100:.0f}%")
     r = statistics.median(ratios)
-    print(f"    end to end (not gated): median block ratio --temp 0.8 / greedy {r:.3f} ({(r - 1) * 100:+.1f}%), "
+    floor_ok = r >= RATIO_FLOOR
+    print(f"{'ok ' if floor_ok else 'BAD'} end to end (floor {RATIO_FLOOR:.2f}): median block ratio --temp 0.8 / greedy {r:.3f} ({(r - 1) * 100:+.1f}%), "
           f"blocks {[round(x, 3) for x in ratios]}, median greedy {statistics.median(greedy):.1f} tok/s, "
           f"--temp 0.8 {statistics.median(sampled):.1f} tok/s")
     print(f"    greedy runs {[round(x, 1) for x in greedy]}, sampled runs {[round(x, 1) for x in sampled]}")
-    return 0 if ok else 1
+    return (0 if ok else 1) + (0 if floor_ok else 1)
 
 
 def main():
