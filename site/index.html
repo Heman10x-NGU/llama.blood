@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en" data-type="software">
+<head><!--head--></head>
+<body>
+<!--header-->
+<main id="main">
+  <section class="hero" aria-labelledby="hero-h">
+    <div class="wrap">
+      <canvas class="word" data-word aria-hidden="true"></canvas>
+      <div class="hero__row">
+        <h1 id="hero-h">Bare-metal GGUF inference, rebuilt in Blood.</h1>
+        <div><p class="lead">Custom Apple Metal and NVIDIA PTX Tensor Core kernels. One 685 KB CLI with no network capability, and one 1.5 MB server for OpenAI and Anthropic <code>/v1/messages</code> clients. Up to 3.92x faster than llama-server under load.</p>
+        <p class="actions"><a class="btn" href="./download.html">Install</a><a class="btn btn--line" href="./benchmarks.html">View benchmarks</a></p></div>
+      </div>
+      <ul class="proof">
+        <li><a href="./benchmarks.html#nvidia-h100"><b>3.92x</b><span>throughput and 5.75x faster first token than llama-server. H100, 16 requests, one shared prompt</span></a></li>
+        <li><a href="./benchmarks.html#after-a-server-restart"><b>21.6x</b><span>faster first token after a restart with the SSD cache. 0.42 s, down from 9.06 s on an M4</span></a></li>
+        <li><a href="#compare"><b>2.3 MB</b><span>for the CLI and the server together. Ollama is 243 MB and LM Studio is 702 MB</span></a></li>
+        <li><a href="./privacy.html"><b>0</b><span>network symbols in the 685 KB CLI — verified in the compiled binary</span></a></li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="dark" id="use" aria-labelledby="use-h">
+    <div class="wrap">
+      <div class="split"><h2 id="use-h">Swap the base URL, keep your tools</h2><p data-tell aria-live="polite"></p></div>
+      <div class="pick" role="group" aria-label="Ways to use it"><button type="button" data-shell="serve" aria-pressed="true">Serve (Drop-in)</button><button type="button" data-shell="claude" aria-pressed="false">Claude Code</button><button type="button" data-shell="openai" aria-pressed="false">OpenAI SDK</button><button type="button" data-shell="anthropic" aria-pressed="false">Anthropic SDK</button><button type="button" data-shell="cli" aria-pressed="false">Zero-Net CLI</button><button type="button" data-shell="agents" aria-pressed="false">16 Agents</button></div>
+      <pre class="screen" tabindex="0" aria-label="Example"><code data-screen></code></pre>
+    </div>
+  </section>
+
+  <section id="features" aria-labelledby="features-h">
+    <div class="wrap">
+      <h2 id="features-h">The whole engine, from tokenizer to Tensor Core</h2>
+      <ul class="list">
+        <li><h3>Unmodified GGUFs</h3><p>Q4_0, Q4_1, Q4_K, Q6_K, Q8_0, F16, and BF16 weights for Llama 3.1, Llama 3.2, and Qwen3, straight from Hugging Face. No conversion and no Modelfile. <a href="./models.html">Tested models</a></p></li>
+        <li><h3>Metal and PTX kernels</h3><p>Hand-written Metal shaders, inline PTX <code>mma.sync</code> on Tensor Cores, Marlin-style FP16 unpacking, and CUDA Graph replay. No ggml and no cuBLAS.</p></li>
+        <li><h3>OpenAI and Anthropic</h3><p><code>/v1/chat/completions</code>, <code>/v1/messages</code>, and <code>/v1/messages/count_tokens</code>, with SSE streaming and tool calls. Works with Claude Code and both official SDKs. <a href="./server.html">Server</a></p></li>
+        <li><h3>Shared-prefix attention</h3><p>Each pass over the shared KV cache scores 8 agents, so 16 agents take 2 reads per step in place of 16. Every agent keeps a private tail. <a href="./agents.html">How it works</a></p></li>
+        <li><h3>21.6x faster restarts</h3><p>256-token KV blocks go to your SSD, keyed by BLAKE3 hashes of the model and tokens. A 3,106-token prompt answers in 0.42 s, down from 9.06 s.</p></li>
+        <li><h3>Zero-.Net CLI</h3><p>685 KB, compiled without Blood’s network capability. <code>check_seal.sh</code> finds 0 network symbols in the binary. <a href="./privacy.html">What that covers</a></p></li>
+        <li><h3>2.3 MB in total</h3><p>The 685 KB CLI and the 1.5 MB server on a Mac, with the Metal shaders inside. No runtime and no Python.</p></li>
+        <li><h3>Checked math and memory</h3><p>269 of 269 kernel cases match NumPy, 537 of 537 texts match llama-tokenize, and compute-sanitizer reports 0 errors. <a href="./benchmarks.html#verification-and-numerical-precision">Verification</a></p></li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="dark" id="cache" aria-labelledby="cache-h">
+    <div class="wrap">
+      <div class="split"><h2 id="cache-h">Restart the server, keep the prompt</h2>
+        <div><p>One flag, <code>--kv-cache-dir</code>, saves the KV cache to your SSD. After a restart, the server loads the blocks and skips the prefill, even if you only ever run one request.</p><button class="btn" type="button" data-restart>Restart both</button></div></div>
+      <ul class="wait">
+        <li><span>SSD cache</span><i data-fill></i><b data-clock></b></li>
+        <li><span>Empty cache</span><i data-fill></i><b data-clock></b></li>
+      </ul>
+      <p class="note">Time to first token, replayed in real time: 0.64 s and 12.02 s for a 3,175-token prompt, 18.7x on a hot MacBook Air M4 with Llama 3.2 3B Q4_K_M. A cool Mac gave 0.42 s and 9.06 s, 21.6x, for 3,106 tokens. The files were still in the macOS memory cache. <a href="./server.html#save-the-prompt-cache">Set it up</a></p>
+    </div>
+  </section>
+
+  <section class="dark" id="speed" aria-labelledby="speed-h">
+    <div class="wrap">
+      <div class="split"><h2 id="speed-h"><span data-ratio>3.92x</span> the throughput of llama-server</h2><p class="lead">The first token arrives <strong><span data-first>5.75x</span> <span data-way>sooner</span></strong>.</p></div>
+      <div class="picks">
+        <div class="pick" role="group" aria-label="Requests at once"><button type="button" data-req="1" aria-pressed="false">1</button><button type="button" data-req="8" aria-pressed="false">8</button><button type="button" data-req="16" aria-pressed="true">16</button><span>requests at once</span></div>
+        <div class="pick" role="group" aria-label="Model"><button type="button" data-model="3b" aria-pressed="true">Llama 3.2 3B</button><button type="button" data-model="8b" aria-pressed="false">Llama 3.1 8B</button></div>
+        <div class="pick" role="group" aria-label="Hardware"><button type="button" data-hw="h100" aria-pressed="true">H100</button><button type="button" data-hw="l4" aria-pressed="false">L4</button><button type="button" data-hw="m4" aria-pressed="false">MacBook Air M4</button></div>
+      </div>
+      <ul class="race">
+        <li><span>llama.blood</span><canvas aria-hidden="true"></canvas><b data-tps></b><p><b data-ttft></b> first token</p></li>
+        <li><span>llama-server</span><canvas aria-hidden="true"></canvas><b data-tps></b><p><b data-ttft></b> first token</p></li>
+      </ul>
+      <div class="split split--foot"><p data-verdict aria-live="polite"></p>
+        <p class="note">Q4_K_M over HTTP with a long shared prompt. llama-server b13707 runs at the best setting we tried. The 8B model was measured on NVIDIA only. <a href="./benchmarks.html">See every result</a></p></div>
+    </div>
+  </section>
+
+  <section id="agents" aria-labelledby="agents-h">
+    <div class="wrap split"><h2 id="agents-h">Why the gap opens under load</h2><div><p>Agents that share a prompt usually share one copy of its KV cache, and still read it once each on every step. Here one pass serves eight of them.</p><p class="actions"><a class="btn" href="./agents.html">Watch eight agents work</a></p></div></div>
+    <div class="vein" aria-hidden="true"><canvas data-vein></canvas></div>
+    <div class="wrap"><ul class="why">
+      <li><h3>8 agents per read</h3><p>The query rows of 8 agents are scored together against each block of shared keys and values.</p></li>
+      <li><h3>Tensor Cores by hand</h3><p>Inline PTX <code>mma.sync.aligned.m16n8k16</code>, with FP16 inputs and FP32 sums. Weights are decoded once per step for every row.</p></li>
+      <li><h3>CUDA Graph replay</h3><p>The bridge captures each step’s kernel launches and replays them with <code>cuGraphLaunch</code>.</p></li>
+    </ul></div>
+  </section>
+
+  <section class="dark" id="compare" aria-labelledby="compare-h">
+    <div class="wrap">
+      <div class="split"><h2 id="compare-h">Side by side</h2><p>On Llama 3.2 3B Q4_K_M, one request runs at 90 to 95% of llama-server’s speed. With 8 or 16 on a shared prompt, llama.blood runs 1.5 to 3.9 times as fast.</p></div>
+      <div class="table" tabindex="0" role="region" aria-label="llama.blood compared with llama.cpp, Ollama, and LM Studio"><table class="versus">
+        <thead><tr><td></td><th scope="col">llama.blood</th><th scope="col">llama.cpp</th><th scope="col">Ollama</th><th scope="col">LM Studio</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Throughput, 16 agents</th><td><b>2,533 tok/s</b> 3.92x</td><td>646 tok/s</td><td>Not tested</td><td>Not tested</td></tr>
+          <tr><th scope="row">First token, 16 agents</th><td><b>275 ms</b> 5.75x faster</td><td>1,583 ms</td><td>Not tested</td><td>Not tested</td></tr>
+          <tr><th scope="row">GPU memory, 16 agents</th><td><b>3.8 GiB</b> 2.5x less</td><td>9.5 GiB</td><td>Not tested</td><td>Not tested</td></tr>
+          <tr><th scope="row">Prompt cache after a restart</th><td><b>21.6x</b> faster than a cold read</td><td>Yes, experimental</td><td>MLX models only</td><td>MLX only, cleared on unload</td></tr>
+          <tr><th scope="row">Size on a Mac</th><td><b>2.3 MB</b></td><td>18 MB</td><td>243 MB</td><td>702 MB</td></tr>
+          <tr><th scope="row">CLI without network code</th><td><b>Yes</b> 0 symbols</td><td>No, it can fetch models</td><td>No, it calls a server</td><td>No, it calls a server</td></tr>
+          <tr><th scope="row">GPU kernels</th><td>Its own Metal and PTX</td><td>Its own, in ggml</td><td>From llama.cpp and MLX</td><td>From llama.cpp and MLX</td></tr>
+          <tr><th scope="row">Hardware</th><td>Apple Silicon, NVIDIA on Linux</td><td>Nearly everything, with CPU</td><td>macOS, Windows, Linux</td><td>macOS, Windows, Linux</td></tr>
+          <tr><th scope="row">License</th><td>MIT</td><td>MIT</td><td>MIT</td><td>Closed app</td></tr>
+          <tr><th scope="row">Read more</th><td><a href="./docs.html">Get started</a></td><td><a href="./vs-llama-cpp.html">Compare</a></td><td><a href="./vs-ollama.html">Compare</a></td><td><a href="./vs-lm-studio.html">Compare</a></td></tr>
+        </tbody></table></div>
+      <p class="note">Speed and memory: Llama 3.2 3B Q4_K_M on an NVIDIA H100, 16 requests over HTTP. Memory depends on flags: we ran <code>--ctx 4096 --tail 512</code>, and llama-server ran <code>-c 65536 -np 16</code>, which is 4,096 tokens per slot. The restart figure compares llama.blood with itself on an M4. We haven’t timed the disk cache of llama.cpp. <a href="./benchmarks.html">See every result</a>. Size: our two built programs, and the Apple Silicon downloads of the others on 26 December 2026.</p>
+    </div>
+  </section>
+
+  <section id="needs" aria-labelledby="needs-h">
+    <div class="wrap split">
+      <div><h2 id="needs-h">Will it run on yours?</h2><p class="actions"><a class="btn" href="./models.html">See the models</a></p></div>
+      <dl>
+        <div><dt>Mac</dt><dd>Apple Silicon with macOS 15 or later</dd></div>
+        <div><dt>Linux</dt><dd>x86-64 with an NVIDIA GPU, tested on L4 and H100</dd></div>
+        <div><dt>Models</dt><dd>Llama 3.2 1B and 3B, Llama 3.1 8B, Qwen3 0.6B and 4B, and Qwen3 32B on NVIDIA</dd></div>
+        <div><dt>Not yet</dt><dd>Windows, AMD and Intel GPUs, CPU only, and images</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <section class="dark" id="faq" aria-labelledby="faq-h">
+    <div class="wrap split split--top">
+      <h2 id="faq-h">What engineers ask</h2>
+      <div class="faq"><!--faq--></div>
+    </div>
+  </section>
+</main>
+<footer>
+  <div class="wrap close"><h2>Run your first model</h2><p class="actions"><a class="btn" href="./download.html">Install</a><a class="btn btn--line" href="https://github.com/Heman10x-NGU/llama.blood">Open GitHub</a></p></div>
+  <div class="vein vein--end" aria-hidden="true"><canvas data-vein="back"></canvas></div>
+  <!--footer-->
+</footer>
+<script type="module" src="/src/page.js"></script>
+<script type="module" src="/src/home.js"></script>
+</body>
+</html>

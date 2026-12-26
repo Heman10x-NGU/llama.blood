@@ -17,6 +17,13 @@ Reads GGUF files · A CLI with no network code · An OpenAI and Anthropic API se
 </p>
 
 <p>
+  <a href="https://heman10x-ngu.github.io/llama.blood/"><b>Website &amp; Benchmarks</b></a> ·
+  <a href="https://heman10x-ngu.github.io/llama.blood/download.html"><b>Install</b></a> ·
+  <a href="https://heman10x-ngu.github.io/llama.blood/vs-llama-cpp.html"><b>vs llama.cpp</b></a> ·
+  <a href="https://heman10x-ngu.github.io/llama.blood/docs.html"><b>Docs</b></a>
+</p>
+
+<p>
   <b>If you like bare-metal local inference, drop a star ⭐</b><br>
   PRs welcome for <b>Windows</b>, <b>Vulkan</b>, <b>Gemma / Mistral</b>, and <b>bigger Macs (M1–M5 Pro/Max/Ultra)</b>.
 </p>

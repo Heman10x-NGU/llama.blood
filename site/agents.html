@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en" data-type="software">
+<head><!--head--></head>
+<body class="inner">
+<!--header-->
+<main id="main">
+  <!--lede-->
+  <section aria-label="How the prompt reaches each agent">
+    <div class="vein" role="img" aria-label="Each branch uses the same prompt and carries a separate reply."><canvas data-vein></canvas></div>
+    <div class="wrap hero__foot">
+      <div class="pick" role="group" aria-label="Number of agents"><button type="button" data-n="1" aria-pressed="false">1</button><button type="button" data-n="2" aria-pressed="false">2</button><button type="button" data-n="4" aria-pressed="false">4</button><button type="button" data-n="8" aria-pressed="false">8</button><button type="button" data-n="16" aria-pressed="true">16</button><span>agents</span></div>
+      <button class="quiet" type="button" data-pause>Pause animation</button>
+    </div>
+  </section>
+
+  <section class="dark" id="run" aria-labelledby="run-h">
+    <div class="wrap">
+      <div class="split"><h2 id="run-h">Eight questions, one source file</h2>
+        <div><p>A model rereads its prompt for every word it writes. llama.blood shares those reads between agents, and each agent keeps its own reply.</p><button class="btn" type="button" data-replay>Replay</button></div></div>
+      <ol class="panes" data-panes></ol>
+      <p class="note">A real run on a MacBook Air M4 with Llama 3.1 8B Q4_K_M, replayed at its own speed. The server had already read the 2,300-token file.</p>
+    </div>
+  </section>
+
+  <section id="cache" aria-labelledby="cache-h">
+    <div class="wrap">
+      <div class="split"><h2 id="cache-h">Pick up after a restart</h2>
+        <div><p>Save the prompt cache, the model’s memory of what it has read, to your SSD. After a restart, the server loads it and skips that reading.</p><button class="btn" type="button" data-restart>Restart both</button></div></div>
+      <ul class="wait">
+        <li><span>With the cache</span><i data-fill></i><b data-clock></b></li>
+        <li><span>Empty cache</span><i data-fill></i><b data-clock></b></li>
+      </ul>
+      <p class="note">Time to the first token for a 3,175-token prompt, shown in real time. MacBook Air M4, Llama 3.2 3B Q4_K_M, median of three runs, with the cache files already in memory. <a href="./server.html#save-the-prompt-cache">Set up the cache</a></p>
+    </div>
+  </section>
+
+  <!--read-->
+</main>
+<footer><!--footer--></footer>
+<script type="module" src="/src/page.js"></script>
+<script type="module" src="/src/agents.js"></script>
+</body>
+</html>

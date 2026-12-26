@@ -1,0 +1,21 @@
+{
+  "name": "llama-blood-site",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@fontsource-variable/martian-mono": "^6.0.0",
+    "@fontsource-variable/special-gothic": "^6.0.0",
+    "@fontsource/special-gothic-expanded-one": "^6.0.0"
+  },
+  "devDependencies": {
+    "marked": "^18.4.4",
+    "vite": "^8.4.6"
+  }
+}

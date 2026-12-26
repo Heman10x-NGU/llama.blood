@@ -1,0 +1,16 @@
+{
+  "index": {"title": "llama.blood | Bare-metal GGUF inference, rebuilt in Blood", "description": "A 2.3 MB LLM engine with custom Apple Metal and NVIDIA PTX Tensor Core kernels, a zero-network CLI, and an OpenAI and Anthropic server. Up to 3.92x faster than llama-server on 16 shared-prompt requests."},
+  "download": {"title": "Install llama.blood on macOS and Linux", "description": "Copy-paste install for Apple Silicon and x86-64 Linux with NVIDIA CUDA: build both programs, download a model, and start the server."},
+  "models": {"title": "Models | llama.blood", "description": "The Llama and Qwen3 GGUF files we checked with llama.blood, their sizes, and the weight formats it reads."},
+  "agents": {"title": "Run up to 16 agents on one prompt | llama.blood", "description": "Give up to 16 agents the same long prompt and let llama.blood write their replies together."},
+  "benchmarks": {"title": "Benchmarks and verification | llama.blood", "description": "llama.blood against llama.cpp and vLLM on NVIDIA H100, L4, and MacBook Air M4: throughput, decode, first token, GPU memory, and numerical checks."},
+  "vs-llama-cpp": {"title": "llama.blood vs llama.cpp", "description": "llama.blood and llama.cpp side by side: throughput, first token, memory, size, precision, hardware, and models, with the wins on each side."},
+  "vs-ollama": {"title": "llama.blood vs Ollama", "description": "A 2.3 MB engine with its own GPU kernels next to a 243 MB model manager: size, GGUF import, APIs, caching, and platforms."},
+  "vs-lm-studio": {"title": "llama.blood vs LM Studio", "description": "A 2.3 MB open-source engine next to a 702 MB desktop app: size, source, kernels, caching, headless use, and platforms."},
+  "docs": {"title": "Get started | llama.blood", "description": "Build llama.blood, download a GGUF model, chat in the terminal, and connect your OpenAI or Anthropic client."},
+  "cli": {"title": "Command line | llama.blood", "description": "Every blood_cpp command and flag: generate, agents, info, tokenize, and selfcheck."},
+  "server": {"title": "Server | llama.blood", "description": "Run llama-blood-server: flags, routes, streaming, tool calls, batching, and the prompt cache on your SSD."},
+  "changelog": {"title": "Changelog | llama.blood", "description": "What changed in each version of llama.blood."},
+  "license": {"title": "License | llama.blood", "description": "llama.blood is open source under the MIT license."},
+  "privacy": {"title": "Privacy | llama.blood", "description": "What llama.blood keeps on your computer, and what this website collects."}
+}
