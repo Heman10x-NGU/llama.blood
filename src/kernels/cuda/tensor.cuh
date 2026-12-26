@@ -88,16 +88,23 @@ template <> struct Weights<Q4_1> {
     }
 };
 
-// A block is 144 bytes, so it stays 16-byte aligned. A thread's 16 bytes of codes hold 16 weights of run j
-// in the low four bits and 16 of run j + 1 in the high four.
+// Fast 16-byte load when naturally aligned (standard 32-byte GGUF tensors), with a 2-byte-safe fallback for
+// GGUF files using smaller tensor alignments.
+static __device__ __forceinline__ uint4 load_u4(const uint8_t *p) {
+    if (((uintptr_t)p & 15u) == 0u) return *(const uint4 *)p;
+    return make_uint4(load_u32(p), load_u32(p + 4), load_u32(p + 8), load_u32(p + 12));
+}
+
+// A block is 144 bytes, so it stays 16-byte aligned when the tensor is 16-byte aligned. A thread's 16 bytes
+// of codes hold 16 weights of run j in the low four bits and 16 of run j + 1 in the high four.
 template <> struct Weights<Q4_K> {
     uint4 q;
     __half2 d[2], m[2];
     __device__ __forceinline__ void load(const uint8_t *row, uint32_t c, uint32_t t) {
         const uint8_t *b = row + (size_t)(c / 2) * 144;
         const uint32_t half = c & 1, j = 2 * (t / 2); // runs j and j + 1 of this half of the block
-        const uint4 h = *(const uint4 *)b;
-        q = *(const uint4 *)(b + 16 + 64 * half + 16 * t);
+        const uint4 h = load_u4(b);
+        q = load_u4(b + 16 + 64 * half + 16 * t);
         // Six-bit scales and minimums, one byte per run: ggml packs those of runs 4 to 7 around those of 0 to 3.
         const uint32_t ls = half ? (h.w & 0x0F0F0F0Fu) | (h.y >> 2 & 0x30303030u) : h.y & 0x3F3F3F3Fu;
         const uint32_t lm = half ? (h.w >> 4 & 0x0F0F0F0Fu) | (h.z >> 2 & 0x30303030u) : h.z & 0x3F3F3F3Fu;
@@ -168,9 +175,9 @@ template <> struct Weights<Q8_0> {
 template <> struct Weights<F16> {
     uint4 w[4];
     __device__ __forceinline__ void load(const uint8_t *row, uint32_t c, uint32_t t) {
-        const uint4 *p = (const uint4 *)(row + (size_t)(4 * c + t) * 64);
+        const uint8_t *p = row + (size_t)(4 * c + t) * 64;
 #pragma unroll
-        for (uint32_t i = 0; i < 4; i++) w[i] = p[i];
+        for (uint32_t i = 0; i < 4; i++) w[i] = load_u4(p + 16 * i);
     }
     static __device__ __forceinline__ uint32_t at(uint32_t i, uint32_t t) { return 32 * t + 4 * i; }
     static __device__ __forceinline__ uint32_t spread(uint32_t g) { return g; }

@@ -91,9 +91,10 @@ static __device__ __forceinline__ void mul_mm_pre(const uint8_t *w, const float 
     for (uint32_t c = 0; c * CHUNK < p.n_in; c++) {
         // Rows past the end, and inputs past the end for the formats with blocks of 32, count as zero.
         Weights<Q> f[2];
-        const uint32_t at = c * CHUNK + 32 * t < p.n_in ? c : 0;
+        const bool in_ok = c * CHUNK + 32 * t < p.n_in;
+        const uint32_t at = in_ok ? c : 0, lt = in_ok ? t : 0;
 #pragma unroll
-        for (uint32_t i = 0; i < 2; i++) f[i].load(w + (size_t)min(o0 + 8 * i + g, p.n_out - 1) * p.row_bytes, at, t);
+        for (uint32_t i = 0; i < 2; i++) f[i].load(w + (size_t)min(o0 + 8 * i + g, p.n_out - 1) * p.row_bytes, at, lt);
 #pragma unroll
         for (uint32_t e = tid; e < PRE_R * CHUNK / 4; e += PRE_THREADS) {
             const uint32_t r = e / (CHUNK / 4), i = e % (CHUNK / 4), k = c * CHUNK + 4 * i;

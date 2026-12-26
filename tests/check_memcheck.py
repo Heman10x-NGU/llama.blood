@@ -47,6 +47,7 @@ def inner():
     """The kernel cases. Runs as a child of the sanitizer."""
     todo = [(f"mul_mm_dec {t} n={n}", kc.run_case, ("mul_mm_dec", t, 1024, 64, n)) for t in kc.TYPES for n in (1, 8, 16)]
     todo += [(f"mul_mm_pre {t}", kc.run_case, ("mul_mm_pre", t, 1024, 130, 65)) for t in kc.TYPES]
+    todo += [(f"mul_mm_pre narrow in={ni}", kc.run_case, ("mul_mm_pre", 2, ni, 16, 4)) for ni in (32, 96)]
     todo += [(f"embed {t}", kc.run_case, ("embed", t, 3072, 100, 9)) for t in kc.TYPES if t != 3]
     todo += [(f"embed {t} w=260 last", embed_tail_260, (t,)) for t in (1, 30)]
     todo += [(f.__name__, f, (9,)) for f in (kc.rope_q_split, kc.kv_store_split, kc.rms_norm_heads)]
@@ -63,7 +64,7 @@ def inner():
             print(f"FAIL {label} err={err}")
             bad += 1
     print(f"{len(todo) - bad}/{len(todo)} cases")
-    sys.exit(0 if bad == 0 and len(todo) == 71 else 1)
+    sys.exit(0 if bad == 0 and len(todo) == 73 else 1)
 
 
 def with_dim(d, f, *args):
