@@ -29,7 +29,7 @@ pub struct Tokenizer {
 
 /// Special tokens that end a turn or the text, in the models we know.
 priv fn eog_names() -> Vec<str> {
-    ["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "<end_of_turn>", "<eos>"]
+    ["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<end_of_turn>", "<eos>"]
 }
 
 /// Holds back an incomplete UTF-8 sequence at the end of one token until the next token completes it.

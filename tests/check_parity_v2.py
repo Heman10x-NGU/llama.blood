@@ -35,7 +35,10 @@ N_PROMPTS = 20
 TIE_GAP = 0.03
 MAX_TIES = 2
 # Texts of end-of-generation tokens, as in src/tokenizer.blood.
-EOG_TEXTS = {"<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "<end_of_turn>", "<eos>"}
+EOG_TEXTS = {
+    "<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>",
+    "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<end_of_turn>", "<eos>",
+}
 
 
 def free_port():

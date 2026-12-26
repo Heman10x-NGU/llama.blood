@@ -278,3 +278,18 @@ test "user-defined tokens match in text, unused ones do not, and BOS follows the
     assert t.encode_text("<think>").len() == 7
     assert t.eog == [261u32]
 }
+
+test "qwen3 fim and repo markers are classified as end-of-generation tokens" {
+    let toks: Vec<str> = [byte_text(b) for b in 0u32..256]
+    let types: Vec<u32> = Vec.filled(256, 1u32)
+    for t in ["<|im_end|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>"] { toks.push(t.clone()); types.push(3u32) }
+    let g = Gg.new()
+    g.text("tokenizer.ggml.pre", "qwen2")
+    g.texts("tokenizer.ggml.tokens", toks)
+    g.i32s("tokenizer.ggml.token_type", types)
+    g.texts("tokenizer.ggml.merges", [])
+    g.u32s("tokenizer.ggml.eos_token_id", 256)
+    g.flag("tokenizer.ggml.add_bos_token", false)
+    let tok = try { Tokenizer.from_head(g.head())? } catch { GpuError { .. } => { assert false; return } }
+    assert tok.eog == [256u32, 257, 258, 259]
+}
