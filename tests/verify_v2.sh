@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from the repo root: bash tests/verify_v2.sh pr1|pr2
+# Run from the repo root: bash tests/verify_v2.sh pr1|pr2|pr3a
 # Every stage first runs the frozen `bash tests/verify.sh m5`, then the zero-network seal check,
 # then its own checks. Raw output goes to verify-output/. The last line is PASS or FAIL.
 # Run one stage at a time: two GPU jobs at once distort the speed numbers.
@@ -36,9 +36,28 @@ pr2() {
   done
   py tests/check_agents_v2.py models/l32-3b-q4_k_m.gguf
 }
+pr3a() {
+  run bash tests/fetch_models_v2.sh
+  base
+  # Our tokenizer uses only the CPU, so this check runs beside the kernel and chat checks.
+  local tok_log=verify-output/pr3a-tokenizer.log tok_pid
+  bash tests/py.sh tests/check_tokenizer_v2.py models/qwen3-0.6b-q4_k_m.gguf models/qwen3-4b-q4_k_m.gguf models/l31-8b-q4_k_m.gguf >"$tok_log" 2>&1 &
+  tok_pid=$!
+  py tests/kernel_cases_v2.py
+  py tests/check_chat.py "$M1"
+  py tests/check_chat_qwen3.py models/qwen3-0.6b-q4_k_m.gguf
+  wait "$tok_pid" || { cat "$tok_log"; echo "FAILED: tests/check_tokenizer_v2.py"; exit 1; }
+  run cat "$tok_log"
+  py tests/check_parity_v2.py "$M1" --bos 128000
+  for m in qwen3-0.6b-q4_k_m qwen3-0.6b-q8_0 qwen3-4b-q4_k_m; do
+    py tests/check_parity_v2.py "models/$m.gguf"
+  done
+  py tests/check_parity_v2.py models/l31-8b-q4_k_m.gguf --bos 128000
+  py tests/check_agents_v2.py models/qwen3-4b-q4_k_m.gguf
+}
 
 stage="${1:-}"
-case "$stage" in pr1|pr2) ;; *) echo "usage: bash tests/verify_v2.sh pr1|pr2"; exit 2 ;; esac
+case "$stage" in pr1|pr2|pr3a) ;; *) echo "usage: bash tests/verify_v2.sh pr1|pr2|pr3a"; exit 2 ;; esac
 mkdir -p verify-output
 log="verify-output/v2-$stage-$(date -u +%Y%m%dT%H%M%SZ).log"
 ( "$stage" ) 2>&1 | tee "$log"

@@ -83,6 +83,19 @@ priv fn ChatBuf.mark(mut b: ChatBuf, tok: Tokenizer, name: str) fails { GpuError
 
 priv fn ChatBuf.text(mut b: ChatBuf, s: str) { b.plain.push(s) }
 
+/// Appends the empty thinking block that Qwen3's template writes for `enable_thinking=false`, so the
+/// model answers at once. Goes after `chat_encode`.
+pub fn chat_no_think(tok: Tokenizer, style: ChatStyle, mut ids: Vec<u32>) fails { GpuError } {
+    if style != ChatStyle.ChatMl { fail GpuError { message: "--no-think needs a Qwen3 model" } }
+    let b = ChatBuf { ids: [], plain: "" }
+    b.mark(tok, "<think>")?
+    b.text("\n\n")
+    b.mark(tok, "</think>")?
+    b.text("\n\n")
+    b.flush(tok)
+    for id in b.ids { ids.push(id) }
+}
+
 /// Prompt tokens for `msgs`, ending where the assistant starts to write.
 pub fn chat_encode(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg]) -> Vec<u32> fails { GpuError } {
     let b = ChatBuf { ids: [], plain: "" }

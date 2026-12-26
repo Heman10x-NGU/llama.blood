@@ -20,14 +20,14 @@ priv fn info(path: str) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
     }
 }
 
-/// Prints the token IDs of the UTF-8 text in `file`, BOS first, as a JSON array on one line.
+/// Prints the token IDs of the UTF-8 text in `file`, BOS first if the model wants one, as a JSON array on one line.
 priv fn tokenize(model: str, file: str) needs { std.sys.Fs, std.sys.Stdio } fails { GpuError } {
     let tok = Tokenizer.from_file(model)?
     let text = try { std.sys.Fs.read_text(file)? } catch {
         std.sys.IoError { .. } => fail GpuError { message: "cannot read $file" },
         std.Malformed { .. } => fail GpuError { message: "$file is not UTF-8" },
     }
-    let ids = tok.encode(text, true)
+    let ids = tok.encode(text, tok.add_bos)
     let s: str = "["
     for k in 0u64..ids.len() {
         if k > 0 { s.push(", ") }
@@ -152,6 +152,7 @@ priv struct GenArgs {
     system: str
     have_system: bool
     template: str
+    no_think: bool
     sp: SampleParams
 }
 
@@ -171,8 +172,9 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
         if a.have_system { msgs.push(ChatMsg { role: ChatRole.System, text: a.system.clone() }) }
         msgs.push(ChatMsg { role: ChatRole.User, text: text })
         ids = chat_encode(tok, style, msgs)?
+        if a.no_think { chat_no_think(tok, style, mut ids)? }
     } else {
-        ids = tok.encode(text, true)
+        ids = tok.encode(text, tok.add_bos)
     }
     let np = ids.len()
     if np == 0 { fail GpuError { message: "the prompt has no tokens" } }
@@ -218,11 +220,11 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
 
 /// Parses `generate` flags, in any order after MODEL.
 priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
-    let usage = "usage: blood_cpp generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template $CHAT_TEMPLATE_NAMES] $SAMPLE_USAGE [--ignore-eos] [--json]\n  Greedy unless --chat or a sampling flag is given; then llama.cpp's defaults apply (temp 0.8, top-k 40, top-p 0.95, min-p 0.05).\n  --top-k 0 keeps the whole vocabulary and costs about 13 ms per token."
+    let usage = "usage: blood_cpp generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template $CHAT_TEMPLATE_NAMES] [--no-think] $SAMPLE_USAGE [--ignore-eos] [--json]\n  Greedy unless --chat or a sampling flag is given; then llama.cpp's defaults apply (temp 0.8, top-k 40, top-p 0.95, min-p 0.05).\n  --no-think makes Qwen3 answer without thinking first.\n  --top-k 0 keeps the whole vocabulary and costs about 13 ms per token."
     if args.len() < 2 { fail GpuError { message: usage } }
     let ga = GenArgs {
         model: args[1].clone(), file: "", prompt: "", have_prompt: false, n: 0, ignore_eos: false, json: false,
-        chat: false, system: "", have_system: false, template: "", sp: SampleParams.greedy(),
+        chat: false, system: "", have_system: false, template: "", no_think: false, sp: SampleParams.greedy(),
     }
     let sf = SampleFlags.new()
     let have_n = false
@@ -230,7 +232,7 @@ priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fa
     let i: u64 = 2
     while i < args.len() {
         let f = args[i].clone()
-        if f == "--ignore-eos" { ga.ignore_eos = true } else if f == "--json" { ga.json = true } else if f == "--chat" { ga.chat = true } else if i + 1 < args.len() {
+        if f == "--ignore-eos" { ga.ignore_eos = true } else if f == "--json" { ga.json = true } else if f == "--chat" { ga.chat = true } else if f == "--no-think" { ga.no_think = true } else if i + 1 < args.len() {
             let v = args[i + 1].clone()
             if f == "--file" {
                 ga.file = v
@@ -254,7 +256,7 @@ priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fa
         i += 1
     }
     if (ga.file == "") == !ga.have_prompt || !have_n { fail GpuError { message: usage } }
-    if (ga.have_system || have_template) && !ga.chat { fail GpuError { message: "--system and --chat-template need --chat" } }
+    if (ga.have_system || have_template || ga.no_think) && !ga.chat { fail GpuError { message: "--system, --chat-template, and --no-think need --chat" } }
     ga.sp = sf.params(ga.chat)?
     generate(ga)?
 }
@@ -275,7 +277,7 @@ priv fn agents(model: str, prefix_file: str, suffix_file: str, n: u32, ignore_eo
     let m = Model.open(g, model)?
     let tok = Tokenizer.from_head(m.head)?
     tok.check_model(m.config.n_vocab)?
-    let prefix = tok.encode(read_file(prefix_file)?, true)
+    let prefix = tok.encode(read_file(prefix_file)?, tok.add_bos)
     let texts = parse_suffixes_json(read_file(suffix_file)?)?
     let sufs: Vec<Vec<u32>> = []
     for t in texts { sufs.push(tok.encode(t, false)) }
@@ -358,7 +360,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty,
                 }
                 "generate" => generate_cmd(args)?
                 "agents" => return agents_cmd(args)?
-                _ => fail GpuError { message: "usage: blood_cpp selfcheck | info MODEL | tokenize MODEL FILE | generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template NAME] [SAMPLING] [--ignore-eos] [--json] | agents MODEL --prefix FILE --suffixes FILE -n N [SAMPLING] [--ignore-eos] [--json] [--demo]" }
+                _ => fail GpuError { message: "usage: blood_cpp selfcheck | info MODEL | tokenize MODEL FILE | generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template NAME] [--no-think] [SAMPLING] [--ignore-eos] [--json] | agents MODEL --prefix FILE --suffixes FILE -n N [SAMPLING] [--ignore-eos] [--json] [--demo]" }
             }
             0u8
         } catch {

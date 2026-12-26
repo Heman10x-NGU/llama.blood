@@ -69,14 +69,16 @@ test "3B opens with the right config" {
     }
 }
 
-test "rejects an architecture other than llama" {
+test "rejects an unknown architecture" {
     provide { GpuSys } {
         let m = head_1b()?
         let h = m.head.clone()
         assert parse_error(h, m.file_len) == "none"
         let .Some(sp) = gguf.get_str_span(h, "general.architecture") else { assert false; return }
-        h[sp.offset] = 120u8
-        assert parse_error(h, m.file_len).contains("unsupported architecture xlama")
+        let mamba = std.bytes.of_str("mamba")
+        assert sp.len == mamba.len()
+        for i in 0u64..sp.len { h[sp.offset + i] = mamba[i] }
+        assert parse_error(h, m.file_len).contains("unsupported architecture mamba, want llama or qwen3")
     }
 }
 
@@ -165,9 +167,12 @@ test "rejects a missing tensor" {
         assert at > 0
         h[at] = 88u8
         assert parse_error(h, m.file_len).contains("missing tensor blk.3.ffn_up.weight")
-        let h2 = m.head.clone()
-        h2[name_offset(h2, "rope_freqs.weight")] = 88u8
-        assert parse_error(h2, m.file_len).contains("missing tensor rope_freqs.weight")
+        // Llama 3.2 is a scaled model, so its rope_freqs may not go missing either.
+        for name in ["output_norm.weight", "rope_freqs.weight"] {
+            let h2 = m.head.clone()
+            h2[name_offset(h2, name)] = 88u8
+            assert parse_error(h2, m.file_len).contains("missing tensor $name")
+        }
     }
 }
 

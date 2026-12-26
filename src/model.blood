@@ -1,8 +1,10 @@
-/// Llama model: config, the mapped file as one Metal buffer, the GGUF header bytes, and every weight.
+/// Llama or Qwen3 model: config, the mapped file as one Metal buffer, the GGUF header bytes, and every weight.
 namespace bcpp
 
 @derive(Copy)
 pub struct Config {
+    /// Rotate pairs (i, i + D/2), as Qwen files need, in place of (2i, 2i + 1).
+    pub split_rope: bool
     pub layers: u32
     pub n_embd: u32
     pub n_ff: u32
@@ -18,9 +20,12 @@ pub struct Config {
 }
 
 /// The weights of one transformer block. `off` is an absolute byte offset into the model buffer.
+/// An absent tensor has `n_in == 0`: `attn_q_norm` and `attn_k_norm` exist only in Qwen3.
 @derive(Copy)
 pub struct Layer {
     pub attn_norm: TensorRef
+    pub attn_q_norm: TensorRef
+    pub attn_k_norm: TensorRef
     pub attn_q: TensorRef
     pub attn_k: TensorRef
     pub attn_v: TensorRef
@@ -31,7 +36,8 @@ pub struct Layer {
     pub ffn_down: TensorRef
 }
 
-/// `output` is `token_embd` when the file has no `output.weight`.
+/// `output` is `token_embd` when the file has no `output.weight`. `rope_freqs` is absent (`n_in == 0`)
+/// in a model without RoPE scaling.
 pub struct Weights {
     pub rope_freqs: TensorRef
     pub token_embd: TensorRef

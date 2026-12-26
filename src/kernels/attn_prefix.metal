@@ -212,10 +212,12 @@ kernel void attn_prefix(
     template [[host_name("attn_prefix_b" #B "_r" #R "_d" #D)]] \
     kernel void attn_prefix<B, R, D>(const device float *, const device half *, const device half *, \
         device float *, device float2 *, constant AttnParams &, uint3, uint, uint, uint);
+ATTN_PREFIX(1, 2, 128)
 ATTN_PREFIX(1, 3, 64)
 ATTN_PREFIX(1, 3, 128)
 ATTN_PREFIX(1, 4, 64)
 ATTN_PREFIX(1, 4, 128)
+ATTN_PREFIX(8, 2, 128)
 ATTN_PREFIX(8, 3, 64)
 ATTN_PREFIX(8, 3, 128)
 ATTN_PREFIX(8, 4, 64)

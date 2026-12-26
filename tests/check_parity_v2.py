@@ -12,6 +12,9 @@ For each of the 20 prompt texts in tests/expected/greedy_1b.json:
      (`ignore_eos` bans those, but `top_logprobs` still lists them). The prompt passes only if the
      server's token is the first, ours is the second, and their log-probability gap is under 0.03.
      At most 2 of the 20 prompts may pass that way.
+     The server's list of probabilities leaves out tokens that end inside a UTF-8 character, so the
+     tokens come from `return_tokens`. When the list is short, the probabilities at i come from a
+     second request for one token after the first i.
 
 Any failure exits nonzero. The last line is PASS or FAIL. Median decode tok/s is printed, not gated.
 """
@@ -64,7 +67,21 @@ def start_server(model, port):
     raise RuntimeError("llama-server did not start")
 
 
+def one_step(model, prompt):
+    """The server's probabilities for the token after `prompt`, or None when it leaves them out."""
+    port = free_port()
+    srv = start_server(model, port)
+    try:
+        r = post(port, "/completion", {"prompt": prompt, "n_predict": 1, "temperature": 0, "ignore_eos": True,
+                                       "n_probs": 10, "cache_prompt": False})
+        return next(iter(r["completion_probabilities"]), None)
+    finally:
+        srv.terminate()
+        srv.wait()
+
+
 def server_refs(model, texts):
+    """For each text: prompt IDs, greedy tokens, and probabilities (possibly fewer than the tokens)."""
     port = free_port()
     srv = start_server(model, port)
     refs = []
@@ -72,8 +89,8 @@ def server_refs(model, texts):
         for text in texts:
             ids = post(port, "/tokenize", {"content": text, "add_special": True, "parse_special": True})["tokens"]
             r = post(port, "/completion", {"prompt": ids, "n_predict": N, "temperature": 0, "ignore_eos": True,
-                                           "n_probs": 10, "cache_prompt": False})
-            refs.append((ids, r["completion_probabilities"]))
+                                           "n_probs": 10, "cache_prompt": False, "return_tokens": True})
+            refs.append((ids, [int(t) for t in r["tokens"]], r["completion_probabilities"]))
     finally:
         srv.terminate()
         srv.wait()
@@ -114,10 +131,9 @@ def main():
             raise RuntimeError(f"want {N_PROMPTS} prompts, {PROMPTS} has {len(texts)}")
         refs = server_refs(model, texts)
         with tempfile.TemporaryDirectory() as tmp:
-            for k, (text, (ids, probs)) in enumerate(zip(texts, refs)):
+            for k, (text, (ids, ref, probs)) in enumerate(zip(texts, refs)):
                 g = ours(model, text, tmp)
                 got = [int(t) for t in g["tokens"]]
-                ref = [int(s["id"]) for s in probs]
                 if [int(t) for t in g["prompt_ids"]] != ids:
                     print(f"FAIL prompt {k}: our prompt IDs differ from llama-server's /tokenize")
                     bad += 1
@@ -136,7 +152,9 @@ def main():
                 if i is None:
                     full += 1
                     continue
-                best = top2(probs[i])
+                whole = [int(s["id"]) for s in probs] == ref
+                step = probs[i] if whole else one_step(model, ids + ref[:i])
+                best = top2(step) if step else []
                 if len(best) == 2:
                     (id0, lp0), (id1, lp1) = best
                     gap = lp0 - lp1

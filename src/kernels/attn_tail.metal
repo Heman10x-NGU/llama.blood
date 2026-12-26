@@ -309,14 +309,17 @@ kernel void attn_prefill(
     template [[host_name("attn_tail_b" #B "_r" #R "_d" #D)]] \
     kernel void attn_tail<B, R, D>(const device float *, const device half *, const device half *, \
         device float *, device float2 *, constant AttnParams &, const device uint *, uint2, uint, uint, uint);
+ATTN_TAIL(1, 2, 128)
 ATTN_TAIL(1, 3, 64)
 ATTN_TAIL(1, 3, 128)
 ATTN_TAIL(1, 4, 64)
 ATTN_TAIL(1, 4, 128)
+ATTN_TAIL(8, 2, 128)
 ATTN_TAIL(8, 3, 64)
 ATTN_TAIL(8, 3, 128)
 ATTN_TAIL(8, 4, 64)
 ATTN_TAIL(8, 4, 128)
+ATTN_TAIL(16, 2, 128)
 ATTN_TAIL(16, 3, 64)
 ATTN_TAIL(16, 3, 128)
 ATTN_TAIL(16, 4, 64)
@@ -327,6 +330,7 @@ ATTN_TAIL(16, 4, 128)
     template [[host_name("attn_prefill_r" #R "_d" #D)]] \
     kernel void attn_prefill<R, D>(const device float *, const device half *, const device half *, \
         device float *, constant AttnParams &, constant uint &, uint2, uint, uint, uint);
+ATTN_PREFILL(2, 128)
 ATTN_PREFILL(3, 64)
 ATTN_PREFILL(3, 128)
 ATTN_PREFILL(4, 64)

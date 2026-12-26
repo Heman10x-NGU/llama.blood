@@ -168,36 +168,51 @@ static inline float2 rot_pair(float a, float b, float f, uint pos) {
     return float2(ac - bs, as + bc);
 }
 
+// Two pair layouts. SPLIT false rotates (2i, 2i + 1), as Llama GGUF files expect, because their
+// converter permutes attn_q and attn_k. SPLIT true rotates (i, i + D/2), for Qwen files.
+
 // One thread per pair. Grid: x over heads * head_dim / 2, y over rows.
+template <bool SPLIT>
 kernel void rope_q(device const float *q_in [[buffer(0)]], device float *q_out [[buffer(1)]],
                    device const float *inv_freq [[buffer(2)]], device const uint *pos [[buffer(3)]],
                    constant RopeParams &p [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
-    uint half_d = p.head_dim / 2;
+    const uint half_d = p.head_dim / 2;
     if (gid.x >= p.n_heads * half_d || gid.y >= p.n_rows) return;
-    uint i = gid.x % half_d;
-    ulong at = ulong(gid.y) * p.n_heads * p.head_dim + 2 * ulong(gid.x);
-    float2 r = rot_pair(q_in[at], q_in[at + 1], inv_freq[i], pos[gid.y]);
+    const uint h = gid.x / half_d, i = gid.x % half_d, step = SPLIT ? half_d : 1;
+    const ulong at = (ulong(gid.y) * p.n_heads + h) * p.head_dim + (SPLIT ? i : 2 * i);
+    const float2 r = rot_pair(q_in[at], q_in[at + step], inv_freq[i], pos[gid.y]);
     q_out[at] = r.x;
-    q_out[at + 1] = r.y;
+    q_out[at + step] = r.y;
 }
 
 // One thread per pair. Grid: x over G * D / 2, y over rows.
+template <bool SPLIT>
 kernel void kv_store(device const float *k [[buffer(0)]], device const float *v [[buffer(1)]],
                      device half *k_cache [[buffer(2)]], device half *v_cache [[buffer(3)]],
                      device const float *inv_freq [[buffer(4)]], device const uint *pos [[buffer(5)]],
                      device const uint *row_base [[buffer(6)]], constant RopeParams &p [[buffer(7)]],
                      uint2 gid [[thread_position_in_grid]]) {
-    uint half_d = p.head_dim / 2;
+    const uint half_d = p.head_dim / 2;
     if (gid.x >= p.n_heads * half_d || gid.y >= p.n_rows) return;
-    uint g = gid.x / half_d, i = gid.x % half_d, d = 2 * i;
-    ulong src = ulong(gid.y) * p.n_heads * p.head_dim + ulong(g) * p.head_dim + d;
-    float2 r = rot_pair(k[src], k[src + 1], inv_freq[i], pos[gid.y]);
-    ulong dst = ulong(row_base[gid.y]) + ulong(g) * p.head_stride + d;
+    const uint g = gid.x / half_d, i = gid.x % half_d, step = SPLIT ? half_d : 1, d = SPLIT ? i : 2 * i;
+    const ulong src = (ulong(gid.y) * p.n_heads + g) * p.head_dim + d;
+    const float2 r = rot_pair(k[src], k[src + step], inv_freq[i], pos[gid.y]);
+    const ulong dst = ulong(row_base[gid.y]) + ulong(g) * p.head_stride + d;
     k_cache[dst] = half(r.x);
-    k_cache[dst + 1] = half(r.y);
+    k_cache[dst + step] = half(r.y);
     v_cache[dst] = half(v[src]);
-    v_cache[dst + 1] = half(v[src + 1]);
+    v_cache[dst + step] = half(v[src + step]);
 }
+
+#define ROPE_KERNELS(SUFFIX, SPLIT) \
+    template [[host_name("rope_q" SUFFIX)]] kernel void rope_q<SPLIT>(device const float *, \
+        device float *, device const float *, device const uint *, constant RopeParams &, uint2); \
+    template [[host_name("kv_store" SUFFIX)]] kernel void kv_store<SPLIT>(device const float *, \
+        device const float *, device half *, device half *, device const float *, \
+        device const uint *, device const uint *, constant RopeParams &, uint2);
+ROPE_KERNELS("", false)
+ROPE_KERNELS("_split", true)
+#undef ROPE_KERNELS
 
 kernel void swiglu(device const float4 *gate [[buffer(0)]], device const float4 *up [[buffer(1)]],
                    device float4 *out [[buffer(2)]], constant VecParams &p [[buffer(3)]],

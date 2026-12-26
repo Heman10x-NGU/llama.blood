@@ -28,7 +28,7 @@
 
 <p>
   <b>If you like bare-metal local inference, drop a star ⭐</b><br>
-  PRs welcome for <b>Windows / Linux (CUDA, Vulkan)</b>, <b>Qwen3 / Gemma / Llama-3.1-8B</b>, <b>sampling</b>, and <b>bigger Macs (M1–M5 Pro/Max/Ultra)</b>.
+  PRs welcome for <b>Windows / Linux (CUDA, Vulkan)</b>, <b>Gemma / Mistral</b>, <b>sampling</b>, and <b>bigger Macs (M1–M5 Pro/Max/Ultra)</b>.
 </p>
 
 </div>
@@ -101,6 +101,8 @@ curl -L -o models/l32-3b-q4_0.gguf \
 # Optional 1B model (for the full verification suite):
 curl -L -o models/l32-1b-q4_0.gguf \
   https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_0.gguf
+# Optional Qwen3 0.6B, Qwen3 4B, and Llama 3.1 8B files (about 8.5 GB, checksums verified):
+bash tests/fetch_models_v2.sh
 
 # 2. Type-check, unit tests, lint, and release build
 blood check
@@ -125,6 +127,9 @@ blood build bcpp.main --release -o blood_cpp
 # Chat: the model's chat template, llama.cpp's default sampling, stops at the end of the turn
 ./blood_cpp generate models/l32-3b-q4_0.gguf --chat --system "Be brief." --prompt "Name three rivers." -n 200
 
+# Qwen3 thinks before it answers. --no-think turns that off.
+./blood_cpp generate models/qwen3-4b-q4_k_m.gguf --chat --no-think --prompt "Name three rivers." -n 200
+
 # Sampling flags (any of them turns sampling on; --chat uses the llama.cpp defaults shown here)
 #   --temp 0.8 --top-k 40 --top-p 0.95 --min-p 0.05 --repeat-penalty 1.0 --repeat-last-n 64 --seed 42
 # --temp 0 is greedy. Without --seed the seed comes from the clock and is printed to stderr.
@@ -144,6 +149,9 @@ bash tests/verify.sh m6
 
 # v2 checks: the frozen m5 stage, the zero-network seal, then sampling, chat, parity, and CLI checks
 bash tests/verify_v2.sh pr1
+# Weight formats (pr2), then Qwen3 and Llama 3.1 8B (pr3a, downloads about 8.5 GB on the first run)
+bash tests/verify_v2.sh pr2
+bash tests/verify_v2.sh pr3a
 
 # Reproducible benchmark suite (run on AC power, unlocked, apps closed)
 bash tests/py.sh bench/run_bench.py --rounds 5 --rest 15
@@ -153,11 +161,11 @@ bash tests/py.sh bench/run_bench.py --rounds 5 --rest 15
 
 ## v1 Scope & Contributors Wanted
 
-Today v1 targets **Apple Silicon (Metal)** on Llama-3.2 (`1B` and `3B`, `Q4_0`/`Q4_1`/`Q6_K`, FP16 KV cache, greedy or sampled decode, Llama 3 chat templates, up to 16 concurrent agents sharing one prefix).
+Today v1 targets **Apple Silicon (Metal)** on Llama 3.2 (`1B` and `3B`), Llama 3.1 (`8B`), and Qwen3 (checked on `0.6B` and `4B`), with `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `BF16` weights, an FP16 KV cache, greedy or sampled decode, Llama 3 and Qwen3 chat templates, and up to 16 concurrent agents sharing one prefix.
 
 The codebase is small and self-contained by design so it is easy to fork and extend. PRs and benchmarks on bigger Apple Silicon machines (M1/M2/M3/M4/M5 Pro, Max, Ultra) are very welcome:
 
-- **More models:** Llama-3.1-8B, Qwen3, Gemma, Mistral.
+- **More models:** Gemma, Mistral.
 - **More backends:** Windows and Linux support (CUDA / Vulkan / CPU).
 - **Inference features:** INT8/FP8 KV cache, speculative decoding, and an OpenAI-compatible HTTP server.
 - **Hardware testing:** benchmark reports (`bench/run_bench.py`) on 32 GB–128 GB Macs and M5 Metal 4 tensor ops.

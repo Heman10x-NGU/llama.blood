@@ -13,6 +13,8 @@ pub struct OpsPipes {
     priv add_rms_norm: Pipe
     priv rope_q: Pipe
     priv kv_store: Pipe
+    priv rope_q_split: Pipe
+    priv kv_store_split: Pipe
     priv swiglu: Pipe
     priv add: Pipe
     priv argmax: Pipe
@@ -31,10 +33,21 @@ pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuE
         add_rms_norm: g.pipeline("add_rms_norm", c)?,
         rope_q: g.pipeline("rope_q", c)?,
         kv_store: g.pipeline("kv_store", c)?,
+        rope_q_split: g.pipeline("rope_q_split", c)?,
+        kv_store_split: g.pipeline("kv_store_split", c)?,
         swiglu: g.pipeline("swiglu", c)?,
         add: g.pipeline("add", c)?,
         argmax: g.pipeline("argmax", c)?,
     }
+}
+
+/// The same pipelines with the rotation layout of Qwen files: `enc_rope_q` and `enc_kv_store`
+/// rotate pairs (i, i + D/2) in place of the neighbors (2i, 2i + 1).
+pub fn OpsPipes.split_rope(p: OpsPipes) -> OpsPipes {
+    let out = p
+    out.rope_q = p.rope_q_split
+    out.kv_store = p.kv_store_split
+    out
 }
 
 /// out[i] = row `tokens[i]` of the weight `t` (any `token_embd` type the loader accepts), as float [n, t.n_in].
@@ -77,7 +90,7 @@ pub fn OpsPipes.enc_add_rms_norm(p: OpsPipes, e: Enc, x: At, res: At, w: At, out
     e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
 }
 
-/// q_out [n, s.heads, s.head_dim] = q_in rotated by pos[i] * inv_freq, neighboring pairs.
+/// q_out [n, s.heads, s.head_dim] = q_in rotated by pos[i] * inv_freq, neighboring pairs unless `split_rope`.
 pub fn OpsPipes.enc_rope_q(p: OpsPipes, e: Enc, s: Shape, q_in: At, q_out: At, inv_freq: At, pos: At, n: u32) needs { GpuSys } fails { GpuError } {
     let pairs = s.heads * s.head_dim / 2
     e.pipe(p.rope_q)?

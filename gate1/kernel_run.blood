@@ -1,5 +1,5 @@
 /// `gate1_run kernel NAME DIR`: runs one weight kernel on the inputs that `tests/kernel_cases_v2.py`
-/// wrote to DIR. NAME is mul_mm_dec, mul_mm_pre, or embed.
+/// wrote to DIR. NAME is mul_mm_dec, mul_mm_pre, embed, or one of the Qwen3 kernels of `run_qwen`.
 ///
 /// DIR/params.bin holds little-endian u32 words: B (rows), H, G, D for the Shape, the weight's
 /// byte offset, ggml type, n_in, n_out, row_bytes, and n. The weight is in DIR/weight.bin.
@@ -13,7 +13,70 @@ priv fn load(g: bcpp.Gpu, path: str) -> bcpp.At needs { bcpp.GpuSys, std.sys.Fs 
     bcpp.At { buf: b, off: 0 }
 }
 
+priv fn finish(e: bcpp.Enc) needs { bcpp.GpuSys } fails { bcpp.GpuError } {
+    e.submit()?
+    let _ = e.wait()?
+}
+
+priv fn dump(b: bcpp.Buf, len: u64, path: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let bytes: Vec<u8> = Vec.filled(len, 0u8)
+    b.read(0, mut bytes)?
+    put(path, bytes)?
+}
+
+/// The Qwen3 kernels. DIR/params.bin holds u32 words: n, H, G, D, then what NAME needs.
+///   rope_q_split    q.bin f32 [n, H, D], inv_freq.bin, pos.bin -> out.bin
+///   kv_store_split  words 4 to 6: head_stride, layer offset in bytes, cache bytes. k.bin and v.bin
+///                   f32 [n, G, D], kc.bin and vc.bin half, inv_freq.bin, pos.bin, row_base.bin
+///                   -> kc_out.bin and vc_out.bin, the whole caches
+///   rms_norm_heads  word 4: eps bits. q.bin f32 [n, H, D], w.bin f32 [D] -> out.bin, normed in place
+///                   as n * H rows of width D
+priv fn run_qwen(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let w = words(read_bytes("$dir/params.bin")?)
+    if w.len() != 7 { fail bcpp.GpuError { message: "$dir/params.bin has ${w.len()} words, want 7" } }
+    let g = bcpp.Gpu.open()?
+    let n = w[0]
+    let s = bcpp.Shape { rows: 1, heads: w[1], kv_heads: w[2], head_dim: w[3], chunk: bcpp.PREFIX_CHUNK }
+    let p = bcpp.OpsPipes.open(g, s)?.split_rope()
+    let len = n.to_u64() * s.heads.to_u64() * s.head_dim.to_u64() * 4
+    if name == "rms_norm_heads" {
+        let q = load(g, "$dir/q.bin")?
+        let weight = load(g, "$dir/w.bin")?
+        let e = g.begin()?
+        p.enc_rms_norm(e, q, weight, q, n * s.heads, s.head_dim, std.f32.from_bits(w[4]))?
+        finish(e)?
+        dump(q.buf, len, "$dir/out.bin")?
+        return
+    }
+    let inv = load(g, "$dir/inv_freq.bin")?
+    let pos = load(g, "$dir/pos.bin")?
+    if name == "rope_q_split" {
+        let q = load(g, "$dir/q.bin")?
+        let nans: Vec<u8> = []
+        for _i in 0u64..(len / 4) { nans.push_u32_le(0x7FC00000u32) }
+        let out = bcpp.At { buf: g.buffer(len)?, off: 0 }
+        out.buf.write(0, nans)?
+        let e = g.begin()?
+        p.enc_rope_q(e, s, q, out, inv, pos, n)?
+        finish(e)?
+        dump(out.buf, len, "$dir/out.bin")?
+        return
+    }
+    let k = load(g, "$dir/k.bin")?
+    let v = load(g, "$dir/v.bin")?
+    let kc = load(g, "$dir/kc.bin")?
+    let vc = load(g, "$dir/vc.bin")?
+    let base = load(g, "$dir/row_base.bin")?
+    let off = w[5].to_u64()
+    let e = g.begin()?
+    p.enc_kv_store(e, s, k, v, bcpp.At { buf: kc.buf, off: off }, bcpp.At { buf: vc.buf, off: off }, inv, pos, base, n, w[4])?
+    finish(e)?
+    dump(kc.buf, w[6].to_u64(), "$dir/kc_out.bin")?
+    dump(vc.buf, w[6].to_u64(), "$dir/vc_out.bin")?
+}
+
 pub fn run_kernel(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    if name == "rope_q_split" || name == "kv_store_split" || name == "rms_norm_heads" { return run_qwen(name, dir)? }
     let w = words(read_bytes("$dir/params.bin")?)
     if w.len() != 10 { fail bcpp.GpuError { message: "$dir/params.bin has ${w.len()} words, want 10" } }
     let g = bcpp.Gpu.open()?
