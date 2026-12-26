@@ -342,6 +342,60 @@ pub fn Graph.truncate(mut gr: Graph, n: u32) fails { GpuError } {
 /// Empties the shared cache.
 pub fn Graph.reset(mut gr: Graph) { gr.prefix_len = 0 }
 
+/// Bytes of K and V for `n` tokens of the shared cache, as `export_block` lays them out.
+pub fn Graph.kv_bytes(gr: Graph, n: u32) -> u64 {
+    let c = gr.config
+    n.to_u64() * c.layers.to_u64() * 2 * c.kv_heads.to_u64() * c.head_dim.to_u64() * 2
+}
+
+/// One run of a block: `len` bytes at `off` in shared K (or V when `v`), at `packed` in the block.
+@derive(Copy)
+priv struct KvRun { v: bool, off: u64, packed: u64, len: u64 }
+
+/// The runs of shared tokens `at..at + n`: for each layer, K then V, for each KV head, `n * head_dim`
+/// halves. The shared cache is spaced by its capacity, so a block is one run per layer, cache, and
+/// head there, and contiguous in the packed form.
+priv fn Graph.block_runs(gr: Graph, at: u32, n: u32) -> Vec<KvRun> {
+    let c = gr.config
+    let d = c.head_dim.to_u64()
+    let head_bytes = gr.cap_p.to_u64() * d * 2
+    let layer_bytes = c.kv_heads.to_u64() * head_bytes
+    let len = n.to_u64() * d * 2
+    let out: Vec<KvRun> = []
+    for li in 0u64..c.layers.to_u64() {
+        for v in [false, true] {
+            for h in 0u64..c.kv_heads.to_u64() {
+                let packed = out.len() * len
+                out.push(KvRun { v: v, off: li * layer_bytes + h * head_bytes + at.to_u64() * d * 2, packed: packed, len: len })
+            }
+        }
+    }
+    out
+}
+
+/// Copies K and V of shared tokens `at..at + n` to the start of `dst`, `kv_bytes(n)` bytes.
+pub fn Graph.export_block(gr: Graph, at: u32, n: u32, dst: Buf) needs { GpuSys } fails { GpuError } {
+    if n == 0 || at.to_u64() + n.to_u64() > gr.prefix_len.to_u64() {
+        fail GpuError { message: "export of tokens $at to ${at.to_u64() + n.to_u64()} is outside the ${gr.prefix_len} cached tokens" }
+    }
+    for r in gr.block_runs(at, n) {
+        dst.copy_from(r.packed, if r.v { gr.shared_v } else { gr.shared_k }, r.off, r.len)?
+    }
+}
+
+/// Copies `kv_bytes(n)` bytes of `src`, from byte `src_off`, into shared tokens `at..at + n`, the
+/// layout `export_block` writes. `at` must be the end of the cache, which then holds `at + n` tokens.
+pub fn Graph.import_block(mut gr: Graph, at: u32, n: u32, src: Buf, src_off: u64) needs { GpuSys } fails { GpuError } {
+    if n == 0 || at != gr.prefix_len || at.to_u64() + n.to_u64() > gr.cap_p.to_u64() {
+        fail GpuError { message: "import of $n tokens at $at does not fit after ${gr.prefix_len} of ${gr.cap_p} tokens" }
+    }
+    for r in gr.block_runs(at, n) {
+        let cache = if r.v { gr.shared_v } else { gr.shared_k }
+        cache.copy_from(r.off, src, src_off + r.packed, r.len)?
+    }
+    gr.prefix_len = at + n
+}
+
 /// Opens the decode pipelines for every row count up to the one the buffers were made for, so that
 /// `set_rows` can switch between them at no cost.
 pub fn Graph.open_row_sizes(mut gr: Graph) needs { GpuSys } fails { GpuError } {

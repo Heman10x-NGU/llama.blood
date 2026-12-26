@@ -180,7 +180,7 @@ For the official packages, use `base_url="http://127.0.0.1:8080/v1"` with `opena
 | `POST /v1/messages/count_tokens` | Prompt size in tokens |
 | `GET /v1/models`, `GET /health` | The loaded model, and the number of running and waiting requests |
 
-Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request), `--agents 16` (requests that run at once), `--chat-template`, `--no-think`, and `--allow-origin URL`.
+Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request), `--agents 16` (requests that run at once), `--chat-template`, `--no-think`, `--allow-origin URL`, and `--kv-cache-dir DIR` with `--kv-cache-size GB` (below).
 
 **How requests share the GPU.** Requests that arrive within 5 ms of each other and start with the same tokens run together, and read the shared part once per step. A later request joins them when it starts with the same shared part and has at most 256 tokens after it. Every other request waits for the running group to end. Two cases to know:
 
@@ -196,6 +196,11 @@ Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request)
 - `/health` can wait for one prefill chunk while a long prompt is read.
 
 **Safety.** The server listens on `127.0.0.1` only and has no option to change that. It refuses a foreign `Host` header, any browser `Origin` that `--allow-origin` does not name, a POST that is not `application/json`, and bodies over 16 MiB. It never logs prompts.
+
+**Prompt cache on the SSD.** With `--kv-cache-dir DIR`, the server writes the K and V of each full 256-token block of a prompt to `DIR`, and reads them back when a later prompt, also after a restart, starts with the same tokens. On the 3B Q4_K_M, a 3,106-token prompt reached its first token in 0.46 s restored against 9.3 s cold (Apple M4, OS file cache warm). `--kv-cache-size 20` caps `DIR` at 20 GB, and the least recently used files go first. A save never leaves less than 10 GB of disk free.
+
+- Each file is tied to the exact bytes of the model file (a BLAKE3 hash of the whole file, made at startup) and to every token before it. A file that is cut short, changed, renamed, or made by another model or version is deleted and its tokens are read again.
+- Cached values can reveal the prompts. The server makes `DIR` and its subdirectories with mode `0700` and each file with mode `0600`, and warns when an existing `DIR` is open to other users. Delete `DIR` to forget every cached prompt.
 
 ---
 

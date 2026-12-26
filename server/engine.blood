@@ -53,6 +53,14 @@ pub struct Engine {
     pub steps: u64
     /// Start time, which keeps reply ids unique across restarts.
     pub boot: u64
+    /// The prompt cache on the SSD, off unless `--kv-cache-dir` is given.
+    pub kv: KvStore
+    /// Keys of the full blocks of `shared`.
+    pub kv_keys: Vec<[u8; 32]>
+    /// Blocks of `shared` before this one are on disk, or will not be saved.
+    pub kv_saved: u64
+    /// The cache was asked for this group's blocks already.
+    pub kv_probed: bool
 }
 
 /// What a decode step feeds one row.
@@ -132,7 +140,7 @@ pub fn Engine.drop(mut en: Engine, id: u64) {
 /// Serves the stream of request `id`: sends what is ready, and runs a step when this stream has
 /// already been served since the last one. The server calls this once per open stream and turn, so
 /// a turn has one step, and a stream that is blocked on a slow client does not hold up the others.
-pub fn Engine.pull(mut en: Engine, id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { bcpp.GpuSys } {
+pub fn Engine.pull(mut en: Engine, id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } {
     let .Some(i) = en.find(id) else { return http.PullStep.Abort }
     if en.gens[i].phase != Phase.Done && en.gens[i].sent == 0 && en.gens[i].seen == en.steps { en.step() }
     en.gens[i].seen = en.steps
@@ -152,8 +160,8 @@ pub fn Engine.pull(mut en: Engine, id: u64, mut out: std.bytes.Bytes) -> http.Pu
     http.PullStep.Wait
 }
 
-/// Admits requests, then runs one prefill chunk or one decode step.
-priv fn Engine.step(mut en: Engine) needs { bcpp.GpuSys } {
+/// Admits requests, then runs one prefill chunk or one decode step, then saves new blocks.
+priv fn Engine.step(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } {
     let now = std.perf.now_ns()
     if en.count(Phase.Running) == 0 {
         if !en.start_group(now) { return }
@@ -166,6 +174,8 @@ priv fn Engine.step(mut en: Engine) needs { bcpp.GpuSys } {
             en.fail_running(message)
         }
     }
+    // One block per step while requests run, so no step gets much slower. The rest once they end.
+    en.kv_save(en.count(Phase.Running) == 0)
 }
 
 /// Starts the oldest request and those that fit with it. False while it still waits for company.
@@ -185,6 +195,7 @@ priv fn Engine.start_group(mut en: Engine, now: u64) -> bool {
     let keep = std.num.min(common_prefix(en.shared, prompts[0]), std.num.min(share, had))
     en.gr.truncate(keep.to_u32()) ?? en.gr.reset()
     en.shared = prompts[0].view_of()[0..share].to_vec()
+    en.kv_group(en.gr.prefix_len.to_u64())
     for p in picked { en.place(waiting[p]) }
     true
 }
@@ -219,7 +230,8 @@ priv fn Engine.place(mut en: Engine, i: u64) {
     }
 }
 
-priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys } fails { bcpp.GpuError } {
+priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    if en.gr.prefix_len.to_u64() < en.shared.len() { en.kv_load() }
     let have = en.gr.prefix_len.to_u64()
     if have < en.shared.len() {
         let to = std.num.min(en.shared.len(), have + bcpp.PREFILL_CHUNK.to_u64())
@@ -303,4 +315,72 @@ priv fn Engine.fail_running(mut en: Engine, message: str) {
     }
     en.shared = []
     en.gr.reset()
+    en.kv_group(0)
+}
+
+/// A new `shared`, of which the cache holds the first `kept` tokens.
+priv fn Engine.kv_group(mut en: Engine, kept: u64) {
+    if !en.kv.on() { return }
+    en.kv_keys = kv_chain(en.kv.model_id, en.shared)
+    en.kv_saved = std.num.min(en.kv_saved, kept / KV_BLOCK.to_u64())
+    en.kv_probed = false
+}
+
+/// Loads the blocks of `shared` that come next, while they are on disk. The GPU is idle between
+/// steps. Stops at the first missing or bad block: the prefill goes on from there.
+priv fn Engine.kv_load(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } {
+    if !en.kv.on() || en.kv_probed { return }
+    en.kv_probed = true
+    let have = en.gr.prefix_len.to_u64()
+    let n = KV_BLOCK.to_u64()
+    if have % n != 0 { return }
+    let t0 = std.perf.now_ns()
+    let b = have / n
+    while b < en.kv_keys.len() {
+        match en.kv.load(mut en.gr, b, en.kv_keys[b]) {
+            .Hit => b += 1
+            .Miss => break
+            .Bad(why) => {
+                std.sys.Stdio.eprintln("kv cache: block ${b + 1} was bad ($why), deleted it")
+                break
+            }
+            .Fault(why) => {
+                std.sys.Stdio.eprintln("kv cache: block ${b + 1} did not load: $why")
+                break
+            }
+        }
+    }
+    let got = b - have / n
+    en.kv_saved = std.num.max(en.kv_saved, b)
+    if got > 0 {
+        let ms = (std.perf.now_ns() - t0) / 1_000_000
+        std.sys.Stdio.eprintln("kv cache: loaded $got blocks, tokens $have to ${b * n}, in $ms ms")
+    }
+}
+
+/// Saves the next full block of `shared` that is in the GPU cache, or all of them when `all`.
+priv fn Engine.kv_save(mut en: Engine, all: bool) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } {
+    if !en.kv.on() { return }
+    let ready = std.num.min(en.gr.prefix_len.to_u64() / KV_BLOCK.to_u64(), en.kv_keys.len())
+    let saved: u64 = 0
+    while en.kv_saved < ready {
+        let b = en.kv_saved
+        match en.kv.save(en.gr, b, en.kv_keys[b]) {
+            .Saved => saved += 1
+            .Had => {}
+            .NoRoom => {
+                std.sys.Stdio.eprintln("kv cache: no room for block ${b + 1}, saving nothing more for this prompt")
+                en.kv_saved = ready
+                break
+            }
+            .Failed(why) => {
+                std.sys.Stdio.eprintln("kv cache: block ${b + 1} not saved: $why")
+                en.kv_saved = ready
+                break
+            }
+        }
+        en.kv_saved = b + 1
+        if !all && saved > 0 { break }
+    }
+    if saved > 0 { std.sys.Stdio.eprintln("kv cache: saved $saved blocks, ${en.kv.file_count()} files, ${en.kv.bytes() / 1_000_000} MB") }
 }

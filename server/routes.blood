@@ -97,7 +97,7 @@ priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, create
 }
 
 /// The server on one engine. `wake` starts the next turn of the server loop.
-pub layer Server(state: std.sync.Shared<std.sync.Mutex<Engine>>, access: Access, wake: http.ServerHandle): http.Exchange needs { bcpp.GpuSys, std.sys.Clock } {
+pub layer Server(state: std.sync.Shared<std.sync.Mutex<Engine>>, access: Access, wake: http.ServerHandle): http.Exchange needs { bcpp.GpuSys, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", R_HEALTH)?
         b.add(.Get, "/v1/models", R_MODELS)?

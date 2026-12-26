@@ -10,6 +10,8 @@ int32_t  bc_map_file(uint64_t dev, const uint8_t *path, size_t path_len, uint64_
 int32_t  bc_buffer_new(uint64_t dev, uint64_t len, uint64_t *out_buf);
 int32_t  bc_buffer_write(uint64_t buf, uint64_t off, const uint8_t *src, size_t len);
 int32_t  bc_buffer_read(uint64_t buf, uint64_t off, uint8_t *dst, size_t len);
+int32_t  bc_buffer_copy(uint64_t dst, uint64_t doff, uint64_t src, uint64_t soff, uint64_t len); // bounds-checked, overlap-safe
+int32_t  bc_disk_free(const uint8_t *path, size_t path_len, uint64_t *out_bytes); // bytes an unprivileged user may still write
 int32_t  bc_library_new(uint64_t dev, uint64_t *out_lib);
 int32_t  bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t name_len,
                          const uint32_t *consts, size_t n_consts, uint64_t *out_pipe);

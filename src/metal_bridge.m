@@ -5,6 +5,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #include "metal_bridge.h"
 
@@ -94,6 +95,23 @@ int32_t bc_buffer_read(uint64_t buf, uint64_t off, uint8_t *dst, size_t len) {
     id<MTLBuffer> b = BC_OBJ(id<MTLBuffer>, buf);
     if (off > b.length || len > b.length - off) return bc_fail("buffer read out of range");
     memcpy(dst, (const uint8_t *)b.contents + off, len);
+    return 0;
+}
+int32_t bc_buffer_copy(uint64_t dst, uint64_t doff, uint64_t src, uint64_t soff, uint64_t len) {
+    id<MTLBuffer> d = BC_OBJ(id<MTLBuffer>, dst), s = BC_OBJ(id<MTLBuffer>, src);
+    if (!d || !s) return bc_fail("buffer copy without a buffer");
+    if (doff > d.length || len > d.length - doff) return bc_fail("buffer copy out of range of the destination");
+    if (soff > s.length || len > s.length - soff) return bc_fail("buffer copy out of range of the source");
+    memmove((uint8_t *)d.contents + doff, (const uint8_t *)s.contents + soff, len);
+    return 0;
+}
+int32_t bc_disk_free(const uint8_t *path, size_t path_len, uint64_t *out_bytes) {
+    char p[4096];
+    if (path_len >= sizeof p) return bc_fail("path too long");
+    memcpy(p, path, path_len); p[path_len] = 0;
+    struct statvfs v;
+    if (statvfs(p, &v) != 0) return bc_fail(strerror(errno));
+    *out_bytes = (uint64_t)v.f_bavail * (uint64_t)v.f_frsize;
     return 0;
 }
 int32_t bc_library_new(uint64_t dev, uint64_t *out_lib) {

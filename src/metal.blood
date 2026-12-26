@@ -9,6 +9,8 @@ pub shareable extern service GpuSys {
     priv fn bc_buffer_new(dev: u64, len: u64, mut out_buf: u64) -> i32 = "bc_buffer_new";
     priv fn bc_buffer_write(buf: u64, off: u64, src: [u8]) -> i32 = "bc_buffer_write";
     priv fn bc_buffer_read(buf: u64, off: u64, mut dst: [u8]) -> i32 = "bc_buffer_read";
+    priv fn bc_buffer_copy(dst: u64, doff: u64, src: u64, soff: u64, len: u64) -> i32 = "bc_buffer_copy";
+    priv fn bc_disk_free(path: [u8], mut out_bytes: u64) -> i32 = "bc_disk_free";
     priv fn bc_library_new(dev: u64, mut out_lib: u64) -> i32 = "bc_library_new";
     priv fn bc_pipeline_new(dev: u64, lib: u64, name: [u8], consts: [u32], mut out_pipe: u64) -> i32 = "bc_pipeline_new";
     priv fn bc_pipeline_info(pipe: u64, what: u32) -> u64 = "bc_pipeline_info";
@@ -109,6 +111,19 @@ pub fn Buf.write(b: Buf, off: u64, src: [u8]) needs { GpuSys } fails { GpuError 
 
 pub fn Buf.read(b: Buf, off: u64, mut dst: [u8]) needs { GpuSys } fails { GpuError } {
     check(GpuSys.bc_buffer_read(b.raw, off, mut dst))?
+}
+
+/// Copies `len` bytes of `src` from byte `soff` to `dst` at byte `doff`. Fails, copying nothing,
+/// when either range leaves its buffer.
+pub fn Buf.copy_from(dst: Buf, doff: u64, src: Buf, soff: u64, len: u64) needs { GpuSys } fails { GpuError } {
+    check(GpuSys.bc_buffer_copy(dst.raw, doff, src.raw, soff, len))?
+}
+
+/// Bytes an unprivileged user may still write on the file system that holds `path`.
+pub fn disk_free(path: str) -> u64 needs { GpuSys } fails { GpuError } {
+    let n: u64 = 0
+    check(GpuSys.bc_disk_free(path, mut n))?
+    n
 }
 
 /// Drops the handle. The buffer must not be used again.
