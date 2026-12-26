@@ -47,7 +47,10 @@ def post(port, path, body):
 
 
 def start_server(model, port):
-    srv = subprocess.Popen([SERVER, "-m", model, "-ngl", "99", "-fa", "on", "-c", "4096", "-np", "1", "--port", str(port)],
+    # -ub 1 feeds the prompt one token at a time. llama.cpp's Metal kernels for several tokens at once
+    # lose precision: on a Q4_K_M 1B their log-probabilities were up to 0.12 from tests/ref_numpy.py,
+    # against 0.011 with -ub 1 and 0.003 for ours. The tie rule needs a reference better than 0.03.
+    srv = subprocess.Popen([SERVER, "-m", model, "-ngl", "99", "-fa", "on", "-c", "4096", "-np", "1", "-ub", "1", "--port", str(port)],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(300):
         try:

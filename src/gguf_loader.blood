@@ -47,7 +47,47 @@ priv fn need_tensor(names: [str], refs: [TensorRef], name: str) -> TensorRef fai
     fail GpuError { message: "missing tensor $name" }
 }
 
-priv fn supported_type(t: u32) -> bool { t == 0 || t == 2 || t == 3 || t == 14 }
+/// The GGUF name of a tensor type, for error messages.
+priv fn type_name(t: u32) -> str {
+    match t {
+        0 => "F32"
+        1 => "F16"
+        2 => "Q4_0"
+        3 => "Q4_1"
+        6 => "Q5_0"
+        7 => "Q5_1"
+        8 => "Q8_0"
+        10 => "Q2_K"
+        11 => "Q3_K"
+        12 => "Q4_K"
+        13 => "Q5_K"
+        14 => "Q6_K"
+        30 => "BF16"
+        _ => "unknown"
+    }
+}
+
+/// Types with matrix product kernels.
+priv fn weight_type_ok(t: u32) -> bool { t == 1 || t == 2 || t == 3 || t == 8 || t == 12 || t == 14 || t == 30 }
+
+/// Norms and `rope_freqs` are read as plain floats.
+priv fn vector_type_ok(t: u32) -> bool { t == 0 }
+
+priv fn need_weight(names: [str], refs: [TensorRef], name: str) -> TensorRef fails { GpuError } {
+    let t = need_tensor(names, refs, name)?
+    if !weight_type_ok(t.ggml_type) {
+        fail GpuError { message: "unsupported tensor type ${t.ggml_type} (${type_name(t.ggml_type)}) in $name, want F16, Q4_0, Q4_1, Q8_0, Q4_K, Q6_K, or BF16" }
+    }
+    t
+}
+
+priv fn need_vector(names: [str], refs: [TensorRef], name: str) -> TensorRef fails { GpuError } {
+    let t = need_tensor(names, refs, name)?
+    if !vector_type_ok(t.ggml_type) {
+        fail GpuError { message: "unsupported tensor type ${t.ggml_type} (${type_name(t.ggml_type)}) in $name, want F32" }
+    }
+    t
+}
 
 /// Validates a GGUF header held in `head` and builds the Llama config and weight table.
 /// `file_len` is the real file size, so a file cut short fails here.
@@ -72,8 +112,8 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let it = gguf.TensorIter.new(info)
     while it.next(head) is .Some(t) {
         let .Some(name) = t.name.to_str(head) else { fail GpuError { message: "tensor name is not UTF-8" } }
-        if !supported_type(t.elem_type) {
-            fail GpuError { message: "unsupported tensor type ${t.elem_type} in $name" }
+        if !weight_type_ok(t.elem_type) && !vector_type_ok(t.elem_type) {
+            fail GpuError { message: "unsupported tensor type ${t.elem_type} (${type_name(t.elem_type)}) in $name, want F32, F16, Q4_0, Q4_1, Q8_0, Q4_K, Q6_K, or BF16" }
         }
         names.push(name)
         refs.push(to_ref(t, info.data_offset))
@@ -81,27 +121,28 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     if names.len() != info.tensor_count { fail GpuError { message: "tensor table ended early" } }
 
     let token_embd = need_tensor(names, refs, "token_embd.weight")?
-    if token_embd.ggml_type != 14 {
-        fail GpuError { message: "token_embd.weight has type ${token_embd.ggml_type}, want Q6_K (14)" }
+    // Q4_1 has a matrix product kernel but no embed kernel.
+    if !weight_type_ok(token_embd.ggml_type) || token_embd.ggml_type == 3 {
+        fail GpuError { message: "token_embd.weight has type ${token_embd.ggml_type} (${type_name(token_embd.ggml_type)}), want F16, Q4_0, Q8_0, Q4_K, Q6_K, or BF16" }
     }
-    let rope_freqs = need_tensor(names, refs, "rope_freqs.weight")?
-    let output_norm = need_tensor(names, refs, "output_norm.weight")?
-    let output = try { need_tensor(names, refs, "output.weight")? } catch { GpuError { .. } => token_embd }
+    let rope_freqs = need_vector(names, refs, "rope_freqs.weight")?
+    let output_norm = need_vector(names, refs, "output_norm.weight")?
+    let output = if names.contains("output.weight") { need_weight(names, refs, "output.weight")? } else { token_embd }
 
     let n_layers = need_u32(head, "llama.block_count")?
     let layers: Vec<Layer> = []
     for l in 0u32..n_layers {
         let p = "blk.$l."
         layers.push(Layer {
-            attn_norm: need_tensor(names, refs, "${p}attn_norm.weight")?,
-            attn_q: need_tensor(names, refs, "${p}attn_q.weight")?,
-            attn_k: need_tensor(names, refs, "${p}attn_k.weight")?,
-            attn_v: need_tensor(names, refs, "${p}attn_v.weight")?,
-            attn_output: need_tensor(names, refs, "${p}attn_output.weight")?,
-            ffn_norm: need_tensor(names, refs, "${p}ffn_norm.weight")?,
-            ffn_gate: need_tensor(names, refs, "${p}ffn_gate.weight")?,
-            ffn_up: need_tensor(names, refs, "${p}ffn_up.weight")?,
-            ffn_down: need_tensor(names, refs, "${p}ffn_down.weight")?,
+            attn_norm: need_vector(names, refs, "${p}attn_norm.weight")?,
+            attn_q: need_weight(names, refs, "${p}attn_q.weight")?,
+            attn_k: need_weight(names, refs, "${p}attn_k.weight")?,
+            attn_v: need_weight(names, refs, "${p}attn_v.weight")?,
+            attn_output: need_weight(names, refs, "${p}attn_output.weight")?,
+            ffn_norm: need_vector(names, refs, "${p}ffn_norm.weight")?,
+            ffn_gate: need_weight(names, refs, "${p}ffn_gate.weight")?,
+            ffn_up: need_weight(names, refs, "${p}ffn_up.weight")?,
+            ffn_down: need_weight(names, refs, "${p}ffn_down.weight")?,
         })
     }
 

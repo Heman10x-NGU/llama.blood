@@ -1,0 +1,59 @@
+/// `gate1_run kernel NAME DIR`: runs one weight kernel on the inputs that `tests/kernel_cases_v2.py`
+/// wrote to DIR. NAME is mul_mm_dec, mul_mm_pre, or embed.
+///
+/// DIR/params.bin holds little-endian u32 words: B (rows), H, G, D for the Shape, the weight's
+/// byte offset, ggml type, n_in, n_out, row_bytes, and n. The weight is in DIR/weight.bin.
+/// The output buffer starts as quiet NaN, so a value the kernel never wrote fails the check.
+namespace gate1
+
+priv fn load(g: bcpp.Gpu, path: str) -> bcpp.At needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let bytes = read_bytes(path)?
+    let b = g.buffer(bytes.len())?
+    b.write(0, bytes)?
+    bcpp.At { buf: b, off: 0 }
+}
+
+pub fn run_kernel(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let w = words(read_bytes("$dir/params.bin")?)
+    if w.len() != 10 { fail bcpp.GpuError { message: "$dir/params.bin has ${w.len()} words, want 10" } }
+    let g = bcpp.Gpu.open()?
+    let s = bcpp.Shape { rows: w[0], heads: w[1], kv_heads: w[2], head_dim: w[3], chunk: bcpp.PREFIX_CHUNK }
+    let t = bcpp.TensorRef { off: w[4].to_u64(), ggml_type: w[5], n_in: w[6], n_out: w[7], row_bytes: w[8] }
+    let n = w[9]
+    let weight = load(g, "$dir/weight.bin")?
+    let cols = if name == "embed" { t.n_in } else { t.n_out }
+    let len = n.to_u64() * cols.to_u64() * 4
+    let nans: Vec<u8> = []
+    for _i in 0u64..(len / 4) { nans.push_u32_le(0x7FC00000u32) }
+    let out = bcpp.At { buf: g.buffer(len)?, off: 0 }
+    out.buf.write(0, nans)?
+    // tokens for embed, X for the matrix products.
+    let x = load(g, "$dir/x.bin")?
+    match name {
+        "mul_mm_dec" => {
+            let p = bcpp.MatmulPipes.open(g, s)?
+            let e = g.begin()?
+            p.enc(e, weight.buf, t, x, out, n)?
+            e.submit()?
+            let _ = e.wait()?
+        }
+        "mul_mm_pre" => {
+            let p = bcpp.MatmulPrePipes.open(g, s)?
+            let e = g.begin()?
+            p.enc(e, weight.buf, t, x, out, n)?
+            e.submit()?
+            let _ = e.wait()?
+        }
+        "embed" => {
+            let p = bcpp.OpsPipes.open(g, s)?
+            let e = g.begin()?
+            p.enc_embed(e, weight.buf, t, x, out, n)?
+            e.submit()?
+            let _ = e.wait()?
+        }
+        _ => fail bcpp.GpuError { message: "unknown kernel $name" }
+    }
+    let bytes: Vec<u8> = Vec.filled(len, 0u8)
+    out.buf.read(0, mut bytes)?
+    put("$dir/out.bin", bytes)?
+}

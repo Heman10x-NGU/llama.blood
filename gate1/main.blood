@@ -7,6 +7,7 @@
 ///   gate1_run chat-text MODEL FILE TEMPLATE   the same prompt decoded to text, as a JSON string. Markers the
 ///                                             vocabulary lacks are added as extra control tokens, so ChatML and
 ///                                             Gemma can be checked with a Llama file
+///   gate1_run kernel NAME DIR        one weight kernel on the inputs in DIR (gate1/kernel_run.blood)
 ///
 /// params.bin is little-endian u32 words: temperature (f32 bits), top_k, top_p (f32 bits), min_p (f32 bits),
 /// repeat_penalty (f32 bits), repeat_last_n, n_recent, then n_recent token IDs the sampler has seen.
@@ -172,8 +173,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
                 chat_ids(args[1], args[2], t, false)?
             } else if args.len() == 4 && args[0] == "chat-text" {
                 chat_ids(args[1], args[2], args[3], true)?
+            } else if args.len() == 3 && args[0] == "kernel" {
+                run_kernel(args[1], args[2])?
             } else {
-                fail bcpp.GpuError { message: "usage: gate1_run sample-dist DIR | prompt-dist MODEL DIR | sample-bench MODEL | chat-ids MODEL FILE [TEMPLATE] | chat-text MODEL FILE TEMPLATE" }
+                fail bcpp.GpuError { message: "usage: gate1_run sample-dist DIR | prompt-dist MODEL DIR | sample-bench MODEL | chat-ids MODEL FILE [TEMPLATE] | chat-text MODEL FILE TEMPLATE | kernel NAME DIR" }
             }
             true
         } catch {

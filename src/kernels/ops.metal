@@ -19,6 +19,43 @@ kernel void embed_q6_K(device const uint *token [[buffer(0)]], device const ucha
     out[ulong(row) * p.n + j] = d * sc * (float(int(v)) - 32.0f);
 }
 
+// embed_NAME: out[row, j] = weight row token[row], for the other weight types. One value per thread.
+static inline float embed_half(device const uchar *p) { return float(*(device const half *)p); }
+struct EmQ4_0 { static float at(device const uchar *r, uint j) {
+    device const uchar *b = r + ulong(j / 32) * 18; const uint i = j % 32;
+    return embed_half(b) * (float((b[2 + i % 16] >> (4 * (i / 16))) & 15) - 8.0f);
+} };
+struct EmQ8_0 { static float at(device const uchar *r, uint j) {
+    device const uchar *b = r + ulong(j / 32) * 34;
+    return embed_half(b) * float(((device const char *)(b + 2))[j % 32]);
+} };
+struct EmQ4_K { static float at(device const uchar *r, uint j) {
+    device const uchar *b = r + ulong(j / 256) * 144, *sc = b + 4;
+    const uint k = j % 256, s = k / 32;
+    const uint ls = s < 4 ? (sc[s] & 63) : ((sc[s + 4] & 15) | ((sc[s - 4] >> 6) << 4));
+    const uint lm = s < 4 ? (sc[s + 4] & 63) : ((sc[s + 4] >> 4) | ((sc[s] >> 6) << 4));
+    const uint q = (b[16 + 32 * (s / 2) + k % 32] >> (4 * (s & 1))) & 15;
+    return embed_half(b) * float(ls) * float(q) - embed_half(b + 2) * float(lm);
+} };
+struct EmF16 { static float at(device const uchar *r, uint j) { return embed_half(r + 2 * ulong(j)); } };
+struct EmBF16 { static float at(device const uchar *r, uint j) { return as_type<float>(uint(((device const ushort *)r)[j]) << 16); } };
+template <typename Q>
+kernel void embed(device const uint *token [[buffer(0)]], device const uchar *weight [[buffer(1)]],
+                  device float *out [[buffer(2)]], constant VecParams &p [[buffer(3)]],
+                  uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= p.n || gid.y >= p.n_rows) return;
+    out[ulong(gid.y) * p.n + gid.x] = Q::at(weight + ulong(token[gid.y]) * p.row_bytes, gid.x);
+}
+#define EMBED(NAME, Q)                                                                           \
+    template [[host_name("embed_" NAME)]] kernel void embed<Q>(device const uint *,              \
+        device const uchar *, device float *, constant VecParams &, uint2);
+EMBED("q4_0", EmQ4_0)
+EMBED("q4_K", EmQ4_K)
+EMBED("q8_0", EmQ8_0)
+EMBED("f16", EmF16)
+EMBED("bf16", EmBF16)
+#undef EMBED
+
 // One threadgroup of 256 threads per row (float4 vectorized, register-resident up to n_embd=4096).
 kernel void rms_norm(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
                      device float *out [[buffer(2)]], constant NormParams &p [[buffer(3)]],

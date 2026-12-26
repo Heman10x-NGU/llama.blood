@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from the repo root: bash tests/verify_v2.sh pr1
+# Run from the repo root: bash tests/verify_v2.sh pr1|pr2
 # Every stage first runs the frozen `bash tests/verify.sh m5`, then the zero-network seal check,
 # then its own checks. Raw output goes to verify-output/. The last line is PASS or FAIL.
 # Run one stage at a time: two GPU jobs at once distort the speed numbers.
@@ -25,9 +25,20 @@ pr1() {
   py tests/check_parity_v2.py "$M1" --bos 128000
   py tests/check_generate.py "$M1" "$M3"
 }
+pr2() {
+  base
+  py tests/kernel_cases_v2.py
+  run bash tests/make_models_v2.sh
+  # The Q4_0 parity of PR 1 again: PR 2 changed how its kernels split the work.
+  py tests/check_parity_v2.py "$M1" --bos 128000
+  for m in l32-1b-q4_k_m l32-1b-q8_0 l32-1b-f16 l32-1b-bf16 l32-3b-q4_k_m; do
+    py tests/check_parity_v2.py "models/$m.gguf" --bos 128000
+  done
+  py tests/check_agents_v2.py models/l32-3b-q4_k_m.gguf
+}
 
 stage="${1:-}"
-case "$stage" in pr1) ;; *) echo "usage: bash tests/verify_v2.sh pr1"; exit 2 ;; esac
+case "$stage" in pr1|pr2) ;; *) echo "usage: bash tests/verify_v2.sh pr1|pr2"; exit 2 ;; esac
 mkdir -p verify-output
 log="verify-output/v2-$stage-$(date -u +%Y%m%dT%H%M%SZ).log"
 ( "$stage" ) 2>&1 | tee "$log"

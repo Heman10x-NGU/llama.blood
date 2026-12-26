@@ -4,6 +4,11 @@ namespace bcpp
 @derive(Copy)
 pub struct OpsPipes {
     priv embed: Pipe
+    priv em_q4_0: Pipe
+    priv em_q4_k: Pipe
+    priv em_q8_0: Pipe
+    priv em_f16: Pipe
+    priv em_bf16: Pipe
     priv rms_norm: Pipe
     priv add_rms_norm: Pipe
     priv rope_q: Pipe
@@ -17,6 +22,11 @@ pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuE
     let c = s.consts()
     OpsPipes {
         embed: g.pipeline("embed_q6_K", c)?,
+        em_q4_0: g.pipeline("embed_q4_0", c)?,
+        em_q4_k: g.pipeline("embed_q4_K", c)?,
+        em_q8_0: g.pipeline("embed_q8_0", c)?,
+        em_f16: g.pipeline("embed_f16", c)?,
+        em_bf16: g.pipeline("embed_bf16", c)?,
         rms_norm: g.pipeline("rms_norm", c)?,
         add_rms_norm: g.pipeline("add_rms_norm", c)?,
         rope_q: g.pipeline("rope_q", c)?,
@@ -27,10 +37,18 @@ pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuE
     }
 }
 
-/// out[i] = row `tokens[i]` of the Q6_K weight `t`, as float [n, t.n_in].
+/// out[i] = row `tokens[i]` of the weight `t` (any `token_embd` type the loader accepts), as float [n, t.n_in].
 pub fn OpsPipes.enc_embed(p: OpsPipes, e: Enc, w: Buf, t: TensorRef, tokens: At, out: At, n: u32) needs { GpuSys } fails { GpuError } {
-    if t.ggml_type != 14 { fail GpuError { message: "enc_embed: token_embd is type ${t.ggml_type}, expected Q6_K" } }
-    e.pipe(p.embed)?
+    let pipe = match t.ggml_type {
+        14 => p.embed
+        2 => p.em_q4_0
+        12 => p.em_q4_k
+        8 => p.em_q8_0
+        1 => p.em_f16
+        30 => p.em_bf16
+        _ => fail GpuError { message: "enc_embed: unsupported token_embd type ${t.ggml_type}" }
+    }
+    e.pipe(pipe)?
     e.buf(0, tokens.buf, tokens.off)?
     e.buf(1, w, t.off)?
     e.buf(2, out.buf, out.off)?

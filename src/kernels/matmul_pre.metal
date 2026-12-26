@@ -73,6 +73,51 @@ struct PreQ6_K {
     }
 };
 
+struct PreQ4_K {
+    static void decode(const device uchar *row, uint k, uint part, threadgroup float *ws_col) {
+        const device uchar *b = row + ulong(k / 256) * 144;
+        const uint j = k % 256 / 32, shift = 4 * (j & 1);
+        const device uchar *sc = b + 4;
+        const uint ls = j < 4 ? (sc[j] & 63u) : ((sc[j + 4] & 15u) | ((sc[j - 4] >> 6) << 4));
+        const uint lm = j < 4 ? (sc[j + 4] & 63u) : ((uint(sc[j + 4]) >> 4) | ((sc[j] >> 6) << 4));
+        const float d = pre_half(b) * float(ls), m = pre_half(b + 2) * float(lm);
+        const device uchar *q = b + 16 + 32 * (j / 2) + 8 * part;
+        const float4 v0 = float4(as_type<uchar4>((pre_u32(q) >> shift) & 0x0F0F0F0Fu)) * d - m;
+        const float4 v1 = float4(as_type<uchar4>((pre_u32(q + 4) >> shift) & 0x0F0F0F0Fu)) * d - m;
+        const uint j0 = 8 * part;
+        for (uint i = 0; i < 4; i++) { ws_col[(j0 + i) * PRE_OS] = v0[i]; ws_col[(j0 + 4 + i) * PRE_OS] = v1[i]; }
+    }
+};
+
+struct PreQ8_0 {
+    static void decode(const device uchar *row, uint k, uint part, threadgroup float *ws_col) {
+        const device uchar *b = row + ulong(k / 32) * 34;
+        const float d = pre_half(b);
+        const float4 v0 = float4(as_type<char4>(pre_u32(b + 2 + 8 * part))) * d;
+        const float4 v1 = float4(as_type<char4>(pre_u32(b + 6 + 8 * part))) * d;
+        const uint j0 = 8 * part;
+        for (uint i = 0; i < 4; i++) { ws_col[(j0 + i) * PRE_OS] = v0[i]; ws_col[(j0 + 4 + i) * PRE_OS] = v1[i]; }
+    }
+};
+
+struct PreF16 {
+    static void decode(const device uchar *row, uint k, uint part, threadgroup float *ws_col) {
+        const device packed_half4 *p = (const device packed_half4 *)(row + 2 * ulong(k + 8 * part));
+        const float4 v0 = float4(half4(p[0])), v1 = float4(half4(p[1]));
+        const uint j0 = 8 * part;
+        for (uint i = 0; i < 4; i++) { ws_col[(j0 + i) * PRE_OS] = v0[i]; ws_col[(j0 + 4 + i) * PRE_OS] = v1[i]; }
+    }
+};
+
+struct PreBF16 {
+    static void decode(const device uchar *row, uint k, uint part, threadgroup float *ws_col) {
+        const device packed_ushort4 *p = (const device packed_ushort4 *)(row + 2 * ulong(k + 8 * part));
+        const float4 v0 = as_type<float4>(uint4(ushort4(p[0])) << 16), v1 = as_type<float4>(uint4(ushort4(p[1])) << 16);
+        const uint j0 = 8 * part;
+        for (uint i = 0; i < 4; i++) { ws_col[(j0 + i) * PRE_OS] = v0[i]; ws_col[(j0 + 4 + i) * PRE_OS] = v1[i]; }
+    }
+};
+
 template <typename Q>
 [[max_total_threads_per_threadgroup(PRE_THREADS)]]
 kernel void mul_mm_pre(
@@ -150,4 +195,8 @@ kernel void mul_mm_pre(
 MM_PRE("q4_0", PreQ4_0)
 MM_PRE("q4_1", PreQ4_1)
 MM_PRE("q6_K", PreQ6_K)
+MM_PRE("q4_K", PreQ4_K)
+MM_PRE("q8_0", PreQ8_0)
+MM_PRE("f16", PreF16)
+MM_PRE("bf16", PreBF16)
 #undef MM_PRE
