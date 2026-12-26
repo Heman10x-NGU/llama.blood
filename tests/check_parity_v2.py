@@ -16,6 +16,11 @@ For each of the 20 prompt texts in tests/expected/greedy_1b.json:
      tokens come from `return_tokens`. When the list is short, the probabilities at i come from a
      second request for one token after the first i.
 
+PARITY_REFERENCE names another file for llama-server to load in place of MODEL. The CUDA checks set it
+to the same weights stored as F32 or F16 (bench/modal_cuda.py), because llama.cpp's CUDA kernels round
+the input of a product with quantized weights to 8 bits. On the 1B Q4_0 that moves log-probabilities by
+up to 0.17 from tests/ref_numpy.py, far more than the tie rule's 0.03. Metal does not round.
+
 Any failure exits nonzero. The last line is PASS or FAIL. Median decode tok/s is printed, not gated.
 """
 import json
@@ -56,6 +61,7 @@ def start_server(model, port):
     # -ub 1 feeds the prompt one token at a time. llama.cpp's Metal kernels for several tokens at once
     # lose precision: on a Q4_K_M 1B their log-probabilities were up to 0.12 from tests/ref_numpy.py,
     # against 0.011 with -ub 1 and 0.003 for ours. The tie rule needs a reference better than 0.03.
+    model = os.environ.get("PARITY_REFERENCE", model)
     srv = subprocess.Popen([SERVER, "-m", model, "-ngl", "99", "-fa", "on", "-c", "4096", "-np", "1", "-ub", "1", "--port", str(port)],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(300):

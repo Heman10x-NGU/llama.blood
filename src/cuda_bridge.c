@@ -375,10 +375,14 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
     int threads = 0, shared = 0;
     CU_TRY(cu.cuFuncGetAttribute(&threads, CU_FUNC_MAX_THREADS, fn), "cuFuncGetAttribute");
     CU_TRY(cu.cuFuncGetAttribute(&shared, CU_FUNC_SHARED_BYTES, fn), "cuFuncGetAttribute");
-    // The argument sizes the kernel declares. The driver refuses the first index past the last one.
+    // The argument sizes the kernel declares. Consts is last and no other argument has its size, so the
+    // walk stops there: asking for an index past the end is an API error that memcheck reports.
     uint32_t n_args = 0, arg_bytes[BC_SLOTS + 1];
     size_t off, bytes;
-    while (n_args <= BC_SLOTS && cu.cuFuncGetParamInfo(fn, n_args, &off, &bytes) == 0) arg_bytes[n_args++] = (uint32_t)bytes;
+    while (n_args <= BC_SLOTS && cu.cuFuncGetParamInfo(fn, n_args, &off, &bytes) == 0) {
+        arg_bytes[n_args++] = (uint32_t)bytes;
+        if (bytes == sizeof(uint32_t[5])) break;
+    }
     if (n_args == 0 || arg_bytes[n_args - 1] != sizeof(uint32_t[5])) return bc_fail("a CUDA kernel must take Consts as its last argument");
     bc_pipe *p = calloc(1, sizeof *p);
     if (!p) return bc_fail("out of memory");

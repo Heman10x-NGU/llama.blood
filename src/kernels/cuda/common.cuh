@@ -28,6 +28,7 @@
 // H is heads, G is KV heads, D is head_dim. A Metal simdgroup is a warp: both have 32 threads.
 #pragma once
 #include <cuda_fp16.h>
+#include <float.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -51,19 +52,105 @@ static __device__ __forceinline__ uint32_t load_u32(const uint8_t *p) {
     return h[0] | ((uint32_t)h[1] << 16);
 }
 
-// 32 weights in 18 bytes: a half scale, then 16 bytes. Byte j holds weight j in its low four bits and
+// Block decoders. decode8 writes the 8 weights from input k + 8 * part of the weight row `row`. k is a
+// multiple of 32 and part is 0 to 3, so 4 threads decode 32 weights. Scales stay float: no weight is
+// rounded.
+
+static __device__ __forceinline__ void codes_u8(uint32_t c, float *out) {
+    for (uint32_t i = 0; i < 4; i++) out[i] = (float)((c >> (8 * i)) & 255u);
+}
+
+// 18 bytes per 32 weights: a half scale, then 16 bytes. Byte j holds weight j in its low four bits and
 // weight j + 16 in its high four bits. A weight is (code - 8) * scale.
 struct Q4_0 {
-    // Writes weights 8 * part to 8 * part + 7 of the 32 that start at input k. `part` is 0 to 3.
     static __device__ __forceinline__ void decode8(const uint8_t *row, uint32_t k, uint32_t part, float *out) {
-        const uint8_t *b = row + (size_t)(k / 32) * 18;
-        const float d = load_half(b);
+        const uint8_t *b = row + (size_t)(k / 32) * 18, *q = b + 2 + 8 * (part & 1);
         const uint32_t shift = 4 * (part / 2);
-        const uint8_t *q = b + 2 + 8 * (part & 1);
-        const uint32_t q0 = load_u32(q) >> shift, q1 = load_u32(q + 4) >> shift;
+        const float d = load_half(b);
+        codes_u8((load_u32(q) >> shift) & 0x0F0F0F0Fu, out);
+        codes_u8((load_u32(q + 4) >> shift) & 0x0F0F0F0Fu, out + 4);
+        for (uint32_t i = 0; i < 8; i++) out[i] = (out[i] - 8.0f) * d;
+    }
+};
+
+// 20 bytes per 32 weights: like Q4_0 with a half minimum after the scale. A weight is code * scale + minimum.
+struct Q4_1 {
+    static __device__ __forceinline__ void decode8(const uint8_t *row, uint32_t k, uint32_t part, float *out) {
+        const uint8_t *b = row + (size_t)(k / 32) * 20, *q = b + 4 + 8 * (part & 1);
+        const uint32_t shift = 4 * (part / 2);
+        const float d = load_half(b), m = load_half(b + 2);
+        codes_u8((load_u32(q) >> shift) & 0x0F0F0F0Fu, out);
+        codes_u8((load_u32(q + 4) >> shift) & 0x0F0F0F0Fu, out + 4);
+        for (uint32_t i = 0; i < 8; i++) out[i] = out[i] * d + m;
+    }
+};
+
+// 144 bytes per 256 weights: d, dmin (halves), 12 bytes with 8 6-bit scales and 8 6-bit minimums, then
+// 128 bytes of codes. Runs of 32 weights share a scale, and two runs share 32 bytes.
+struct Q4_K {
+    static __device__ __forceinline__ void decode8(const uint8_t *row, uint32_t k, uint32_t part, float *out) {
+        const uint8_t *b = row + (size_t)(k / 256) * 144, *sc = b + 4;
+        const uint32_t j = k % 256 / 32, shift = 4 * (j & 1);
+        const uint32_t ls = j < 4 ? sc[j] & 63u : (sc[j + 4] & 15u) | ((uint32_t)(sc[j - 4] >> 6) << 4);
+        const uint32_t lm = j < 4 ? sc[j + 4] & 63u : (uint32_t)(sc[j + 4] >> 4) | ((uint32_t)(sc[j] >> 6) << 4);
+        const float d = load_half(b) * (float)ls, m = load_half(b + 2) * (float)lm;
+        const uint8_t *q = b + 16 + 32 * (j / 2) + 8 * part;
+        codes_u8((load_u32(q) >> shift) & 0x0F0F0F0Fu, out);
+        codes_u8((load_u32(q + 4) >> shift) & 0x0F0F0F0Fu, out + 4);
+        for (uint32_t i = 0; i < 8; i++) out[i] = out[i] * d - m;
+    }
+};
+
+// 210 bytes per 256 weights: 128 bytes of low four bits, 64 bytes of high two bits, 16 signed scales
+// (one per 16 weights), then a half scale. A weight is (code - 32) * scale * d.
+struct Q6_K {
+    static __device__ __forceinline__ void decode8(const uint8_t *row, uint32_t k, uint32_t part, float *out) {
+        const uint8_t *b = row + (size_t)(k / 256) * 210;
+        const uint32_t h = k % 256 / 128, s = k % 128 / 32, lshift = 4 * (s / 2), hshift = 2 * s;
+        const uint8_t *lo = b + 64 * h + 32 * (s & 1) + 8 * part, *hi = b + 128 + 32 * h + 8 * part;
+        const float d = load_half(b + 208) * (float)((const int8_t *)(b + 192))[8 * h + 2 * s + part / 2];
+        for (uint32_t i = 0; i < 2; i++) {
+            const uint32_t l = load_u32(lo + 4 * i) >> lshift, u = load_u32(hi + 4 * i) >> hshift;
+            codes_u8((l & 0x0F0F0F0Fu) | ((u & 0x03030303u) << 4), out + 4 * i);
+        }
+        for (uint32_t i = 0; i < 8; i++) out[i] = (out[i] - 32.0f) * d;
+    }
+};
+
+// 34 bytes per 32 weights: a half scale, then 32 signed bytes.
+struct Q8_0 {
+    static __device__ __forceinline__ void decode8(const uint8_t *row, uint32_t k, uint32_t part, float *out) {
+        const uint8_t *b = row + (size_t)(k / 32) * 34;
+        const float d = load_half(b);
+        const uint32_t q0 = load_u32(b + 2 + 8 * part), q1 = load_u32(b + 6 + 8 * part);
         for (uint32_t i = 0; i < 4; i++) {
-            out[i] = ((float)((q0 >> (8 * i)) & 15u) - 8.0f) * d;
-            out[4 + i] = ((float)((q1 >> (8 * i)) & 15u) - 8.0f) * d;
+            out[i] = (float)(int8_t)(q0 >> (8 * i)) * d;
+            out[4 + i] = (float)(int8_t)(q1 >> (8 * i)) * d;
         }
     }
 };
+
+struct F16 {
+    static __device__ __forceinline__ void decode8(const uint8_t *row, uint32_t k, uint32_t part, float *out) {
+        const uint8_t *p = row + 2 * (size_t)(k + 8 * part);
+        for (uint32_t i = 0; i < 8; i++) out[i] = load_half(p + 2 * i);
+    }
+};
+
+// The high 16 bits of a float.
+struct BF16 {
+    static __device__ __forceinline__ void decode8(const uint8_t *row, uint32_t k, uint32_t part, float *out) {
+        const uint16_t *p = (const uint16_t *)(row + 2 * (size_t)(k + 8 * part));
+        for (uint32_t i = 0; i < 8; i++) out[i] = __uint_as_float((uint32_t)p[i] << 16);
+    }
+};
+
+// Sum and maximum over the 32 lanes of a warp. Every lane gets the result.
+static __device__ __forceinline__ float warp_sum(float v) {
+    for (uint32_t o = 16; o > 0; o /= 2) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+    return v;
+}
+static __device__ __forceinline__ float warp_max(float v) {
+    for (uint32_t o = 16; o > 0; o /= 2) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, o));
+    return v;
+}
