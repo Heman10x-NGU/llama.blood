@@ -18,8 +18,19 @@ EMBED(q4_0, Q4_0)
 EMBED(q4_K, Q4_K)
 EMBED(q6_K, Q6_K)
 EMBED(q8_0, Q8_0)
-EMBED(f16, F16)
-EMBED(bf16, BF16)
+extern "C" __global__ __launch_bounds__(256) void embed_f16(const uint32_t *token, const uint8_t *w,
+                                                             float *out, VecParams p, Consts) {
+    const uint32_t j = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (j >= p.n) return;
+    out[(size_t)row * p.n + j] = load_half(w + (size_t)token[row] * p.row_bytes + 2 * (size_t)j);
+}
+extern "C" __global__ __launch_bounds__(256) void embed_bf16(const uint32_t *token, const uint8_t *w,
+                                                              float *out, VecParams p, Consts) {
+    const uint32_t j = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (j >= p.n) return;
+    const uint16_t raw = *(const uint16_t *)(w + (size_t)token[row] * p.row_bytes + 2 * (size_t)j);
+    out[(size_t)row * p.n + j] = __uint_as_float((uint32_t)raw << 16);
+}
 
 // Block sum of v over 256 threads.
 static __device__ __forceinline__ float block_sum256(float v) {
