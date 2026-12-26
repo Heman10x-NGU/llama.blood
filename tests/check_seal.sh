@@ -13,7 +13,9 @@ grep -qxF '    caps: [.Env, .Fs, .Process, .Stdio, .Tty]' src/package.blood || {
 rc=0; grep -nE '\.Net|"http"' src/package.blood || rc=$?
 if [ "$rc" -eq 0 ]; then echo "network access declared in the CLI package"; exit 1; fi
 [ "$rc" -eq 1 ] || { echo "grep failed on src/package.blood (exit $rc)"; exit 1; }
-syms=$(nm -u "$bin") || { echo "nm failed on $bin"; exit 1; }
+# On Linux the dynamic table lists what the loader resolves, and it survives strip.
+if [ "$(uname)" = Linux ]; then undefined="nm -D -u"; else undefined="nm -u"; fi
+syms=$($undefined "$bin") || { echo "nm failed on $bin"; exit 1; }
 [ -n "$syms" ] || { echo "nm listed no undefined symbols in $bin, so the check proves nothing"; exit 1; }
 bad='_?(socket|socketpair|connect|bind|listen|accept|getaddrinfo|gethostbyname|send|sendto|sendmsg|recv|recvfrom|recvmsg)(@.*)?$'
 names=$(printf '%s\n' "$syms" | awk '{print $NF}') || { echo "awk failed on the nm output"; exit 1; }
@@ -28,11 +30,21 @@ if [ "$(uname)" = Darwin ]; then
   rc=0; extra=$(printf '%s\n' "$paths" | grep -vE '/(Metal|Foundation|libSystem\.B\.dylib|libobjc\.A\.dylib)$') || rc=$?
   if [ "$rc" -eq 0 ]; then echo "unexpected library: $extra"; exit 1; fi
   [ "$rc" -eq 1 ] || { echo "library scan failed (exit $rc)"; exit 1; }
+elif [ "$(uname)" = Linux ]; then
+  dyn=$(objdump -p "$bin") || { echo "objdump failed on $bin"; exit 1; }
+  libs=$(printf '%s\n' "$dyn" | awk '$1 == "NEEDED" {print $2}') || { echo "objdump parse failed"; exit 1; }
+  [ -n "$libs" ] || { echo "objdump listed no libraries for $bin, so the check proves nothing"; exit 1; }
+  rc=0; extra=$(printf '%s\n' "$libs" | grep -vE '^(lib(c|m|dl|pthread)\.so\.[0-9]+|ld-linux-x86-64\.so\.2)$') || rc=$?
+  if [ "$rc" -eq 0 ]; then echo "unexpected library: $extra"; exit 1; fi
+  [ "$rc" -eq 1 ] || { echo "library scan failed (exit $rc)"; exit 1; }
+  # A library opened at run time is not in that list. The bridge may open the NVIDIA driver only.
+  opened=$(grep -oE 'dlopen\([^,]*' src/cuda_bridge.c) || { echo "no dlopen found in src/cuda_bridge.c"; exit 1; }
+  [ "$opened" = 'dlopen("libcuda.so.1"' ] || { echo "unexpected dlopen in src/cuda_bridge.c: $opened"; exit 1; }
 fi
 server="${1:-llama-blood-server}"
 if [ $# -eq 0 ] && [ ! -e "$server" ]; then echo "seal ok (no server binary to check)"; exit 0; fi
 [ -f "$server" ] && [ -x "$server" ] || { echo "no executable $server"; exit 1; }
-syms=$(nm -u "$server") || { echo "nm failed on $server"; exit 1; }
+syms=$($undefined "$server") || { echo "nm failed on $server"; exit 1; }
 names=$(printf '%s\n' "$syms" | awk '{print $NF}') || { echo "awk failed on the nm output"; exit 1; }
 hits=$(printf '%s\n' "$names" | grep -E "^$bad") || { echo "no network symbols in $server, so the scan of the CLI proves nothing"; exit 1; }
 for want in socket bind listen accept; do

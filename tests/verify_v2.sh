@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from the repo root: bash tests/verify_v2.sh pr1|pr2|pr3a|pr4a|pr4b
+# Run from the repo root: bash tests/verify_v2.sh pr1|pr2|pr3a|pr4a|pr4b|pr5a
 # Every stage first runs the frozen `bash tests/verify.sh m5`, then the zero-network seal check,
 # then its own checks. Raw output goes to verify-output/. The last line is PASS or FAIL.
 # Run one stage at a time: two GPU jobs at once distort the speed numbers.
@@ -80,9 +80,18 @@ pr4b() {
   run uv run --no-project --python 3.13 --with-requirements tests/requirements_server.txt \
     python -u tests/check_server.py "$M1" models/qwen3-0.6b-q4_k_m.gguf models/l32-3b-q4_k_m.gguf
 }
+# The Mac half. The Linux and CUDA half is `modal run bench/modal_cuda.py::cpu` and `::gpu`.
+pr5a() {
+  run rm -f llama-blood-server
+  base
+  run blood test server
+  run blood build llama_blood_server.main --release -o llama-blood-server
+  run bash tests/check_seal.sh llama-blood-server
+  py tests/kernel_cases_cuda.py
+}
 
 stage="${1:-}"
-case "$stage" in pr1|pr2|pr3a|pr4a|pr4b) ;; *) echo "usage: bash tests/verify_v2.sh pr1|pr2|pr3a|pr4a|pr4b"; exit 2 ;; esac
+case "$stage" in pr1|pr2|pr3a|pr4a|pr4b|pr5a) ;; *) echo "usage: bash tests/verify_v2.sh pr1|pr2|pr3a|pr4a|pr4b|pr5a"; exit 2 ;; esac
 mkdir -p verify-output
 log="verify-output/v2-$stage-$(date -u +%Y%m%dT%H%M%SZ).log"
 ( "$stage" ) 2>&1 | tee "$log"

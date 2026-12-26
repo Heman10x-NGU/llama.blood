@@ -1,5 +1,7 @@
 /// `gate1_run kernel NAME DIR`: runs one weight kernel on the inputs that `tests/kernel_cases_v2.py`
-/// wrote to DIR. NAME is mul_mm_dec, mul_mm_pre, embed, or one of the Qwen3 kernels of `run_qwen`.
+/// wrote to DIR. NAME is mul_mm_dec, mul_mm_pre, embed, mm-pre-q4_0, or one of the Qwen3 kernels of
+/// `run_qwen`. mm-pre-q4_0 is mul_mm_pre for Q4_0 alone: it opens one pipeline, where MatmulPrePipes
+/// opens all seven, so it runs on a GPU that has only this kernel.
 ///
 /// DIR/params.bin holds little-endian u32 words: B (rows), H, G, D for the Shape, the weight's
 /// byte offset, ggml type, n_in, n_out, row_bytes, and n. The weight is in DIR/weight.bin.
@@ -106,6 +108,19 @@ pub fn run_kernel(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails {
             p.enc(e, weight.buf, t, x, out, n)?
             e.submit()?
             let _ = e.wait()?
+        }
+        "mm-pre-q4_0" => {
+            if t.ggml_type != 2 { fail bcpp.GpuError { message: "mm-pre-q4_0 takes Q4_0 weights, got type ${t.ggml_type}" } }
+            // The bindings and the group size of MatmulPrePipes.enc.
+            let p = g.pipeline("mul_mm_pre_q4_0", s.consts())?
+            let e = g.begin()?
+            e.pipe(p)?
+            e.buf(0, weight.buf, t.off)?
+            e.buf(1, x.buf, x.off)?
+            e.buf(2, out.buf, out.off)?
+            e.params(3, [t.n_in, t.n_out, n, t.row_bytes])?
+            e.dispatch([(t.n_out + 63) / 64, (n + 63) / 64, 1u32], [256u32, 1u32, 1u32])?
+            finish(e)?
         }
         "embed" => {
             let p = bcpp.OpsPipes.open(g, s)?
