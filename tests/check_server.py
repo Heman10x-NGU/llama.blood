@@ -250,17 +250,29 @@ def check_batch(srv, model):
 def check_wait(srv):
     """One long private history runs, and another that shares nothing waits behind it."""
     long = "The river runs past the old mill and the green field. " * 40
-    first = threading.Thread(target=lambda: oa_stream(srv, chat("Tell a very long story.", "A" + long), 250))
+    first_out, errs = [], []
+
+    def run_first():
+        try:
+            first_out.append(oa_stream(srv, chat("Tell a very long story.", "A" + long), 250))
+        except Exception as e:
+            errs.append(("first", e))
+
+    first = threading.Thread(target=run_first)
     first.start()
     srv.until_active(1)
     before = srv.health()["steps"]
     waited = {}
 
     def wait(stream):
-        if stream:
-            waited[stream] = oa_stream(srv, chat("Name three rivers.", "B" + long), 16)[0]
-        else:
-            waited[stream] = srv.oa.chat.completions.create(model="any", messages=chat("Name three rivers.", "B" + long), max_tokens=16, temperature=0).choices[0].message.content
+        try:
+            if stream:
+                waited[stream] = oa_stream(srv, chat("Name three rivers.", "B" + long), 16)[0]
+            else:
+                waited[stream] = srv.oa.chat.completions.create(model="any", messages=chat("Name three rivers.", "B" + long), max_tokens=16, temperature=0).choices[0].message.content
+        except Exception as e:
+            errs.append((f"wait({stream})", e))
+
     ts = [threading.Thread(target=wait, args=(s,)) for s in (True, False)]
     for t in ts:
         t.start()
@@ -270,8 +282,9 @@ def check_wait(srv):
     silent = srv.health()["steps"] - before
     for t in ts:
         t.join()
-    report(h["queued"] == 2 and silent > 64 and waited.get(True) and waited.get(True) == waited.get(False),
-           f"requests queued for {silent} steps still get their reply")
+    first_ok = len(first_out) == 1 and bool(first_out[0][0]) and not errs
+    report(first_ok and h["queued"] == 2 and silent > 64 and waited.get(True) and waited.get(True) == waited.get(False),
+           f"requests queued for {silent} steps still get their reply" + (f" (errors: {errs})" if errs else ""))
 
 
 def check_leave(srv):

@@ -129,8 +129,16 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
     let f = c.n_ff.to_u64()
     let r = rows.to_u64()
     let nb: u64 = if r > PREFILL_CHUNK.to_u64() { r } else { PREFILL_CHUNK.to_u64() }
-    let shared_bytes = 2 * l * gd * cap_p.to_u64()
-    let tail_bytes = 2 * r * l * gd * cap_t.to_u64()
+    let shared_elems = l * gd * cap_p.to_u64()
+    let tail_elems = r * l * gd * cap_t.to_u64()
+    if shared_elems > 4_294_967_295u64 {
+        fail GpuError { message: "prefix KV cache exceeds u32 element index limit ($cap_p tokens)" }
+    }
+    if tail_elems > 4_294_967_295u64 {
+        fail GpuError { message: "tail KV cache exceeds u32 element index limit ($rows rows x $cap_t tail)" }
+    }
+    let shared_bytes = 2 * shared_elems
+    let tail_bytes = 2 * tail_elems
     let max_parts = (cap_p.to_u64() + PREFIX_CHUNK.to_u64() - 1) / PREFIX_CHUNK.to_u64() + 1
     let gr = Graph {
         config: c,

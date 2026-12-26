@@ -173,3 +173,12 @@ test "row sizes switch on the same buffers and a truncated prefix is reused" {
         assert gr.prefix_len == 0
     }
 }
+
+test "Graph.open rejects tail KV caches that exceed u32 element indexing" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        let e = try { let _x = Graph.open(g, m, 16, 40000, 16)?; "none" } catch { GpuError { message } => message }
+        assert e.contains("u32 element index limit")
+    }
+}
