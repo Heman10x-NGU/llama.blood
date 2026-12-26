@@ -95,7 +95,7 @@ pub fn Engine.open(path: str, ctx: u32, tail: u32, agents: u32, template: str, n
     if kv.on() && gr.kv_bytes(KV_BLOCK) != kv.shape.payload() { fail bcpp.GpuError { message: "kv cache: block size does not match the graph" } }
     Engine {
         host: Host { tok: move tok, style: style, model: model_name(path), no_think: no_think, ctx: most, widest: widest },
-        gens: [], shared: [], gr: move gr, slots: Vec.filled(agents.to_u64(), 0u64), tail: tail, steps: 1, boot: std.perf.now_ns(),
+        gens: [], shared: [], gr: move gr, slots: Vec.filled(agents.to_u64(), 0u64), tail: tail, trained: trained, steps: 1, boot: std.perf.now_ns(),
         kv: move kv, kv_keys: [], kv_saved: 0, kv_probed: false,
     }
 }

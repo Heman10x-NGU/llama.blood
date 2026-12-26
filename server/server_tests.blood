@@ -243,3 +243,14 @@ test "Anthropic replies have the documented shape" {
     assert text_at(j, ["stop_reason"]) == "stop_sequence" && text_at(j, ["stop_sequence"]) == "Z"
     assert text_at(j, ["content", "1", "input", "x"]) == "1"
 }
+
+test "context_room caps replies at trained context and rejects full prompts" {
+    assert context_room(40960, 1024, 0)? == 1024
+    assert context_room(40000, 1024, 40960)? == 960
+    assert context_room(40000, 128, 40960)? == 128
+    assert context_room(40959, 1024, 40960)? == 1
+    let full = try { let _n = context_room(40960, 1024, 40960)?; "none" } catch { Refused { status, message } => "$status:$message" }
+    assert full.starts_with("400:") && full.contains("40960")
+    let over = try { let _n = context_room(40961, 1024, 40960)?; "none" } catch { Refused { status, message } => "$status:$message" }
+    assert over.starts_with("400:")
+}
