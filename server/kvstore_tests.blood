@@ -234,3 +234,23 @@ test "the least recently used file goes first and the disk reserve stops saves" 
         assert !std.sys.Fs.exists(full.path_of(kv_chain(id_of(3), toks)[0]))?
     }
 }
+
+test "eviction ignores non-canonical kv files in the cache directory" {
+    provide { bcpp.GpuSys, std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lbkv")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("cache")?
+        std.sys.Fs.make_dir_all("$dir/db")?
+        let foreign = "$dir/db/settings.kv"
+        std.sys.Fs.write(foreign, std.bytes.of_str("keep me"))?
+        let g = bcpp.Gpu.open()?
+        let m = bcpp.Model.open(g, KM1)?
+        let toks = ids(300, 0)
+        let a = bcpp.Graph.open(g, m, 512, 8, 1)?
+        a.prefill(toks)?
+        let st = KvStore.open(g, dir, S1.file_len(), 0, id_of(1), S1)?
+        assert st.file_count() == 0 && st.bytes() == 0
+        assert st.save(a, 0, kv_chain(id_of(1), toks)[0]) is .Saved
+        assert std.sys.Fs.exists(foreign)?
+    }
+}

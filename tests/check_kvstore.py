@@ -68,18 +68,28 @@ class Server:
         c.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json", "Host": f"127.0.0.1:{self.port}"})
         r = c.getresponse()
         assert r.status == 200, r.read()
-        text, first = "", None
+        text, first, finish, saw_done = "", None, None, False
         for raw in r:
             line = raw.decode().strip()
-            if not line.startswith("data: ") or line == "data: [DONE]":
+            if not line.startswith("data: "):
                 continue
+            if line == "data: [DONE]":
+                saw_done = True
+                break
             d = json.loads(line[6:])
+            if "error" in d:
+                c.close()
+                raise RuntimeError(f"streamed server error: {d['error']}")
             for ch in d.get("choices", []):
                 piece = (ch.get("delta") or {}).get("content") or ""
                 if piece and first is None:
                     first = time.perf_counter() - t0
                 text += piece
+                if ch.get("finish_reason") is not None:
+                    finish = ch["finish_reason"]
         c.close()
+        if not saw_done or finish is None:
+            raise RuntimeError(f"incomplete stream: saw_done={saw_done}, finish_reason={finish!r}")
         return text, first
 
     def tokens(self, content):
