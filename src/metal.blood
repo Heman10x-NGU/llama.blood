@@ -111,6 +111,9 @@ pub fn Buf.read(b: Buf, off: u64, mut dst: [u8]) needs { GpuSys } fails { GpuErr
     check(GpuSys.bc_buffer_read(b.raw, off, mut dst))?
 }
 
+/// Drops the handle. The buffer must not be used again.
+pub fn Buf.release(b: Buf) needs { GpuSys } { GpuSys.bc_release(b.raw) }
+
 pub fn Enc.pipe(e: Enc, p: Pipe) needs { GpuSys } fails { GpuError } { check(GpuSys.bc_enc_pipeline(e.enc, p.raw))? }
 
 pub fn Enc.buf(e: Enc, index: u32, b: Buf, off: u64) needs { GpuSys } fails { GpuError } {

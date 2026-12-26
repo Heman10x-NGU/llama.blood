@@ -61,6 +61,19 @@ pub struct Graph {
     priv io: Vec<u8>
     /// Tokens that `ignore_eos` bans.
     priv eog: Vec<u32>
+    /// The decode pipelines for 1, 8, and 16 rows, once `open_row_sizes` has run.
+    priv sizes: Vec<RowPipes>
+}
+
+/// The pipelines that depend on the row count.
+@derive(Copy)
+priv struct RowPipes { shape: Shape, ops: OpsPipes, attn: AttnPipes, tail: AttnTailPipes, mm: MatmulPipes }
+
+priv fn open_row_pipes(g: Gpu, c: Config, rows: u32) -> RowPipes needs { GpuSys } fails { GpuError } {
+    let s = Shape { rows: rows, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK }
+    let ops = OpsPipes.open(g, s)?
+    if c.split_rope { ops = ops.split_rope() }
+    RowPipes { shape: s, ops: ops, attn: AttnPipes.open(g, s)?, tail: AttnTailPipes.open(g, s)?, mm: MatmulPipes.open(g, s)? }
 }
 
 /// What `Graph.debug_forward` returns for `tokens` of length `n`.
@@ -88,12 +101,8 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
     let rows = if max_agents > 8 { 16u32 } else if max_agents > 1 { 8u32 } else { 1u32 }
     let cap_p = if max_prefix > 0 { max_prefix } else { 1u32 }
     let cap_t = if max_tail > 0 { max_tail } else { 1u32 }
-    let s = Shape { rows: rows, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK }
-    let ops = OpsPipes.open(g, s)?
-    if c.split_rope { ops = ops.split_rope() }
-    let attn = AttnPipes.open(g, s)?
-    let tail = AttnTailPipes.open(g, s)?
-    let mm = MatmulPipes.open(g, s)?
+    let p = open_row_pipes(g, c, rows)?
+    let s = p.shape
     let mm_pre = MatmulPrePipes.open(g, s)?
 
     // inv_freq[i] = base^(-2i/D) / rope_freqs[i], in f64 like tests/ref_numpy.py. Without
@@ -140,10 +149,10 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
         cap_p: cap_p,
         cap_t: cap_t,
         shape: s,
-        ops: ops,
-        attn: attn,
-        tail: tail,
-        mm: mm,
+        ops: p.ops,
+        attn: p.attn,
+        tail: p.tail,
+        mm: p.mm,
         mm_pre: mm_pre,
         inv_freq: inv_freq,
         shared_k: g.buffer(shared_bytes)?,
@@ -171,6 +180,7 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
         argmax: g.buffer(r * 4)?,
         io: [],
         eog: [128001u32, 128008, 128009],
+        sizes: [],
     }
     g.resident([gr.w, gr.inv_freq, gr.shared_k, gr.shared_v, gr.tail_k, gr.tail_v, gr.x, gr.xn, gr.q, gr.qr,
         gr.k, gr.v, gr.att, gr.o, gr.gate, gr.up, gr.act, gr.logits, gr.part_o, gr.part_ms,
@@ -313,6 +323,42 @@ pub fn Graph.prefill(mut gr: Graph, tokens: [u32]) needs { GpuSys } fails { GpuE
         gr.prefix_len += n
         i = end
     }
+}
+
+/// Keeps the first `n` tokens of the shared cache. Later prefills overwrite the rest.
+pub fn Graph.truncate(mut gr: Graph, n: u32) fails { GpuError } {
+    if n > gr.prefix_len { fail GpuError { message: "cannot truncate a prefix of ${gr.prefix_len} tokens to $n" } }
+    gr.prefix_len = n
+}
+
+/// Empties the shared cache.
+pub fn Graph.reset(mut gr: Graph) { gr.prefix_len = 0 }
+
+/// Opens the decode pipelines for every row count up to the one the buffers were made for, so that
+/// `set_rows` can switch between them at no cost.
+pub fn Graph.open_row_sizes(mut gr: Graph) needs { GpuSys } fails { GpuError } {
+    let top = gr.rows
+    gr.sizes.clear()
+    for r in [1u32, 8, 16] {
+        if r <= top { gr.sizes.push(open_row_pipes(gr.g, gr.config, r)?) }
+    }
+}
+
+/// Picks the smallest row count that covers `n` rows for the next decode steps. Tail caches keep
+/// their place, because a row's offset does not depend on the row count.
+pub fn Graph.set_rows(mut gr: Graph, n: u32) fails { GpuError } {
+    for p in gr.sizes {
+        if n > 0 && p.shape.rows >= n {
+            gr.rows = p.shape.rows
+            gr.shape = p.shape
+            gr.ops = p.ops
+            gr.attn = p.attn
+            gr.tail = p.tail
+            gr.mm = p.mm
+            return
+        }
+    }
+    fail GpuError { message: "no decode pipelines for $n rows" }
 }
 
 /// Checks the decode inputs and writes them for all `gr.rows` rows. Idle rows copy row 0.

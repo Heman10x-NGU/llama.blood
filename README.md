@@ -152,10 +152,50 @@ bash tests/verify_v2.sh pr1
 # Weight formats (pr2), then Qwen3 and Llama 3.1 8B (pr3a, downloads about 8.5 GB on the first run)
 bash tests/verify_v2.sh pr2
 bash tests/verify_v2.sh pr3a
+# The HTTP server (pr4a)
+bash tests/verify_v2.sh pr4a
 
 # Reproducible benchmark suite (run on AC power, unlocked, apps closed)
 bash tests/py.sh bench/run_bench.py --rounds 5 --rest 15
 ```
+
+### HTTP server
+
+`llama-blood-server` is a second binary with the OpenAI and Anthropic chat APIs. `blood_cpp` stays without network access.
+
+```sh
+blood build llama_blood_server.main --release -o llama-blood-server
+./llama-blood-server models/l32-3b-q4_k_m.gguf --port 8080
+
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages": [{"role": "user", "content": "Name three rivers."}], "stream": true}'
+```
+
+For the official packages, use `base_url="http://127.0.0.1:8080/v1"` with `openai`, and `base_url="http://127.0.0.1:8080"` with `anthropic`. Any API key works.
+
+| Route | What it does |
+|---|---|
+| `POST /v1/chat/completions` | OpenAI chat, streaming or whole, with tools |
+| `POST /v1/messages` | Anthropic messages, streaming or whole, with tools |
+| `POST /v1/messages/count_tokens` | Prompt size in tokens |
+| `GET /v1/models`, `GET /health` | The loaded model, and the number of running and waiting requests |
+
+Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request), `--agents 16` (requests that run at once), `--chat-template`, `--no-think`, and `--allow-origin URL`.
+
+**How requests share the GPU.** Requests that arrive within 5 ms of each other and start with the same tokens run together, and read the shared part once per step. A later request joins them when it starts with the same shared part and has at most 256 tokens after it. Every other request waits for the running group to end. Two cases to know:
+
+- A request that starts alone shares nearly its whole prompt with nobody, so a request with a different question waits for it, even when both have the same system prompt.
+- Agents with long private histories take turns.
+
+**Limits**
+
+- The prompt tokens after the shared part and the reply together fit in `--tail`, so a reply has at most 1,024 tokens by default. Longer ones end with `length` or `max_tokens`. A larger `--tail` takes more memory for each agent.
+- `tool_choice` `"none"` works. Any other value acts as `"auto"`.
+- Text only. A request with an image gets a 400 error.
+- A GPU error after the reply has begun arrives as an error in the body, with status 200.
+- `/health` can wait for one prefill chunk while a long prompt is read.
+
+**Safety.** The server listens on `127.0.0.1` only and has no option to change that. It refuses a foreign `Host` header, any browser `Origin` that `--allow-origin` does not name, a POST that is not `application/json`, and bodies over 16 MiB. It never logs prompts.
 
 ---
 
@@ -167,7 +207,7 @@ The codebase is small and self-contained by design so it is easy to fork and ext
 
 - **More models:** Gemma, Mistral.
 - **More backends:** Windows and Linux support (CUDA / Vulkan / CPU).
-- **Inference features:** INT8/FP8 KV cache, speculative decoding, and an OpenAI-compatible HTTP server.
+- **Inference features:** INT8/FP8 KV cache and speculative decoding.
 - **Hardware testing:** benchmark reports (`bench/run_bench.py`) on 32 GB–128 GB Macs and M5 Metal 4 tensor ops.
 
 ## License

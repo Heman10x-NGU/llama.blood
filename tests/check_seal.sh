@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # The CLI must stay unable to open a socket (V2_UPGRADE_PLAN.md section 2.4). Run it after a build.
+# The server is the opposite case: it must show network symbols, which also proves that the scan can
+# see them. Usage: bash tests/check_seal.sh [SERVER]. Without SERVER, llama-blood-server is checked
+# when it is there.
 # Fails closed: a missing binary, or nm or otool failing, is a failure. Only grep's "no match"
 # (exit 1) is allowed where a match would be the fault.
 set -euo pipefail
@@ -26,4 +29,13 @@ if [ "$(uname)" = Darwin ]; then
   if [ "$rc" -eq 0 ]; then echo "unexpected library: $extra"; exit 1; fi
   [ "$rc" -eq 1 ] || { echo "library scan failed (exit $rc)"; exit 1; }
 fi
-echo "seal ok"
+server="${1:-llama-blood-server}"
+if [ $# -eq 0 ] && [ ! -e "$server" ]; then echo "seal ok (no server binary to check)"; exit 0; fi
+[ -f "$server" ] && [ -x "$server" ] || { echo "no executable $server"; exit 1; }
+syms=$(nm -u "$server") || { echo "nm failed on $server"; exit 1; }
+names=$(printf '%s\n' "$syms" | awk '{print $NF}') || { echo "awk failed on the nm output"; exit 1; }
+hits=$(printf '%s\n' "$names" | grep -E "^$bad") || { echo "no network symbols in $server, so the scan of the CLI proves nothing"; exit 1; }
+for want in socket bind listen accept; do
+  printf '%s\n' "$hits" | grep -qE "^_?$want(@.*)?\$" || { echo "$server lacks the symbol $want"; exit 1; }
+done
+echo "seal ok: 0 network symbols in $bin, $(printf '%s\n' "$hits" | wc -l | tr -d ' ') in $server"

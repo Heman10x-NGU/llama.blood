@@ -282,6 +282,14 @@ priv fn rank_of(tok: Tokenizer, key: Vec<u8>) -> u32 {
     tok.rank.lookup(key) ?? NO_RANK
 }
 
+/// The rank of parts `k` and `k + 1` of `word` joined. `key` is scratch space.
+priv fn pair_rank(tok: Tokenizer, word: [u8], ends: [u64], k: u64, mut key: Vec<u8>) -> u32 {
+    let st = if k == 0 { 0u64 } else { ends[k - 1] }
+    key.clear()
+    for i in st..ends[k + 1] { key.push(word[i]) }
+    rank_of(tok, key)
+}
+
 /// BPE on one pre-token: merge the adjacent pair with the lowest ID until none merges.
 priv fn bpe(tok: Tokenizer, word: [u8], mut out: Vec<u32>) {
     let key: Vec<u8> = []
@@ -294,21 +302,23 @@ priv fn bpe(tok: Tokenizer, word: [u8], mut out: Vec<u32>) {
     // ends[k] is where part k stops; part k starts at ends[k - 1] (or 0).
     let ends: Vec<u64> = []
     for i in 1u64..=word.len() { ends.push(i) }
+    // ranks[k] is the rank of parts k and k + 1 joined. A merge changes at most two of them.
+    let ranks: Vec<u32> = []
+    for k in 0u64..ends.len() - 1 { ranks.push(pair_rank(tok, word, ends, k, mut key)) }
     while ends.len() > 1 {
         let best = NO_RANK
         let at: u64 = 0
-        for k in 0u64..ends.len() - 1 {
-            let st = if k == 0 { 0u64 } else { ends[k - 1] }
-            key.clear()
-            for i in st..ends[k + 1] { key.push(word[i]) }
-            let r = rank_of(tok, key)
-            if r < best {
-                best = r
+        for k in 0u64..ranks.len() {
+            if ranks[k] < best {
+                best = ranks[k]
                 at = k
             }
         }
         if best == NO_RANK { break }
         let _ = try ends.remove(at)
+        let _ = try ranks.remove(at)
+        if at < ranks.len() { ranks[at] = pair_rank(tok, word, ends, at, mut key) }
+        if at > 0 { ranks[at - 1] = pair_rank(tok, word, ends, at - 1, mut key) }
     }
     for k in 0u64..ends.len() {
         let st = if k == 0 { 0u64 } else { ends[k - 1] }

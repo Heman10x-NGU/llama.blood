@@ -9,6 +9,7 @@ target/
 blood_cpp
 gate0_*
 gate1_*
+llama-blood-server
 
 # Large model weights & third-party baseline binaries
 models/

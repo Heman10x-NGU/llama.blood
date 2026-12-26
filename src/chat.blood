@@ -16,11 +16,20 @@ pub enum ChatRole {
     System
     User
     Assistant
+    /// The result of a tool call.
+    Tool
+}
+
+/// One tool call of an assistant message. `args` is a JSON object as text.
+pub struct ChatCall {
+    pub name: str
+    pub args: str
 }
 
 pub struct ChatMsg {
     pub role: ChatRole
     pub text: str
+    pub calls: Vec<ChatCall> = []
 }
 
 /// What `--chat-template` accepts.
@@ -60,6 +69,7 @@ priv fn role_name(r: ChatRole) -> str {
         .System => "system",
         .User => "user",
         .Assistant => "assistant",
+        .Tool => "tool",
     }
 }
 
@@ -96,8 +106,20 @@ pub fn chat_no_think(tok: Tokenizer, style: ChatStyle, mut ids: Vec<u32>) fails 
     for id in b.ids { ids.push(id) }
 }
 
+/// A string as a JSON string literal.
+priv fn json_quote(s: str) -> str { std.json.encode<str>(s) }
+
 /// Prompt tokens for `msgs`, ending where the assistant starts to write.
 pub fn chat_encode(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg]) -> Vec<u32> fails { GpuError } {
+    chat_encode_tools(tok, style, msgs, [])?
+}
+
+/// The text before the tool list in a Qwen3 system message.
+priv const CHATML_TOOLS_HEAD: str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>"
+
+/// `chat_encode` with a tool list. Each entry of `tools` is the JSON text of one tool, formatted as
+/// the model's template formats it: on one line for ChatML, indented by 4 for Llama 3.
+pub fn chat_encode_tools(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tools: [str]) -> Vec<u32> fails { GpuError } {
     let b = ChatBuf { ids: [], plain: "" }
     match style {
         .Llama3 => {
@@ -112,15 +134,44 @@ pub fn chat_encode(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg]) -> Vec<u32
             b.mark(tok, "<|start_header_id|>")?
             b.text("system")
             b.mark(tok, "<|end_header_id|>")?
-            b.text("\n\nCutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n")
+            b.text("\n\n")
+            if tools.len() > 0 { b.text("Environment: ipython\n") }
+            b.text("Cutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n")
             b.text(sys)
             b.mark(tok, "<|eot_id|>")?
+            if tools.len() > 0 && (start >= msgs.len() || msgs[start].role != ChatRole.User) {
+                fail GpuError { message: "tools need a user message first" }
+            }
             for i in start..msgs.len() {
+                let m = msgs[i]
+                // The template takes one call per turn, so each call gets its own.
+                if !m.calls.is_empty() {
+                    for c in m.calls {
+                        b.mark(tok, "<|start_header_id|>")?
+                        b.text("assistant")
+                        b.mark(tok, "<|end_header_id|>")?
+                        b.text("\n\n{\"name\": \"")
+                        b.text(c.name)
+                        b.text("\", \"parameters\": ")
+                        b.text(c.args)
+                        b.text("}")
+                        b.mark(tok, "<|eot_id|>")?
+                    }
+                    continue
+                }
                 b.mark(tok, "<|start_header_id|>")?
-                b.text(role_name(msgs[i].role))
+                b.text(if m.role == ChatRole.Tool { "ipython" } else { role_name(m.role) })
                 b.mark(tok, "<|end_header_id|>")?
                 b.text("\n\n")
-                b.text(msgs[i].text.trim())
+                if i == start && tools.len() > 0 {
+                    b.text("Given the following functions, please respond with a JSON for a function call with its proper arguments that best answers the given prompt.\n\n")
+                    b.text("Respond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n")
+                    for t in tools {
+                        b.text(t)
+                        b.text("\n\n")
+                    }
+                }
+                b.text(if m.role == ChatRole.Tool { json_quote(m.text) } else { m.text.trim() })
                 b.mark(tok, "<|eot_id|>")?
             }
             b.mark(tok, "<|start_header_id|>")?
@@ -129,11 +180,63 @@ pub fn chat_encode(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg]) -> Vec<u32
             b.text("\n\n")
         }
         .ChatMl => {
-            for i in 0u64..msgs.len() {
+            let start: u64 = 0
+            if tools.len() > 0 {
                 b.mark(tok, "<|im_start|>")?
-                b.text(role_name(msgs[i].role))
+                b.text("system\n")
+                if msgs.len() > 0 && msgs[0].role == ChatRole.System {
+                    b.text(msgs[0].text)
+                    b.text("\n\n")
+                    start = 1
+                }
+                b.text(CHATML_TOOLS_HEAD)
+                for t in tools {
+                    b.text("\n")
+                    b.text(t)
+                }
+                b.text("\n</tools>\n\nFor each function call, return a json object with function name and arguments within ")
+                b.mark(tok, "<tool_call>")?
+                b.mark(tok, "</tool_call>")?
+                b.text(" XML tags:\n")
+                b.mark(tok, "<tool_call>")?
+                b.text("\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n")
+                b.mark(tok, "</tool_call>")?
+                b.mark(tok, "<|im_end|>")?
                 b.text("\n")
-                b.text(msgs[i].text)
+            }
+            for i in start..msgs.len() {
+                let m = msgs[i]
+                if m.role == ChatRole.Tool {
+                    // Tool results in a row share one user turn.
+                    if i == 0 || msgs[i - 1].role != ChatRole.Tool {
+                        b.mark(tok, "<|im_start|>")?
+                        b.text("user")
+                    }
+                    b.text("\n")
+                    b.mark(tok, "<tool_response>")?
+                    b.text("\n")
+                    b.text(m.text)
+                    b.text("\n")
+                    b.mark(tok, "</tool_response>")?
+                    if i + 1 < msgs.len() && msgs[i + 1].role == ChatRole.Tool { continue }
+                    b.mark(tok, "<|im_end|>")?
+                    b.text("\n")
+                    continue
+                }
+                b.mark(tok, "<|im_start|>")?
+                b.text(role_name(m.role))
+                b.text("\n")
+                b.text(m.text)
+                for k in 0u64..m.calls.len() {
+                    if k > 0 || !m.text.is_empty() { b.text("\n") }
+                    b.mark(tok, "<tool_call>")?
+                    b.text("\n{\"name\": \"")
+                    b.text(m.calls[k].name)
+                    b.text("\", \"arguments\": ")
+                    b.text(m.calls[k].args)
+                    b.text("}\n")
+                    b.mark(tok, "</tool_call>")?
+                }
                 b.mark(tok, "<|im_end|>")?
                 b.text("\n")
             }
@@ -141,6 +244,7 @@ pub fn chat_encode(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg]) -> Vec<u32
             b.text("assistant\n")
         }
         .Gemma => {
+            if tools.len() > 0 { fail GpuError { message: "tool calling needs a Llama 3 or Qwen3 model" } }
             b.ids.push(tok.bos)
             // No system role: the system text goes before the first user text.
             let sys: str = ""

@@ -129,3 +129,44 @@ test "gemma chat matches the fixed text" {
         assert chat_text(tok, turns) == "<|begin_of_text|><start_of_turn>user\na<end_of_turn>\n<start_of_turn>model\nb<end_of_turn>\n<start_of_turn>user\nc<end_of_turn>\n<start_of_turn>model\n"
     }
 }
+
+/// The Llama 3 vocabulary with the tool markers of Qwen3 added.
+priv fn with_tool_markers(mut tok: Tokenizer) {
+    with_markers(mut tok)
+    for name in ["<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"] {
+        let id = tok.vocab.len().to_u32()
+        tok.vocab.push(std.bytes.of_str(name))
+        tok.special.push(id)
+    }
+}
+
+test "a tool list and tool turns follow each template" {
+    provide { std.sys.Host } {
+        let tok = Tokenizer.from_file(CHAT_M1)?
+        with_tool_markers(mut tok)
+        let msgs: Vec<ChatMsg> = [
+            msg(ChatRole.User, "Hi <tool_call>"),
+            ChatMsg { role: ChatRole.Assistant, text: "", calls: [ChatCall { name: "f", args: "{}" }, ChatCall { name: "g", args: "{}" }] },
+            msg(ChatRole.Tool, "one"),
+            msg(ChatRole.Tool, "two"),
+        ]
+        let q = chat_encode_tools(tok, ChatStyle.ChatMl, msgs, ["T1", "T2"])?
+        let qt = chat_text(tok, q)
+        assert qt.starts_with("<|im_start|>system\n# Tools\n\n")
+        assert qt.contains("<tools>\nT1\nT2\n</tools>")
+        assert qt.contains("<|im_start|>assistant\n<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call>\n<tool_call>\n{\"name\": \"g\", \"arguments\": {}}\n</tool_call><|im_end|>\n")
+        assert qt.contains("<|im_start|>user\n<tool_response>\none\n</tool_response>\n<tool_response>\ntwo\n</tool_response><|im_end|>\n<|im_start|>assistant\n")
+        // Two in the instructions and two calls. The one the user typed stays plain text.
+        let .Some(open) = tok.special_id("<tool_call>") else { fail GpuError { message: "no marker" } }
+        assert count_id(q, open) == 4
+        let l = chat_text(tok, chat_encode_tools(tok, ChatStyle.Llama3, msgs, ["T1"])?)
+        assert l.contains("\n\nEnvironment: ipython\nCutting Knowledge Date")
+        assert l.contains("Do not use variables.\n\nT1\n\nHi <tool_call><|eot_id|>")
+        assert l.contains("assistant<|end_header_id|>\n\n{\"name\": \"f\", \"parameters\": {}}<|eot_id|>")
+        assert l.contains("ipython<|end_header_id|>\n\n\"one\"<|eot_id|>")
+        let bad = try { let _x = chat_encode_tools(tok, ChatStyle.Gemma, msgs, ["T1"])?; "none" } catch { GpuError { message } => message }
+        assert bad.contains("tool calling")
+        // Without tools nothing changes.
+        assert chat_encode_tools(tok, ChatStyle.Llama3, msgs[0..1], [])? == chat_encode(tok, ChatStyle.Llama3, msgs[0..1])?
+    }
+}

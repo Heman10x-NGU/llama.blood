@@ -101,3 +101,13 @@ test "the stream decoder replaces bad bytes" {
     assert d.push(cut) == ""
     assert d.finish() == "\u{FFFD}\u{FFFD}"
 }
+
+test "a very long word is encoded in reasonable time" {
+    provide { std.sys.Host } {
+        let tok = Tokenizer.from_file("models/l32-1b-q4_0.gguf")?
+        let w: str = ""
+        for i in 0u64..20_000 { w.push(if i % 7 == 0 { "q" } else { "x" }) }
+        let ids = tok.encode_text(w)
+        assert tok.decode(ids) == std.bytes.of_str(w)
+    }
+}

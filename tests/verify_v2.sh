@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from the repo root: bash tests/verify_v2.sh pr1|pr2|pr3a
+# Run from the repo root: bash tests/verify_v2.sh pr1|pr2|pr3a|pr4a
 # Every stage first runs the frozen `bash tests/verify.sh m5`, then the zero-network seal check,
 # then its own checks. Raw output goes to verify-output/. The last line is PASS or FAIL.
 # Run one stage at a time: two GPU jobs at once distort the speed numbers.
@@ -55,9 +55,21 @@ pr3a() {
   py tests/check_parity_v2.py models/l31-8b-q4_k_m.gguf --bos 128000
   py tests/check_agents_v2.py models/qwen3-4b-q4_k_m.gguf
 }
+pr4a() {
+  run rm -f llama-blood-server
+  base
+  run blood test server
+  run blood build llama_blood_server.main --release -o llama-blood-server
+  run bash tests/check_seal.sh llama-blood-server
+  # The chat template and the tokenizer changed, so their checks run again.
+  py tests/check_chat.py "$M1"
+  py tests/check_chat_qwen3.py models/qwen3-0.6b-q4_k_m.gguf
+  run uv run --no-project --python 3.13 --with-requirements tests/requirements_server.txt \
+    python -u tests/check_server.py "$M1" models/qwen3-0.6b-q4_k_m.gguf models/l32-3b-q4_k_m.gguf
+}
 
 stage="${1:-}"
-case "$stage" in pr1|pr2|pr3a) ;; *) echo "usage: bash tests/verify_v2.sh pr1|pr2|pr3a"; exit 2 ;; esac
+case "$stage" in pr1|pr2|pr3a|pr4a) ;; *) echo "usage: bash tests/verify_v2.sh pr1|pr2|pr3a|pr4a"; exit 2 ;; esac
 mkdir -p verify-output
 log="verify-output/v2-$stage-$(date -u +%Y%m%dT%H%M%SZ).log"
 ( "$stage" ) 2>&1 | tee "$log"
