@@ -44,6 +44,6 @@ static __device__ __forceinline__ void mul_mm_pre(const uint8_t *w, const float 
         if (r0 + tr + r < p.n_rows) y[(size_t)(r0 + tr + r) * p.n_out + o0 + c] = acc[r];
 }
 
-extern "C" __global__ void mul_mm_pre_q4_0(const uint8_t *w, const float *x, float *y, MmParams p, Consts) {
+extern "C" __global__ __launch_bounds__(PRE_THREADS) void mul_mm_pre_q4_0(const uint8_t *w, const float *x, float *y, MmParams p, Consts) {
     mul_mm_pre<Q4_0>(w, x, y, p);
 }

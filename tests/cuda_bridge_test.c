@@ -114,8 +114,12 @@ static void dispatch(void) {
         OK(bc_enc_u32s(enc, 3, params, 3));
         REFUSES(bc_enc_dispatch(enc, 1, 1, 1, 256, 1, 1), "argument 3 has 12 bytes bound, want 16");
         OK(bc_enc_u32s(enc, 3, params, 4));
+        OK(bc_enc_u32s(enc, 2, params, 2));
+        REFUSES(bc_enc_dispatch(enc, 1, 1, 1, 256, 1, 1), "kind mismatch");
+        OK(bc_enc_buffer(enc, 2, y, 0));
         REFUSES(bc_enc_dispatch(enc, 0, 1, 1, 256, 1, 1), "empty dispatch");
         REFUSES(bc_enc_dispatch(enc, 1, 1, 1, 2048, 1, 1), "too many threads");
+        REFUSES(bc_enc_dispatch(enc, 1, 1, 1, 128, 1, 1), "bad block size");
         OK(bc_enc_dispatch(enc, 1, 1, 1, 256, 1, 1));
         OK(bc_enc_barrier(enc));
         OK(bc_enc_buffer(enc, 4, y, 0));

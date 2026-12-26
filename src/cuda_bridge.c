@@ -119,7 +119,7 @@ typedef struct { uint32_t kind; atomic_uint refs; CUdevice id; CUcontext ctx; ui
 typedef struct { uint32_t kind; bc_dev *dev; CUstream stream; CUevent epoch; uint64_t epoch_ns; } bc_queue;
 typedef struct { uint32_t kind; bc_dev *dev; CUdeviceptr ptr; uint64_t len; uint8_t *map; } bc_buf; // map: host view of a model file
 typedef struct { uint32_t kind; atomic_uint refs; bc_dev *dev; CUmodule mod; } bc_lib;
-typedef struct { uint32_t kind; bc_lib *lib; CUfunction fn; uint32_t consts[5]; uint32_t max_threads, shared_bytes, n_args, arg_bytes[BC_SLOTS + 1]; } bc_pipe;
+typedef struct { uint32_t kind; bc_lib *lib; CUfunction fn; uint32_t consts[5]; uint32_t max_threads, shared_bytes, n_args, words_mask, req_tx, req_ty, req_tz, arg_bytes[BC_SLOTS + 1]; } bc_pipe;
 typedef struct { uint32_t kind; bc_queue *queue; CUevent start, end; int started; } bc_cb;
 
 // Arguments by index. The kernel receives index 0, 1, ... in order, buffers as pointers and u32 blocks
@@ -318,6 +318,35 @@ int32_t bc_library_new(uint64_t dev, uint64_t *out_lib) {
     return bc_fail("built without CUDA kernels: run tools/build_cuda.sh, then build again");
 #endif
 }
+// Maps each kernel name to its parameter-vs-buffer bitmask and required block geometry (matches common.cuh).
+static int bc_kernel_contract(const char *s, const uint32_t consts[5], uint32_t *words_mask,
+                              uint32_t *req_tx, uint32_t *req_ty, uint32_t *req_tz) {
+    *req_ty = 1; *req_tz = 1;
+    if (strncmp(s, "mul_mm_pre_", 11) == 0) { *words_mask = 1u << 3; *req_tx = 256; return 1; }
+    if (strncmp(s, "mul_mm_dec_", 11) == 0) {
+        *words_mask = 1u << 3;
+        size_t len = strlen(s);
+        if (len >= 3 && strcmp(s + len - 3, "_r1") == 0) *req_tx = 128;
+        else if (len >= 4 && strcmp(s + len - 4, "_r16") == 0) *req_tx = 256;
+        else if (len >= 3 && strcmp(s + len - 3, "_r8") == 0)
+            *req_tx = (strncmp(s + 11, "q4_0_", 5) == 0 || strncmp(s + 11, "q4_1_", 5) == 0) ? 512 : 256;
+        else return 0;
+        return 1;
+    }
+    if (strncmp(s, "embed_", 6) == 0) { *words_mask = 1u << 3; *req_tx = 256; return 1; }
+    if (strcmp(s, "rms_norm") == 0) { *words_mask = 1u << 3; *req_tx = 256; return 1; }
+    if (strcmp(s, "add_rms_norm") == 0) { *words_mask = 1u << 4; *req_tx = 256; return 1; }
+    if (strncmp(s, "rope_q", 6) == 0) { *words_mask = 1u << 4; *req_tx = 64; return 1; }
+    if (strncmp(s, "kv_store", 8) == 0) { *words_mask = 1u << 7; *req_tx = 64; return 1; }
+    if (strcmp(s, "swiglu") == 0 || strcmp(s, "add") == 0) { *words_mask = 1u << 3; *req_tx = 256; return 1; }
+    if (strcmp(s, "argmax") == 0) { *words_mask = 1u << 2; *req_tx = 1024; return 1; }
+    if (strncmp(s, "attn_prefix_", 12) == 0) { *words_mask = 1u << 5; *req_tx = consts[3]; return consts[3] > 0; }
+    if (strcmp(s, "attn_merge") == 0) { *words_mask = 1u << 3; *req_tx = consts[3] / 4; return consts[3] >= 4; }
+    if (strncmp(s, "attn_tail_", 10) == 0) { *words_mask = 1u << 5; *req_tx = 128; return 1; }
+    if (strncmp(s, "attn_prefill_", 13) == 0) { *words_mask = (1u << 4) | (1u << 5); *req_tx = consts[3]; return consts[3] > 0; }
+    return 0;
+}
+
 int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t name_len,
                         const uint32_t *consts, size_t n_consts, uint64_t *out_pipe) {
     bc_dev *d = bc_get(dev, BC_DEV);
@@ -327,6 +356,8 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
     if (name_len >= sizeof s) return bc_fail("kernel name too long");
     memcpy(s, name, name_len); s[name_len] = 0;
     if (n_consts > 5) return bc_fail("a kernel takes at most 5 constants");
+    uint32_t c_vals[5] = {0};
+    if (n_consts) memcpy(c_vals, consts, n_consts * 4);
     if (bc_use(d) != 0) return -1;
     CUfunction fn = NULL;
     CUresult r = cu.cuModuleGetFunction(&fn, l->mod, s);
@@ -334,6 +365,12 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
         char what[192];
         snprintf(what, sizeof what, "no CUDA kernel %s", s);
         return bc_fail_cu(r, what);
+    }
+    uint32_t words_mask = 0, req_tx = 0, req_ty = 1, req_tz = 1;
+    if (!bc_kernel_contract(s, c_vals, &words_mask, &req_tx, &req_ty, &req_tz)) {
+        char what[192];
+        snprintf(what, sizeof what, "unknown CUDA kernel contract for %s", s);
+        return bc_fail(what);
     }
     int threads = 0, shared = 0;
     CU_TRY(cu.cuFuncGetAttribute(&threads, CU_FUNC_MAX_THREADS, fn), "cuFuncGetAttribute");
@@ -346,11 +383,13 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
     bc_pipe *p = calloc(1, sizeof *p);
     if (!p) return bc_fail("out of memory");
     p->n_args = n_args;
+    p->words_mask = words_mask;
+    p->req_tx = req_tx; p->req_ty = req_ty; p->req_tz = req_tz;
     memcpy(p->arg_bytes, arg_bytes, n_args * sizeof arg_bytes[0]);
     p->kind = BC_PIPE; p->lib = l; p->fn = fn;
     p->max_threads = (uint32_t)threads; p->shared_bytes = (uint32_t)shared;
     atomic_fetch_add(&l->refs, 1);
-    if (n_consts) memcpy(p->consts, consts, n_consts * 4);
+    memcpy(p->consts, c_vals, sizeof c_vals);
     *out_pipe = bc_handle(p);
     return 0;
 }
@@ -428,12 +467,25 @@ int32_t bc_enc_dispatch(uint64_t enc, uint32_t gx, uint32_t gy, uint32_t gz, uin
             snprintf(msg, sizeof msg, "kernel argument %u has %u bytes bound, want %u", i, s->bytes, want);
             return bc_fail(msg);
         }
-        if (i < n) args[i] = s->is_words ? (void *)s->words : (void *)&s->ptr;
+        if (i < n) {
+            const int want_words = (int)((p->words_mask >> i) & 1u);
+            if (s->is_words != want_words) {
+                char msg[96];
+                snprintf(msg, sizeof msg, "kernel argument %u kind mismatch (want %s)", i, want_words ? "params" : "buffer");
+                return bc_fail(msg);
+            }
+            args[i] = s->is_words ? (void *)s->words : (void *)&s->ptr;
+        }
     }
     args[n] = p->consts;
     const uint64_t threads = (uint64_t)tx * ty * tz;
     if (threads == 0 || !gx || !gy || !gz) return bc_fail("empty dispatch");
     if (threads > p->max_threads) return bc_fail("too many threads for this kernel");
+    if (p->req_tx && (tx != p->req_tx || ty != p->req_ty || tz != p->req_tz)) {
+        char msg[112];
+        snprintf(msg, sizeof msg, "bad block size (%u,%u,%u), kernel requires (%u,%u,%u)", tx, ty, tz, p->req_tx, p->req_ty, p->req_tz);
+        return bc_fail(msg);
+    }
     if (bc_use(c->queue->dev) != 0) return -1;
     if (!c->started) {
         CU_TRY(cu.cuEventRecord(c->start, c->queue->stream), "cuEventRecord");
