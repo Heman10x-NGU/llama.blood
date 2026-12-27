@@ -52,7 +52,7 @@ Install Git for Windows, Visual Studio C++ Build Tools with Clang and the Window
 ./llama-blood-server.exe models/l32-3b-q4_k_m.gguf
 ```
 
-Windows supports sharing prompts in memory. Leave out `--kv-cache-dir` because the server cannot verify private file permissions on Windows.
+Inkling 2 inference is unavailable on Windows. Windows supports sharing prompts in memory. Leave out `--kv-cache-dir` because the server cannot verify private file permissions on Windows.
 
 ## Check the build
 

@@ -38,7 +38,7 @@ Reads GGUF files and raw Inkling 2 Mini checkpoints · A CLI with no network cod
 
 - **Two small binaries:** on macOS, the CLI is 1.3 MB (`1,331,718` bytes) with its Metal shaders inside, and the server is 2.0 MB.
 - **Unmodified GGUF files** from Hugging Face: Llama 3.2, Llama 3.1, Qwen3, and [Mistral Nemo](#mistral), with `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `BF16` weights.
-- **A CLI with no network code:** `src/package.blood` leaves out the `.Net` capability, so the Blood compiler rejects network calls in the CLI's Blood code. It does declare `.Process`, for Ctrl-C handling, and the native GPU bridges (Objective-C and C) are outside Blood's capability checker. So `tests/check_seal.sh` also scans the compiled binary: 0 network symbols in `blood_cpp`, and 6 in `llama-blood-server`, which needs them.
+- **A CLI with no network code:** `src/package.blood` leaves out the `.Net` capability, so the Blood compiler rejects network calls in the CLI's Blood code. It does declare `.Process`, for Ctrl-C handling, and the native GPU bridges (Objective-C and C) are outside Blood's capability checker. So `tests/check_seal.sh` also scans the compiled binary: 0 network symbols in `blood_cpp`, and 6 in `llama-blood-server`, which needs them. Those counts are for macOS and Linux. The Windows CLI has one Winsock import, `closesocket`, which comes from Blood's file handle code and cannot open a connection.
 - **Checked against references:** every kernel is compared with NumPy, and greedy tokens with `llama-server b13707`. See [Verification](#verification).
 
 ## Quick start
@@ -59,13 +59,13 @@ blood build llama_blood_server.main --release -o llama-blood-server
 
 **Windows x64 with an NVIDIA GPU (experimental)**
 
-1. Install Blood 0.0.22, Git for Windows, Visual Studio C++ Build Tools with Clang and the Windows SDK, and a compatible CUDA Toolkit.
+1. Install Blood 0.0.25, Git for Windows, Visual Studio C++ Build Tools with Clang and the Windows SDK, and a compatible CUDA Toolkit.
 2. Open Git Bash from an x64 Native Tools Command Prompt. Run `which cl.exe clang.exe lld-link.exe nvcc.exe xxd` to check that Bash can find the build tools.
 3. Run the commands above with `-o blood_cpp.exe` and `-o llama-blood-server.exe`. Run `./blood_cpp.exe selfcheck` to check the NVIDIA driver and kernels.
 
 Tested on an RTX 4090 with CUDA 13.4. Inkling 2 models do not run on Windows yet. The server can share prompts in memory. It refuses `--kv-cache-dir` on Windows because the current file permission checks cannot confirm that saved prompts are private.
 
-The Windows CLI built with Blood 0.0.22 imports one Winsock function, `closesocket` (`WS2_32.dll` ordinal 3). A minimal Blood program that reads a local file and prints it also imports this function. The CLI has no direct imports for opening sockets, connecting, sending, or receiving.
+The Windows CLI built with Blood 0.0.25 imports one Winsock function, `closesocket` (`WS2_32.dll` ordinal 3). A minimal Blood program that reads a local file and prints it also imports this function. The CLI has no direct imports for opening sockets, connecting, sending, or receiving.
 
 **1. Chat in the terminal**
 
