@@ -1,0 +1,3 @@
+*.sh text eol=lf
+# tests/check_seal.sh matches the CLI capability declaration as a whole line.
+src/package.blood text eol=lf

@@ -56,6 +56,12 @@ blood build bcpp.main --release -o blood_cpp
 blood build llama_blood_server.main --release -o llama-blood-server
 ```
 
+**WSL2 with an NVIDIA GPU**
+
+Run the Linux commands above inside WSL2. Use the Linux builds of Blood, Clang, LLD and the CUDA Toolkit, plus Git, a host C++ compiler and `xxd`. Check that `nvidia-smi -L` lists your GPU and `nvcc --version` reports the Linux toolkit. If the driver utility is outside your path, try `/usr/lib/wsl/lib/nvidia-smi -L`.
+
+On an RTX 4090 you can build just for that GPU with `BC_ARCHS=89 bash tools/build_cuda.sh`. After building both binaries, run `./blood_cpp selfcheck` and `bash tests/check_seal.sh`. Use Linux paths for models, for example `/mnt/c/models/model.gguf` for a file on the Windows C drive.
+
 **1. Chat in the terminal**
 
 ```sh
