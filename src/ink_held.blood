@@ -1,0 +1,69 @@
+/// Which tokens the prefix caches of Inkling 2 hold, and how far back in them a new prompt can start. The keys of FULL layers are
+/// all there. Those of SWA layers are in a ring of 4,096 positions, and the convolution history is in one of 16.
+namespace bcpp
+
+/// The convolution history when the caches held `len` tokens, from position `low` on.
+pub struct InkMark { pub len: u64, pub low: u64, pub history: Vec<u8> }
+
+pub struct InkHeld {
+    pub ids: Vec<u32>
+    pub marks: Vec<InkMark>
+    /// The first positions that the ring of the convolutions and those of the SWA layers still have.
+    pub low: u64
+    pub near: u64
+    /// The first position that the drafter's ring of 2,048 still has. The drafter can do without the others.
+    pub ring: u64
+}
+
+pub fn InkHeld.new() -> InkHeld { InkHeld { ids: [], marks: [], low: 0, near: 0, ring: 0 } }
+
+/// A row reads the SWA keys of 1,024 positions before it, and the convolution inputs of 3.
+priv fn reaches(first: u64, back: u64, from: u64) -> bool { first == 0 || from >= first + back }
+
+/// Adds tokens that one step has put into the caches. The convolutions keep the last 12 rows of a step.
+pub fn InkHeld.add(mut h: InkHeld, ids: [u32]) {
+    for t in ids { h.ids.push(t) }
+    let end = h.ids.len()
+    h.low = if ids.len() >= 12 { end - 12 } else { std.num.max(h.low, std.num.max(end, 16) - 16) }
+    h.near = std.num.max(h.near, std.num.max(end, 4096) - 4096)
+    h.ring = std.num.max(h.ring, std.num.max(end, 2048) - 2048)
+}
+
+/// Whether the drafter's ring has all that a snapshot takes from it.
+pub fn InkHeld.whole(h: InkHeld) -> bool { h.ring <= std.num.max(h.ids.len(), 2048) - 2048 }
+
+/// Notes that a snapshot with `ids` is in the caches, and nothing before what those need.
+pub fn InkHeld.loaded(mut h: InkHeld, ids: [u32]) {
+    let n = ids.len()
+    h.ids = ids.to_vec()
+    h.marks = []
+    h.low = std.num.max(n, 3) - 3
+    h.near = std.num.max(n, 1024) - 1024
+    h.ring = std.num.max(n, 2048) - 2048
+}
+
+/// Goes back to the longest start of `ids` that the caches can go on from. Returns the history to put back, when that is needed.
+pub fn InkHeld.turn(mut h: InkHeld, ids: [u32]) -> Option<Vec<u8>> {
+    let same: u64 = 0
+    while same < h.ids.len() && same < ids.len() && h.ids[same] == ids[same] { same += 1 }
+    let near = h.near
+    h.marks.retain({ m => m.len <= same && reaches(near, 1024, m.len) })
+    if same == h.ids.len() { return .None }
+    if reaches(h.near, 1024, same) && reaches(h.low, 3, same) {
+        h.ids.truncate(same)
+        h.ring = std.num.min(h.ring, same)
+        return .None
+    }
+    if h.marks.len() == 0 {
+        h.ids = []
+        h.low = 0
+        h.near = 0
+        h.ring = 0
+        return .None
+    }
+    let last = h.marks.len() - 1
+    h.ids.truncate(h.marks[last].len)
+    h.low = h.marks[last].low
+    h.ring = std.num.min(h.ring, h.ids.len())
+    .Some(h.marks[last].history.clone())
+}

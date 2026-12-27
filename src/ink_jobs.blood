@@ -1,0 +1,338 @@
+/// `blood_cpp jobs MODEL_DIR JOBS.json OUT_DIR --inkling` loads Inkling 2 Mini once and runs a list of jobs on token IDs. The checks and
+/// benchmarks in tests/ink_check.py and bench/modal_inkling.py use it. Each job prints one line of JSON.
+namespace bcpp
+
+/// One job. `op` is
+///   hidden   writes the final hidden states of `ids` to NAME.hidden (bf16), and with `logits` the logits of the last step to
+///            NAME.logits (f32). With a drafter it writes what that reads of the last `n` tokens to NAME.taps
+///   trace    runs `ids` as one step and writes the state of every visit to the directory NAME. With `inject`, each visit
+///            starts from the inputs in that directory instead of its own
+///   run      `n` greedy tokens for each of `suffixes` after `prefix`
+///   draft    the guesses of the drafter after each of `suffixes`, for all agents in one step and then one by one
+///   rollback `n` tokens for each of `suffixes` one by one, then the same in rounds with guesses of which some are wrong
+/// With `private_kv`, each agent has its own copy of the prefix. With `snaps`, the prefix comes from a snapshot in that directory
+/// when there is one, and is saved there after the last token when there is none.
+@derive(std.Json)
+pub struct InkJob {
+    pub op: str
+    pub name: str
+    pub inject: str
+    pub ids: Vec<u32>
+    pub prefix: Vec<u32>
+    pub suffixes: Vec<Vec<u32>>
+    pub n: u32
+    pub private_kv: bool
+    pub logits: bool
+    /// Times the kernels one by one in the last `profile` steps.
+    pub profile: u32
+    /// Writes when each kernel of one more step runs to NAME.times, and for a step of 2,048 prompt tokens to NAME_fill.times.
+    /// Needs a build with BC_INK_TIMES=1.
+    pub times: bool
+    pub snaps: str
+    /// How the agents of `run` and `rollback` draw. 0 takes the best tokens.
+    pub temperature: f32
+    pub top_k: u32
+    pub top_p: f32
+    pub min_p: f32
+    pub seed: u64
+    /// Guesses for `run`: a value of `--ze-mode`, or empty for none (see InkSpec). `width` is the rows
+    /// per agent in a round, 0 to choose by measured times. `noise` is how much of its own noise an agent guesses with.
+    pub spec: str
+    pub width: u32
+    pub noise: f32
+}
+
+priv fn json_u32s(v: [u32]) -> str {
+    let s: str = "["
+    for i in 0u64..v.len() { s.push(if i > 0 { ",${v[i]}" } else { "${v[i]}" }) }
+    s.push("]")
+    s
+}
+
+/// Milliseconds with three decimals.
+priv fn json_ms(ns: u64) -> str {
+    let us = ns / 1000 % 1000
+    "${ns / 1_000_000}.${if us < 10 { "00" } else if us < 100 { "0" } else { "" }}$us"
+}
+
+priv fn line(text: str) needs { std.sys.Stdio } fails { GpuError } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))? } catch { std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" } }
+}
+
+priv fn job_hidden(m: InkModel, j: InkJob, out: str) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let n = j.ids.len()
+    let run: u64 = if j.logits { INK_FEW } else { INK_ROWS }
+    let gr = InkGraph.open(m, if j.private_kv { 0 } else { n }, 1, if j.private_kv { n } else { 0 })?
+    let bytes: Vec<u8> = []
+    let taps: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        let k = std.num.min(run, n - i)
+        let agent = if j.private_kv { 0u32 } else { INK_PREFIX }
+        let rows: Vec<InkRow> = [InkRow { agent, pos: (i + x).to_u32(), prefix_len: 0, token: j.ids[i + x], depth: x.to_u32() } for x in 0u64..k]
+        gr.step(rows, if j.logits && i + k == n { INK_DECODE } else { INK_FILL })?
+        bytes.append_cloned(gr.hidden(k)?)
+        if gr.drafter {
+            let from = std.num.max(i, n - std.num.min(n, j.n.to_u64()))
+            if from < i + k { taps.append_cloned(gr.taps(from - i, i + k - from)?) }
+        }
+        i += k
+        if j.logits && i == n {
+            let l: Vec<u8> = []
+            for x in 0u64..k { l.append_cloned(gr.logits(x)?) }
+            save_bytes("$out/${j.name}.logits", l)?
+        }
+    }
+    save_bytes("$out/${j.name}.hidden", bytes)?
+    if gr.drafter { save_bytes("$out/${j.name}.taps", taps)? }
+    gr.close()
+    line("{\"op\":\"hidden\",\"name\":\"${j.name}\",\"rows\":$n}")?
+}
+
+priv fn job_trace(m: InkModel, j: InkJob, out: str) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let gr = InkGraph.open(m, INK_ROWS, 1, 0)?
+    gr.split = true
+    gr.trace = "$out/${j.name}"
+    gr.inject = j.inject.clone()
+    try { std.sys.Fs.make_dir_all(gr.trace)? } catch { std.sys.IoError { .. } => fail GpuError { message: "cannot make ${gr.trace}" } }
+    let rows: Vec<InkRow> = [InkRow { agent: INK_PREFIX, pos: x.to_u32(), prefix_len: 0, token: j.ids[x], depth: x.to_u32() } for x in 0u64..j.ids.len()]
+    gr.step(rows, INK_DECODE)?
+    save_bytes("$out/${j.name}/hidden", gr.hidden(rows.len())?)?
+    gr.close()
+    line("{\"op\":\"trace\",\"name\":\"${j.name}\",\"rows\":${rows.len()}}")?
+}
+
+/// Greedy tokens for every suffix. The last token of each prompt goes through the first decode step, so all steps after
+/// the fill have one row per agent.
+priv fn job_run(g: Gpu, m: InkModel, j: InkJob, out: str) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let na = j.suffixes.len()
+    let longest: u64 = 0
+    for s in j.suffixes {
+        if s.len() == 0 { fail GpuError { message: "a suffix has no tokens" } }
+        longest = std.num.max(longest, s.len())
+    }
+    let np = j.prefix.len()
+    let tail = longest + j.n.to_u64() + INK_BLOCK
+    let gr = InkGraph.open(m, if j.private_kv { 0 } else { np }, na, if j.private_kv { np + tail } else { tail })?
+    let vram = g.info(2)
+    if j.snaps != "" && j.private_kv { fail GpuError { message: "a private prefix has no snapshot" } }
+    let snaps = InkSnaps.open(m, j.snaps, INK_SNAP_LIMIT, 0)?
+
+    let t0 = std.perf.now_ns()
+    let base: u64 = if j.private_kv { 0 } else { np }
+    let restored = snaps.load(gr, j.prefix)
+    if !j.private_kv { gr.fill(INK_PREFIX, 0, j.prefix, restored, INK_FILL)? }
+    let t1 = std.perf.now_ns()
+    let own: Vec<Vec<u32>> = []
+    for s in j.suffixes {
+        let v: Vec<u32> = if j.private_kv { j.prefix.clone() } else { [] }
+        v.append_cloned(s)
+        own.push(v)
+    }
+    let crew = job_crew(mut gr, j, own, base, ink_spec(j.spec)?)?
+    let t2 = std.perf.now_ns()
+    let made = no_outputs(na)
+    let wall: Vec<u64> = []
+    let gpu: Vec<u64> = []
+    while crew.busy() {
+        let split = made[0].len() + j.profile.to_u64() >= j.n.to_u64()
+        gr.split = split
+        let a0 = std.perf.now_ns()
+        let got = crew.round(mut gr)?
+        for a in 0u64..na { made[a].append_cloned(got[a]) }
+        if !split {
+            wall.push(std.perf.now_ns() - a0)
+            gpu.push(gr.gpu_ns)
+        }
+    }
+    if j.times {
+        // The last tokens of each agent once more, as many as a round of that width checks.
+        let each = std.num.max(1, j.width.to_u64())
+        let rows: Vec<InkRow> = []
+        for a in 0u64..na {
+            for i in 0u64..each {
+                let k = j.n.to_u64() - each + i
+                rows.push(InkRow { agent: a.to_u32(), pos: (base + own[a].len() + k).to_u32() - 1, prefix_len: base.to_u32(), token: if k == 0 { own[a][own[a].len() - 1] } else { made[a][k - 1].pick }, depth: i.to_u32() })
+            }
+        }
+        gr.step(rows, INK_DECODE)?
+        gr.step(rows, INK_DECODE)?
+        save_bytes("$out/${j.name}.times", gr.times(rows, INK_DECODE)?)?
+        if gr.drafter {
+            for _i in 0u64..2 { let _guesses = gr.draft(crew.lanes, base, 0.0f32)? }
+            save_bytes("$out/${j.name}_draft.times", gr.draft_times(crew.lanes, base)?)?
+        }
+        if np >= INK_ROWS && !j.private_kv {
+            // The last tokens of the prefix once more. This spoils the caches, so it comes last.
+            let again: Vec<InkRow> = [InkRow { agent: INK_PREFIX, pos: (np - INK_FILL_ROWS + k).to_u32(), prefix_len: 0, token: j.prefix[np - INK_FILL_ROWS + k], depth: k.to_u32() } for k in 0u64..INK_FILL_ROWS]
+            gr.step(again, INK_FILL)?
+            save_bytes("$out/${j.name}_fill.times", gr.times(again, INK_FILL)?)?
+        }
+        // The experts of the same step.
+        gr.trace = "$out/${j.name}"
+        gr.split = true
+        try { std.sys.Fs.make_dir_all(gr.trace)? } catch { std.sys.IoError { .. } => fail GpuError { message: "cannot make ${gr.trace}" } }
+        gr.step(rows, INK_DECODE)?
+    }
+    let t3 = std.perf.now_ns()
+    let saved = snaps.save(gr, j.prefix)?
+    let save_ns = std.perf.now_ns() - t3
+    let total: u64 = 0
+    for x in wall { total += x }
+    let first = if wall.len() > 0 { wall[0] } else { 0 }
+    let text: str = "{\"op\":\"run\",\"name\":\"${j.name}\",\"agents\":$na,\"prefix\":$np,\"private\":${j.private_kv},\"vram_bytes\":$vram"
+    text.push(",\"prefix_ms\":${json_ms(t1 - t0)},\"suffix_ms\":${json_ms(t2 - t1)},\"first_ms\":${json_ms(t2 - t1 + first)},\"steps\":${wall.len()},\"decode_ms\":${json_ms(total)}")
+    text.push(",\"step_ms\":${json_ms(median_ns(wall))},\"step_gpu_ms\":${json_ms(median_ns(gpu))},\"tokens\":[")
+    for a in 0u64..na { text.push("${if a > 0 { "," } else { "" }}${json_u32s([x.pick for x in made[a]])}") }
+    text.push("],\"margins\":[")
+    for a in 0u64..na {
+        text.push(if a > 0 { ",[" } else { "[" })
+        for i in 0u64..made[a].len() { text.push("${if i > 0 { "," } else { "" }}${made[a][i].top - made[a][i].top2}") }
+        text.push("]")
+    }
+    text.push("]")
+    if j.spec != "" { text.push(",\"spec\":\"${j.spec}\",\"width\":${j.width},\"temperature\":${j.temperature},\"guessed\":${crew.guessed},\"kept\":${crew.kept},\"draft_ms\":${json_ms(crew.draft_ns)}") }
+    if crew.spec is .Soft(_) { text.push(",\"nats\":${crew.nats}") }
+    if j.snaps != "" { text.push(",\"restored\":$restored,\"saved\":$saved,\"save_ms\":${json_ms(save_ns)}") }
+    if j.profile > 0 {
+        text.push(",\"kernel_us\":{")
+        for k in 0u64..gr.kernel_ns.len() { text.push("${if k > 0 { "," } else { "" }}\"$k\":${gr.kernel_ns[k] / 1000 / j.profile.to_u64()}") }
+        text.push("}")
+    }
+    line("$text}")?
+    gr.close()
+}
+
+/// The agents of a job after the prefix: fills their own tokens but the last one of each, and sets how they draw.
+priv fn job_crew(mut gr: InkGraph, j: InkJob, own: [Vec<u32>], base: u64, spec: InkSpec) -> InkCrew needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    gr.fill_agents([a.to_u32() for a in 0u64..own.len()], own, base)?
+    let crew = InkCrew.new(base, spec, j.width.to_u64())
+    crew.noise = j.noise
+    for a in 0u64..own.len() {
+        let v = own[a]
+        gr.sample(a, InkDraw { temperature: j.temperature, top_k: j.top_k, top_p: j.top_p, min_p: j.min_p, seed: j.seed + a })?
+        crew.lanes.push(InkLane { agent: a.to_u32(), token: v[v.len() - 1], pos: base + v.len() - 1, room: j.n.to_u64() })
+    }
+    crew
+}
+
+/// Runs every agent to `n` tokens in rounds of up to `width` rows. Without `truth` there are no guesses. Otherwise the guesses are
+/// those tokens, of which `wrong` percent are replaced. Returns the tokens and the time of each round.
+priv fn rounds(mut gr: InkGraph, j: InkJob, truth: [Vec<InkOut>], width: u64, wrong: u64) -> (Vec<Vec<InkOut>>, Vec<u64>) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let crew = job_crew(mut gr, j, j.suffixes, j.prefix.len(), .Exact)?
+    let made: Vec<Vec<InkOut>> = no_outputs(j.suffixes.len())
+    let wall: Vec<u64> = []
+    while crew.busy() {
+        let guesses: Vec<Vec<u32>> = []
+        for a in 0u64..made.len() {
+            let done = made[a].len()
+            let g: Vec<u32> = []
+            if truth.len() > 0 {
+                for i in done..std.num.max(done, std.num.min(truth[a].len() - 1, done + width - 1)) {
+                    let t = truth[a][i].pick
+                    g.push(if ink_mix((a << 32) + i) % 100 < wrong { (t + 1) % INK_VOCAB.to_u32() } else { t })
+                }
+            }
+            guesses.push(g)
+        }
+        let t0 = std.perf.now_ns()
+        let got = crew.check(mut gr, guesses)?
+        wall.push(std.perf.now_ns() - t0)
+        for a in 0u64..got.len() { made[a].append_cloned(got[a]) }
+    }
+    (made, wall)
+}
+
+priv fn no_outputs(n: u64) -> Vec<Vec<InkOut>> {
+    let out: Vec<Vec<InkOut>> = []
+    for _a in 0u64..n {
+        let none: Vec<InkOut> = []
+        out.push(none)
+    }
+    out
+}
+
+/// Whether two runs gave the same tokens with the same logits, as far as both go.
+priv fn same_outputs(x: [Vec<InkOut>], y: [Vec<InkOut>]) -> bool {
+    for a in 0u64..x.len() {
+        for i in 0u64..std.num.min(x[a].len(), y[a].len()) {
+            let p = x[a][i]
+            let q = y[a][i]
+            if p.pick != q.pick || p.id != q.id || p.id2 != q.id2 || p.top != q.top || p.top2 != q.top2 || p.pick_z != q.pick_z { return false }
+        }
+    }
+    true
+}
+
+priv fn json_guesses(v: [Vec<InkGuess>]) -> str {
+    let s: str = "["
+    for a in 0u64..v.len() {
+        s.push(if a > 0 { ",[" } else { "[" })
+        for i in 0u64..v[a].len() { s.push("${if i > 0 { "," } else { "" }}[${v[a][i].id},${v[a][i].sure}]") }
+        s.push("]")
+    }
+    s.push("]")
+    s
+}
+
+priv fn job_draft(m: InkModel, j: InkJob) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let longest: u64 = 0
+    for s in j.suffixes { longest = std.num.max(longest, s.len()) }
+    let gr = InkGraph.open(m, j.prefix.len(), j.suffixes.len(), longest + INK_BLOCK)?
+    gr.fill(INK_PREFIX, 0, j.prefix, 0, INK_FILL)?
+    let crew = job_crew(mut gr, j, j.suffixes, j.prefix.len(), .Exact)?
+    let all = gr.draft(crew.lanes, crew.prefix_len, j.noise)?
+    let t0 = gr.gpu_ns
+    let single: Vec<Vec<InkGuess>> = []
+    for l in crew.lanes { single.append_cloned(gr.draft([l], crew.prefix_len, j.noise)?) }
+    let _again = gr.draft([crew.lanes[0]], crew.prefix_len, j.noise)?
+    line("{\"op\":\"draft\",\"name\":\"${j.name}\",\"all_ms\":${json_ms(t0)},\"one_ms\":${json_ms(gr.gpu_ns)},\"all\":${json_guesses(all)},\"single\":${json_guesses(single)}}")?
+    gr.close()
+}
+
+priv fn job_rollback(m: InkModel, j: InkJob) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let longest: u64 = 0
+    for s in j.suffixes { longest = std.num.max(longest, s.len()) }
+    let gr = InkGraph.open(m, j.prefix.len(), j.suffixes.len(), longest + j.n.to_u64() + INK_BLOCK)?
+    gr.fill(INK_PREFIX, 0, j.prefix, 0, INK_FILL)?
+    let plain = rounds(mut gr, j, [], 1, 0)?
+    let text: str = "{\"op\":\"rollback\",\"name\":\"${j.name}\",\"agents\":${j.suffixes.len()},\"prefix\":${j.prefix.len()},\"temperature\":${j.temperature},\"plain_ms\":${json_ms(median_ns(plain.1))},\"rounds\":["
+    let good = true
+    let first = true
+    for wrong in [0u64, 30, 100] {
+        for width in [2u64, 4, 8] {
+            let r = rounds(mut gr, j, plain.0, width, wrong)?
+            let same = same_outputs(plain.0, r.0)
+            good = good && same
+            text.push("${if first { "" } else { "," }}{\"width\":$width,\"wrong\":$wrong,\"same\":$same,\"rounds\":${r.1.len()},\"ms\":${json_ms(median_ns(r.1))}}")
+            first = false
+        }
+    }
+    text.push("],\"same\":$good,\"tokens\":[")
+    for a in 0u64..plain.0.len() { text.push("${if a > 0 { "," } else { "" }}${json_u32s([x.pick for x in plain.0[a]])}") }
+    line("$text]}")?
+    gr.close()
+}
+
+pub fn ink_jobs(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let usage = "usage: blood_cpp jobs MODEL_DIR JOBS.json OUT_DIR --inkling [--check] [--drafter DIR]\n  --check compares every packed weight with the file"
+    if args.len() < 4 { fail GpuError { message: usage } }
+    let check = false
+    let drafter = ""
+    let i: u64 = 4
+    while i < args.len() {
+        if args[i] == "--check" { check = true } else if args[i] == "--drafter" && i + 1 < args.len() {
+            drafter = args[i + 1].clone()
+            i += 1
+        } else { fail GpuError { message: usage } }
+        i += 1
+    }
+    let text = read_file(args[2])?
+    let jobs: Vec<InkJob> = try { std.json.decode(text)? } catch { std.json.Bad { .. } => fail GpuError { message: "${args[2]} is not a list of jobs" } }
+    let g = Gpu.open()?
+    let m = InkModel.open(g, args[1], drafter, check)?
+    line("{\"op\":\"load\",\"ms\":${m.load_ms},\"weight_bytes\":${m.weight_bytes()},\"allocated_bytes\":${g.info(2)},\"checked\":$check}")?
+    for j in jobs {
+        if j.op == "hidden" { job_hidden(m, j, args[3])? } else if j.op == "trace" { job_trace(m, j, args[3])? } else if j.op == "run" { job_run(g, m, j, args[3])? } else if j.op == "draft" { job_draft(m, j)? } else if j.op == "rollback" { job_rollback(m, j)? } else { fail GpuError { message: "unknown job ${j.op}" } }
+    }
+}

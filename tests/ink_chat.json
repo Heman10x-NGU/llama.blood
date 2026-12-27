@@ -1,0 +1,203 @@
+{
+ "openai": {
+  "reasoning_effort": "low",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "One."
+     },
+     {
+      "type": "text",
+      "text": "Two é."
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": "Weather in Rome?"
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "I need the tool.",
+    "content": "Let me look.",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "w",
+       "arguments": "{\"unit\": \"C\", \"city\": \"Rome\", \"at\": {\"z\": 1, \"a\": [1, 2.5, null]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "c1",
+    "content": "sunny"
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "And"
+     },
+     {
+      "type": "text",
+      "text": "Oslo?"
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "w",
+     "parameters": {
+      "type": "object",
+      "required": [
+       "city"
+      ],
+      "properties": {
+       "unit": {
+        "type": "string",
+        "enum": [
+         "C",
+         "F"
+        ]
+       },
+       "city": {
+        "type": "string",
+        "description": "a \"town\" é"
+       }
+      }
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "b",
+     "description": "d"
+    }
+   }
+  ]
+ },
+ "anthropic": {
+  "max_tokens": 9,
+  "thinking": {
+   "type": "adaptive"
+  },
+  "output_config": {
+   "effort": "low"
+  },
+  "system": [
+   {
+    "type": "text",
+    "text": "Be brief."
+   },
+   {
+    "type": "text",
+    "text": "One."
+   },
+   {
+    "type": "text",
+    "text": "Two é."
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Rome?"
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "thinking",
+      "thinking": "I need the tool.",
+      "signature": ""
+     },
+     {
+      "type": "text",
+      "text": "Let me look."
+     },
+     {
+      "type": "tool_use",
+      "id": "c1",
+      "name": "w",
+      "input": {
+       "unit": "C",
+       "city": "Rome",
+       "at": {
+        "z": 1,
+        "a": [
+         1,
+         2.5,
+         null
+        ]
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "tool_result",
+      "tool_use_id": "c1",
+      "content": "sunny"
+     },
+     {
+      "type": "text",
+      "text": "And"
+     },
+     {
+      "type": "text",
+      "text": "Oslo?"
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "name": "w",
+    "input_schema": {
+     "type": "object",
+     "required": [
+      "city"
+     ],
+     "properties": {
+      "unit": {
+       "type": "string",
+       "enum": [
+        "C",
+        "F"
+       ]
+      },
+      "city": {
+       "type": "string",
+       "description": "a \"town\" é"
+      }
+     }
+    }
+   },
+   {
+    "name": "b",
+    "description": "d",
+    "input_schema": {}
+   }
+  ]
+ },
+ "prompt": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"\",\"name\":\"w\",\"parameters\":{\"properties\":{\"city\":{\"description\":\"a \\\"town\\\" é\",\"type\":\"string\"},\"unit\":{\"enum\":[\"C\",\"F\"],\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"d\",\"name\":\"b\",\"parameters\":{},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Be brief.<|end_message|><|message_system|><|content_text|>One.<|end_message|><|message_system|><|content_text|>Two é.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>Weather in Rome?<|end_message|><|message_model|><|content_thinking|>I need the tool.<|end_message|><|message_model|><|content_text|>Let me look.<|end_message|><|message_model|>w<|content_invoke_tool_json|>{\"name\":\"w\",\"args\":{\"at\":{\"z\":1,\"a\":[1,2.5,null]},\"city\":\"Rome\",\"unit\":\"C\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>w<|content_text|>sunny<|end_message|><|message_user|><|content_text|>And<|end_message|><|message_user|><|content_text|>Oslo?<|end_message|>"
+}

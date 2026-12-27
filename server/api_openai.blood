@@ -2,7 +2,7 @@
 namespace llama_blood_server
 
 /// Checks a request body and builds its prompt.
-pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused } {
+pub fn openai_ask(mut h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused } {
     let tools: Vec<std.json.Value> = []
     let names: Vec<str> = []
     let off = if field(v, "tool_choice") is .Some(c) { c.as_str() is .Some("none") } else { false }
@@ -20,9 +20,10 @@ pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused
     let .Some(list) = field(v, "messages") else { fail bad("messages is missing") }
     if !list.is_array() { fail bad("messages must be a list") }
     let msgs: Vec<bcpp.ChatMsg> = []
+    let calls: Vec<Called> = []
     for i in 0u64..list.len() {
         let .Some(m) = list.at_view(i) else { break }
-        msgs.push(openai_message(h, m)?)
+        openai_message(h, m, mut msgs, mut calls)?
     }
     if opt_count(v, "n")? > 1 { fail bad("n above 1 is not supported") }
     let max = opt_count(v, "max_completion_tokens")?
@@ -30,29 +31,32 @@ pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused
     let usage = false
     if field(v, "stream_options") is .Some(o) { usage = opt_bool(o, "include_usage")? }
     let quick = h.no_think
+    let effort = effort_of(field(v, "reasoning_effort"))?
     if field(v, "chat_template_kwargs") is .Some(k) {
         if field(k, "enable_thinking") is .Some(_) { quick = !opt_bool(k, "enable_thinking")? }
+        if field(k, "reasoning_effort") is .Some(e) { effort = effort_of(.Some(e))? }
     }
     Ask {
-        prompt: build_prompt(h, msgs, tools, quick)?,
+        prompt: build_prompt(mut h, msgs, tools, quick, effort)?,
         max_tokens: max,
-        sp: sampling(v, clock)?,
+        sp: sampling(h, v, clock)?,
         stops: stop_list(v, "stop")?,
         stream: opt_bool(v, "stream")?,
         usage: usage,
         tools: tool_style(h.style, tools.len()),
         names: names,
+        think: true,
+        ignore_eos: opt_bool(v, "ignore_eos")?,
     }
 }
 
-priv fn openai_message(h: Host, m: std.json.Value) -> bcpp.ChatMsg fails { Refused } {
+priv fn openai_message(h: Host, m: std.json.Value, mut msgs: Vec<bcpp.ChatMsg>, mut seen: Vec<Called>) fails { Refused } {
     let role = need_str(m, "role")?
-    let text: str = ""
-    if field(m, "content") is .Some(c) { text = text_of(c)? }
+    let content = field(m, "content") ?? std.json.Value.Null
     match role {
-        "system" | "developer" => bcpp.ChatMsg { role: bcpp.ChatRole.System, text: text }
-        "user" => bcpp.ChatMsg { role: bcpp.ChatRole.User, text: text }
-        "tool" => bcpp.ChatMsg { role: bcpp.ChatRole.Tool, text: text }
+        "system" | "developer" => add_message(h, bcpp.ChatRole.System, "", content, mut msgs)?
+        "user" => add_message(h, bcpp.ChatRole.User, "", content, mut msgs)?
+        "tool" => add_message(h, bcpp.ChatRole.Tool, if field(m, "name") is .Some(_) { need_str(m, "name")? } else { called(seen, m, "tool_call_id") }, content, mut msgs)?
         "assistant" => {
             let calls: Vec<bcpp.ChatCall> = []
             if field(m, "tool_calls") is .Some(list) {
@@ -64,10 +68,14 @@ priv fn openai_message(h: Host, m: std.json.Value) -> bcpp.ChatMsg fails { Refus
                     let args = std.json.Value.parse(if raw.trim().is_empty() { "{}" } else { raw }) catch {
                         std.json.Bad { .. } => fail bad("tool call arguments must be JSON text")
                     }
-                    calls.push(bcpp.ChatCall { name: need_str(f, "name")?, args: json_text(args, 0) })
+                    let name = need_str(f, "name")?
+                    if field(t, "id") is .Some(id) { seen.push(Called { id: id.as_str() ?? "", name: name.clone() }) }
+                    calls.push(bcpp.ChatCall { name: name, args: call_args(h, args) })
                 }
             }
-            bcpp.ChatMsg { role: bcpp.ChatRole.Assistant, text: old_reply(h.style, text), calls: calls }
+            let thinking: str = ""
+            for key in ["reasoning", "reasoning_content"] { if field(m, key) is .Some(_) { thinking = need_str(m, key)? } }
+            msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.Assistant, text: old_reply(h.style, text_of(content)?), thinking: thinking, calls: calls })
         }
         _ => fail bad("unknown message role $role")
     }
@@ -84,6 +92,8 @@ priv fn openai_delta(mut r: Reply, delta: str) {
 priv fn openai_begin(mut r: Reply) { openai_delta(mut r, "{\"role\":\"assistant\",\"content\":\"\"}") }
 
 priv fn openai_text(mut r: Reply, s: str) { openai_delta(mut r, "{\"content\":${quote(s)}}") }
+
+priv fn openai_think(mut r: Reply, s: str) { openai_delta(mut r, "{\"reasoning_content\":${quote(s)}}") }
 
 priv fn openai_call_json(c: Call) -> str {
     "\"id\":\"${c.id}\",\"type\":\"function\",\"function\":{\"name\":${quote(c.name)},\"arguments\":${quote(c.args)}}"
@@ -117,6 +127,7 @@ priv fn openai_end(mut r: Reply, why: Finish) {
         calls.push("{${openai_call_json(r.calls[i])}}")
     }
     if !calls.is_empty() { calls.push("]") }
+    if !r.thought.is_empty() { calls.push(",\"reasoning_content\":${quote(r.thought)}") }
     let content: str = if r.text.is_empty() && r.n_calls > 0 { "null" } else { quote(r.text) }
     r.out.push_str("{\"id\":\"chatcmpl-${r.tag}\",\"object\":\"chat.completion\",\"created\":${r.created},\"model\":${quote(r.model)},\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$content$calls},\"logprobs\":null,\"finish_reason\":\"$reason\"}],\"usage\":$usage}")
 }

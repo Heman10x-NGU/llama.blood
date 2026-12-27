@@ -82,7 +82,7 @@ priv fn sift(mut h: Vec<Cand>, at: u64) {
 }
 
 /// The `k` best candidates, best first: larger logit, then smaller ID.
-priv fn top(logits: [f32], k: u64) -> Vec<Cand> {
+pub fn top(logits: [f32], k: u64) -> Vec<Cand> {
     // Past a quarter of the vocabulary, sorting everything beats the heap.
     if 4 * k >= logits.len() { top_sorted(logits, k) } else { top_heap(logits, k) }
 }

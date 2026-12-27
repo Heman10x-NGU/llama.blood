@@ -77,6 +77,10 @@ int32_t bc_map_file(uint64_t dev, const uint8_t *path, size_t path_len, uint64_t
         return 0;
     }
 }
+int32_t bc_upload_range(uint64_t dst, uint64_t dst_off, const uint8_t *path, size_t path_len, uint64_t file_off, uint64_t len) {
+    (void)dst; (void)dst_off; (void)path; (void)path_len; (void)file_off; (void)len;
+    return bc_fail("Inkling 2 models need an NVIDIA GPU");
+}
 int32_t bc_buffer_new(uint64_t dev, uint64_t len, uint64_t *out_buf) {
     @autoreleasepool {
         id<MTLBuffer> b = [BC_OBJ(id<MTLDevice>, dev) newBufferWithLength:len options:MTLResourceStorageModeShared];

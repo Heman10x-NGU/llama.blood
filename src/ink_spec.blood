@@ -1,0 +1,341 @@
+/// Speculative decoding for Inkling 2 Mini. A round guesses up to 7 tokens per agent and checks them in one step of the model: row
+/// i of an agent has the token before guess i, so its logits say what the model itself draws there. The guesses up to the first
+/// wrong one stay, and the model's own token comes after them.
+///
+/// The model draws with noise that depends on the seed and the position alone (`InkGraph.sample`). So rounds give the same
+/// tokens as one step after another, whatever the guesses were, also at temperatures above 0. Nothing has to be undone after a
+/// wrong guess: all caches are addressed by position, a row reads only positions up to its own, and the next round writes the
+/// rejected positions again.
+namespace bcpp
+
+/// One agent. `token` is its last token, at position `pos`, which has not been through the model yet. `room` is how many tokens
+/// it may still make. At 0 it takes no part in a round.
+@derive(Copy)
+pub struct InkLane { pub agent: u32, pub token: u32, pub pos: u64, pub room: u64 }
+
+/// How rounds guess: not at all, so that the tokens stay those of the model, `Lax`, which also keeps a guess that the model likes
+/// at least as much as its own draw, or `Soft`, which gives a guess a head start of at least that many nats over the draw (see
+/// `head_starts`). Lax and Soft shift the distribution to the drafter's tokens, and change nothing at temperature 0.
+@derive(Copy)
+pub enum InkSpec { Off, Exact, Lax, Soft(f32) }
+
+/// What a round costs and what guesses are worth, measured while it runs. With these it checks as many guesses as pay off.
+pub struct InkPace {
+    /// Milliseconds of a step with 1, 2, 4 to 512 rows, and of a step of the drafter for 1, 2, 4 to 64 lanes.
+    cost: [f64; 10]
+    draft: [f64; 7]
+    /// The length of the prefix that `cost` is for.
+    prefix_len: u64
+    /// By how sure the drafter was, in 8 steps: how many guesses were checked after others that all stayed, and how many of them
+    /// stayed. Older ones count less.
+    seen: [f64; 8]
+    real: [f64; 8]
+    /// Rounds with guesses so far.
+    tries: u64
+    /// Tokens per millisecond of the last rounds with guesses, and how many plain steps come before the next try.
+    rate: f64
+    rest: u64
+    wait: u64
+}
+
+/// Times measured on an RTX PRO 6000 after 4K and 32K tokens.
+priv fn first_costs(prefix_len: u64) -> [f64; 10] {
+    let cost: [f64; 10] = [5.2, 6.5, 8.7, 10.6, 14.5, 18.3, 21.8, 25.5, 32.0, 43.0]
+    let more: [f64; 10] = [0.9, 0.9, 0.7, 0.5, 0.3, 0.3, 0.5, 1.0, 3.0, 7.5]
+    for i in 0u64..10 { cost[i] += more[i] * std.num.min(4.0, prefix_len.to_f64() / 32768.0) }
+    cost
+}
+
+pub fn InkPace.new(prefix_len: u64) -> InkPace {
+    let p = InkPace { cost: first_costs(prefix_len), draft: [1.0, 1.2, 1.5, 1.9, 2.4, 3.2, 5.0], prefix_len, seen: [8.0; 8], real: [0.0; 8], tries: 0, rate: 0.0, rest: 0, wait: 16 }
+    for i in 0u64..8 { p.real[i] = i.to_f64() + 0.5 }
+    p
+}
+
+/// Goes on with another prefix. What it learned about the GPU and the drafter stays.
+pub fn InkPace.turn(mut p: InkPace, prefix_len: u64) {
+    let old = first_costs(p.prefix_len)
+    let new = first_costs(prefix_len)
+    for i in 0u64..10 { p.cost[i] *= new[i] / old[i] }
+    p.prefix_len = prefix_len
+    p.rate = 0.0
+    p.rest = 0
+    p.wait = 16
+}
+
+/// The two entries of a table for 1, 2, 4, ... around `n`, and the weight of the second. `last` is the last entry.
+priv fn between(n: u64, last: u64) -> (u64, f64) {
+    let k: u64 = 0
+    while k + 1 < last && (2u64 << k) <= n { k += 1 }
+    let low = (1u64 << k).to_f64()
+    (k, std.num.min(1.0, (n.to_f64() - low) / low))
+}
+
+/// The expected milliseconds of a step with `n` rows, and of a step of the drafter for `lanes` lanes.
+pub fn InkPace.step_ms(p: InkPace, n: u64) -> f64 {
+    let at = between(n, 9)
+    p.cost[at.0] * (1.0 - at.1) + p.cost[at.0 + 1] * at.1
+}
+
+pub fn InkPace.draft_ms(p: InkPace, lanes: u64) -> f64 {
+    let at = between(lanes, 6)
+    p.draft[at.0] * (1.0 - at.1) + p.draft[at.0 + 1] * at.1
+}
+
+/// Learns from a step of `n` rows that took `ms`. A quarter of the news is about all steps: another GPU, or a slower one.
+pub fn InkPace.saw_step(mut p: InkPace, n: u64, ms: f64) {
+    let at = between(n, 9)
+    let news = learned(ms, p.step_ms(n))
+    for i in 0u64..10 { p.cost[i] *= 1.0 + news * (if i == at.0 { std.num.max(0.25, 1.0 - at.1) } else if i == at.0 + 1 { std.num.max(0.25, at.1) } else { 0.25 }) }
+}
+
+/// The same for a step of the drafter.
+pub fn InkPace.saw_draft(mut p: InkPace, lanes: u64, ms: f64) {
+    let news = learned(ms, p.draft_ms(lanes))
+    for i in 0u64..7 { p.draft[i] *= 1.0 + news }
+}
+
+/// How much to correct an expected time. One slow step, for example the first of its shape, must not count much.
+priv fn learned(ms: f64, want: f64) -> f64 { std.num.max(-0.5, std.num.min(0.5, ms / want - 1.0)) * 0.2 }
+
+/// Whether a guess stayed that the drafter was `sure` of. All guesses before it stayed.
+pub fn InkPace.saw_guess(mut p: InkPace, sure: f64, stayed: bool) {
+    let i = std.num.min(7, (sure * 8.0).to_u64())
+    p.seen[i] = p.seen[i] * 0.99 + 1.0
+    p.real[i] = p.real[i] * 0.99 + (if stayed { 1.0 } else { 0.0 })
+}
+
+/// The chance that such a guess stays, between those of the two nearest steps.
+priv fn InkPace.chance(p: InkPace, sure: f64) -> f64 {
+    let x = std.num.max(0.0, std.num.min(7.0, sure * 8.0 - 0.5))
+    let i = std.num.min(6, x.to_u64())
+    let w = x - i.to_f64()
+    p.real[i] / p.seen[i] * (1.0 - w) + p.real[i + 1] / p.seen[i + 1] * w
+}
+
+/// How many guesses of each lane to check, so that a round makes the most tokens per millisecond.
+pub fn InkPace.choose(p: InkPace, guesses: [Vec<InkGuess>], most: [u64]) -> Vec<u64> {
+    let worth: Vec<(f64, u64)> = []
+    for a in 0u64..guesses.len() {
+        // The chance that a guess and all before it stay. It never grows along a lane, so that no place is skipped.
+        let chance = 1.0
+        for i in 0u64..std.num.min(guesses[a].len(), most[a]) {
+            chance *= p.chance(guesses[a][i].sure.to_f64())
+            worth.push((chance, a))
+        }
+    }
+    // A step has room for this many guesses at the most.
+    worth.sort_by({ x, y => if x.0 > y.0 { .Less } else if x.0 < y.0 { .Greater } else { .Equal } })
+    let made = guesses.len().to_f64()
+    let draft = p.draft_ms(guesses.len())
+    let best = made / (draft + p.step_ms(guesses.len()))
+    let take: u64 = 0
+    for i in 0u64..std.num.min(worth.len(), INK_FEW - guesses.len()) {
+        made += worth[i].0
+        let rate = made / (draft + p.step_ms(guesses.len() + i + 1))
+        if rate > best {
+            best = rate
+            take = i + 1
+        }
+    }
+    let out: Vec<u64> = Vec.filled(guesses.len(), 0u64)
+    for i in 0u64..take { out[worth[i].1] += 1 }
+    out
+}
+
+/// The agents that decode together after a shared prefix of `prefix_len` tokens.
+pub struct InkCrew {
+    pub lanes: Vec<InkLane>
+    pub prefix_len: u64
+    pub spec: InkSpec
+    /// Rows per lane in a round, or 0 to choose by `pace`.
+    pub width: u64
+    /// Times the noise of a lane when it guesses. It is 0 for `Soft`, so that `nats` is exact.
+    pub noise: f32
+    pub pace: InkPace
+    pub rounds: u64
+    /// Guesses that were checked, and those that stayed.
+    pub guessed: u64
+    pub kept: u64
+    pub draft_ns: u64
+    /// With `Soft`: the KL divergence of the tokens so far from the model's own distribution. This is exact when `noise` is 0. A
+    /// drafter that knows the noise of the draw makes guesses that this does not count.
+    pub nats: f64
+}
+
+pub fn InkCrew.new(prefix_len: u64, spec: InkSpec, width: u64) -> InkCrew {
+    let noise = if spec is .Soft(_) { 0.0f32 } else { 0.5f32 }
+    InkCrew { lanes: [], prefix_len, spec, width, noise, pace: InkPace.new(prefix_len), rounds: 0, guessed: 0, kept: 0, draft_ns: 0, nats: 0.0 }
+}
+
+/// The head starts, in nats, of the first `n` tokens in the rows after `out`, by the Soft-Bellman rule of samedice-sglang (patch
+/// 0012, Apache-2.0). Of all rules that shift the distribution equally far, this one keeps the most tokens: a guess gets `theta`
+/// for itself, and more when the guesses after it are likely to stay too. `worth` is the expected value of the rest of the block.
+pub fn head_starts(out: [InkOut], n: u64, theta: f64) -> Vec<f64> {
+    let start: Vec<f64> = Vec.filled(n, 0.0)
+    let worth = 1.0f64
+    for back in 0u64..n {
+        let i = n - 1 - back
+        start[i] = theta + std.f64.ln(worth)
+        worth = 1.0 + out[i].p * (std.f64.exp(theta) * worth - 1.0)
+    }
+    start
+}
+
+/// The KL divergence of one draw in which a token with chance `p` has a head start of `start` nats, from the draw without it.
+pub fn ink_nats(p: f64, start: f64) -> f64 {
+    let grown = p * std.f64.exp(start)
+    let all = 1.0 - p + grown
+    start * grown / all - std.f64.ln(all)
+}
+
+/// The tokens that stay of some guesses, with one more of the model, and the KL divergence of `Soft` for them.
+pub struct InkKept { pub made: Vec<InkOut>, pub nats: f64 }
+
+/// Which tokens of `guess` stay. `out` has one more row than there are guesses.
+pub fn ink_accept(out: [InkOut], guess: [u32], spec: InkSpec) -> InkKept {
+    let start: Vec<f64> = if spec is .Soft(theta) { head_starts(out, guess.len(), theta.to_f64()) } else { Vec.filled(guess.len(), 0.0) }
+    let made: Vec<InkOut> = []
+    let nats = 0.0f64
+    for i in 0u64..out.len() {
+        let o = out[i]
+        let more = i < guess.len() && (o.pick == guess[i] || (spec is .Lax && o.next_z >= o.pick_z) || (start[i] > 0.0 && o.behind <= start[i]))
+        if i < guess.len() { nats += ink_nats(o.p, start[i]) }
+        if more {
+            o.pick = guess[i]
+            o.pick_z = o.next_z
+        }
+        made.push(o)
+        if !more { break }
+    }
+    InkKept { made, nats }
+}
+
+/// The value of `--ze-mode`: `ze`, `mze`, `sb` or `sb:NATS`, or empty for no guesses.
+pub fn ink_spec(name: str) -> InkSpec fails { GpuError } {
+    if name == "" { return .Off }
+    if name == "ze" { return .Exact }
+    if name == "mze" { return .Lax }
+    if name == "sb" { return .Soft(0.35f32) }
+    if name.starts_with("sb:") {
+        let theta = std.num.parse_f32(name[3..name.len()]) catch { _ => -1.0f32 }
+        if theta >= 0.0f32 && theta <= 2.0f32 { return .Soft(theta) }
+    }
+    fail GpuError { message: "unknown mode $name, want ze, mze, sb, or sb:NATS with 0 to 2 nats" }
+}
+
+pub const INK_SPEC_USAGE: str = "[--spec dflash2 [--drafter DIR] [--ze-mode ze|mze|sb[:NATS]]]"
+
+/// What `--spec`, `--drafter`, and `--ze-mode` ask for: how to guess, and the directory of the drafter, empty without guesses. The
+/// drafter's place is next to the model unless `drafter` says otherwise.
+pub fn ink_spec_flags(model: str, spec: str, drafter: str, mode: str) -> (InkSpec, str) fails { GpuError } {
+    if spec == "" {
+        if drafter != "" || mode != "" { fail GpuError { message: "--drafter and --ze-mode need --spec dflash2" } }
+        return (.Off, "")
+    }
+    if spec != "dflash2" { fail GpuError { message: "unknown drafter $spec, want dflash2" } }
+    let base = if model.ends_with("/") { model[0..model.len() - 1].clone() } else { model.clone() }
+    (ink_spec(if mode == "" { "ze" } else { mode })?, if drafter == "" { "$base-DFlash2" } else { drafter.clone() })
+}
+
+/// Whether some lane still has room.
+pub fn InkCrew.busy(c: InkCrew) -> bool {
+    for l in c.lanes { if l.room > 0 { return true } }
+    false
+}
+
+/// One round. Returns the new tokens of each lane, at least one for every lane with room.
+pub fn InkCrew.round(mut c: InkCrew, mut gr: InkGraph) -> Vec<Vec<InkOut>> needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let live: Vec<InkLane> = [l for l in c.lanes if l.room > 0]
+    let none: Vec<Vec<u32>> = []
+    if live.len() == 0 { return c.check(mut gr, none)? }
+    let plain = live.len().to_f64() / c.pace.step_ms(live.len())
+    let auto = c.width == 0
+    if c.spec is .Off || c.width == 1 || (auto && c.pace.rest > 0) {
+        if c.pace.rest > 0 { c.pace.rest -= 1 }
+        return c.check(mut gr, none)?
+    }
+    let t0 = std.perf.now_ns()
+    let guesses: Vec<Vec<InkGuess>> = []
+    let at_once = INK_FEW / INK_BLOCK
+    for i in 0u64..(live.len() + at_once - 1) / at_once { guesses.append_cloned(gr.draft(live[i * at_once..std.num.min(live.len(), (i + 1) * at_once)], c.prefix_len, c.noise)?) }
+    let t1 = std.perf.now_ns()
+    c.draft_ns += t1 - t0
+    c.pace.saw_draft(live.len(), (t1 - t0).to_f64() / 1e6)
+    let most: Vec<u64> = [std.num.min(l.room - 1, if auto { INK_BLOCK - 1 } else { std.num.min(c.width, INK_FEW / live.len()) - 1 }) for l in live]
+    // A guess that is never checked teaches nothing. So the first two rounds and then every 64th check all guesses.
+    let take = if auto && c.pace.tries >= 2 && c.pace.tries % 64 != 0 { c.pace.choose(guesses, most) } else { most }
+    c.pace.tries += 1
+    let ask: Vec<Vec<u32>> = []
+    let at: u64 = 0
+    for l in c.lanes {
+        let g: Vec<u32> = []
+        if l.room > 0 {
+            for i in 0u64..take[at] { g.push(guesses[at][i].id) }
+            at += 1
+        }
+        ask.push(g)
+    }
+    let made = c.check(mut gr, ask)?
+    let tokens: u64 = 0
+    let i: u64 = 0
+    for a in 0u64..made.len() {
+        if made[a].len() == 0 { continue }
+        tokens += made[a].len()
+        for k in 0u64..std.num.min(take[i], made[a].len()) { c.pace.saw_guess(guesses[i][k].sure.to_f64(), k + 1 < made[a].len()) }
+        i += 1
+    }
+    // Guessing that is slower than plain steps takes a rest, a longer one each time. It starts with some credit, so that one bad
+    // round is not enough.
+    let rate = tokens.to_f64() * 1e6 / (std.perf.now_ns() - t0).to_f64()
+    if c.pace.rate == 0.0 { c.pace.rate = 1.5 * plain }
+    c.pace.rate = c.pace.rate * 0.9 + rate * 0.1
+    if auto && c.pace.rate < plain {
+        c.pace.rest = c.pace.wait
+        c.pace.wait = std.num.min(256, 2 * c.pace.wait)
+        c.pace.rate = 0.0
+    } else if c.pace.rate > 1.2 * plain { c.pace.wait = 16 }
+    made
+}
+
+/// Checks up to 7 guesses for each lane in one step, and returns the new tokens of each. Without `guesses` it is a plain step.
+pub fn InkCrew.check(mut c: InkCrew, mut gr: InkGraph, guesses: [Vec<u32>]) -> Vec<Vec<InkOut>> needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let t0 = std.perf.now_ns()
+    let empty: Vec<u32> = []
+    let rows: Vec<InkRow> = []
+    for a in 0u64..c.lanes.len() {
+        let l = c.lanes[a]
+        if l.room == 0 { continue }
+        let n = if guesses.len() > 0 { guesses[a].len() } else { 0 }
+        for i in 0u64..=n {
+            rows.push(InkRow { agent: l.agent, pos: (l.pos + i).to_u32(), prefix_len: c.prefix_len.to_u32(), token: if i == 0 { l.token } else { guesses[a][i - 1] }, depth: i.to_u32() })
+        }
+    }
+    let out: Vec<InkOut> = []
+    if rows.len() > 0 {
+        gr.step(rows, INK_DECODE)?
+        out = gr.drawn(rows)?
+        c.pace.saw_step(rows.len(), (std.perf.now_ns() - t0).to_f64() / 1e6)
+        c.rounds += 1
+    }
+    let made: Vec<Vec<InkOut>> = []
+    let at: u64 = 0
+    for a in 0u64..c.lanes.len() {
+        let got: Vec<InkOut> = []
+        if c.lanes[a].room > 0 {
+            let n = if guesses.len() > 0 { guesses[a].len() } else { 0 }
+            let kept = ink_accept(out[at..at + n + 1], if n > 0 { guesses[a] } else { empty }, c.spec)
+            c.nats += kept.nats
+            got = kept.made
+            at += n + 1
+            got.truncate(std.num.min(got.len(), c.lanes[a].room))
+            c.guessed += n
+            c.kept += got.len() - 1
+            c.lanes[a].token = got[got.len() - 1].pick
+            c.lanes[a].pos += got.len()
+            c.lanes[a].room -= got.len()
+        }
+        made.push(got)
+    }
+    made
+}

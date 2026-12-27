@@ -1,12 +1,15 @@
 namespace llama_blood_server
 
 priv const M1: str = "models/l32-1b-q4_0.gguf"
+/// tokenizer.json of Inkling 2 Mini.
+priv const INK: str = "models/Inkling-2-Mini/tokenizer.json"
 
 priv fn seen(evs: [Ev]) -> str {
     let out: str = ""
     for e in evs {
         match e {
             .Text(s) => out.push(s)
+            .Think(s) => out.push("($s)")
             .Call { name, args } => out.push("[$name $args]")
         }
     }
@@ -138,39 +141,39 @@ test "Host, Origin, and Content-Type are checked" {
 }
 
 priv fn host_1b() -> Host needs { std.sys.Fs } fails { bcpp.GpuError } {
-    Host { tok: bcpp.Tokenizer.from_file(M1)?, style: bcpp.ChatStyle.Llama3, model: "m", no_think: false, ctx: 512, widest: 128 }
+    Host { tok: bcpp.Tokenizer.from_file(M1)?, style: bcpp.ChatStyle.Llama3, model: "m", sp: bcpp.llama_defaults(), no_think: false, ctx: 512, widest: 128 }
 }
 
 /// The refusal message for a body, or "ok".
-priv fn openai_says(h: Host, body: str) -> str {
-    try { let _a = openai_ask(h, parse_body(std.bytes.of_str(body))?, 1)?; "ok" } catch { Refused { message, .. } => message }
+priv fn openai_says(mut h: Host, body: str) -> str {
+    try { let _a = openai_ask(mut h, parse_body(std.bytes.of_str(body))?, 1)?; "ok" } catch { Refused { message, .. } => message }
 }
 
-priv fn anthropic_says(h: Host, body: str) -> str {
-    try { let _a = anthropic_ask(h, parse_body(std.bytes.of_str(body))?, 1, false)?; "ok" } catch { Refused { message, .. } => message }
+priv fn anthropic_says(mut h: Host, body: str) -> str {
+    try { let _a = anthropic_ask(mut h, parse_body(std.bytes.of_str(body))?, 1, false)?; "ok" } catch { Refused { message, .. } => message }
 }
 
 test "bad request bodies are refused with a reason" {
     provide { std.sys.Host } {
         let h = host_1b()?
         let user = "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]"
-        assert openai_says(h, "{$user}") == "ok"
-        assert openai_says(h, "{$user,\"temperature\":null,\"stop\":[\"a\",\"b\"],\"seed\":-1,\"unknown\":{}}") == "ok"
-        assert openai_says(h, "{") == "the body is not valid JSON"
-        assert openai_says(h, "[]") == "the body must be a JSON object"
-        assert openai_says(h, "{}") == "messages is missing"
-        assert openai_says(h, "{\"messages\":[]}") == "messages must not be empty"
-        assert openai_says(h, "{\"messages\":[3]}") == "role is missing"
+        assert openai_says(mut h, "{$user}") == "ok"
+        assert openai_says(mut h, "{$user,\"temperature\":null,\"stop\":[\"a\",\"b\"],\"seed\":-1,\"unknown\":{}}") == "ok"
+        assert openai_says(mut h, "{") == "the body is not valid JSON"
+        assert openai_says(mut h, "[]") == "the body must be a JSON object"
+        assert openai_says(mut h, "{}") == "messages is missing"
+        assert openai_says(mut h, "{\"messages\":[]}") == "messages must not be empty"
+        assert openai_says(mut h, "{\"messages\":[3]}") == "role is missing"
         for extra in ["\"max_tokens\":0", "\"max_tokens\":-1", "\"max_tokens\":1.5", "\"max_tokens\":99999999999999999999", "\"temperature\":-1", "\"temperature\":1e999", "\"temperature\":\"x\"", "\"top_p\":2", "\"top_k\":-1", "\"stop\":[1]", "\"stop\":{}", "\"n\":2", "\"stream\":1", "\"tools\":3", "\"tools\":[{}]"] {
-            assert openai_says(h, "{$user,$extra}") != "ok"
+            assert openai_says(mut h, "{$user,$extra}") != "ok"
         }
-        assert openai_says(h, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{}}]}]}").contains("image_url is not supported")
-        assert anthropic_says(h, "{\"max_tokens\":5,$user}") == "ok"
-        assert anthropic_says(h, "{$user}") == "max_tokens is missing"
-        assert anthropic_says(h, "{\"max_tokens\":5,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\"}]}]}").contains("image is not supported")
+        assert openai_says(mut h, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{}}]}]}").contains("image_url is not supported")
+        assert anthropic_says(mut h, "{\"max_tokens\":5,$user}") == "ok"
+        assert anthropic_says(mut h, "{$user}") == "max_tokens is missing"
+        assert anthropic_says(mut h, "{\"max_tokens\":5,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\"}]}]}").contains("image is not supported")
         let long: str = ""
         for _i in 0u64..600 { long.push(" word") }
-        let msg = openai_says(h, "{\"messages\":[{\"role\":\"user\",\"content\":\"$long\"}]}")
+        let msg = openai_says(mut h, "{\"messages\":[{\"role\":\"user\",\"content\":\"$long\"}]}")
         assert msg.contains("tokens, more than the context size of 512")
     }
 }
@@ -178,8 +181,8 @@ test "bad request bodies are refused with a reason" {
 test "both APIs build the same prompt for the same conversation" {
     provide { std.sys.Host } {
         let h = host_1b()?
-        let o = openai_ask(h, parse_body(std.bytes.of_str("{\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Weather?\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"1\",\"type\":\"function\",\"function\":{\"name\":\"w\",\"arguments\":\"{\\\"c\\\":\\\"Rome\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"1\",\"content\":\"sunny\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"w\",\"description\":\"d\",\"parameters\":{\"type\":\"object\"}}}]}"))?, 1)?
-        let a = anthropic_ask(h, parse_body(std.bytes.of_str("{\"max_tokens\":9,\"system\":[{\"type\":\"text\",\"text\":\"Be brief.\"}],\"messages\":[{\"role\":\"user\",\"content\":\"Weather?\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"1\",\"name\":\"w\",\"input\":{\"c\":\"Rome\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\",\"content\":\"sunny\"}]}],\"tools\":[{\"name\":\"w\",\"description\":\"d\",\"input_schema\":{\"type\":\"object\"}}]}"))?, 1, false)?
+        let o = openai_ask(mut h, parse_body(std.bytes.of_str("{\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Weather?\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"1\",\"type\":\"function\",\"function\":{\"name\":\"w\",\"arguments\":\"{\\\"c\\\":\\\"Rome\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"1\",\"content\":\"sunny\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"w\",\"description\":\"d\",\"parameters\":{\"type\":\"object\"}}}]}"))?, 1)?
+        let a = anthropic_ask(mut h, parse_body(std.bytes.of_str("{\"max_tokens\":9,\"system\":[{\"type\":\"text\",\"text\":\"Be brief.\"}],\"messages\":[{\"role\":\"user\",\"content\":\"Weather?\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"1\",\"name\":\"w\",\"input\":{\"c\":\"Rome\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\",\"content\":\"sunny\"}]}],\"tools\":[{\"name\":\"w\",\"description\":\"d\",\"input_schema\":{\"type\":\"object\"}}]}"))?, 1, false)?
         assert o.prompt == a.prompt
         assert o.tools == ToolStyle.Bare && o.names == ["w"]
     }
@@ -253,4 +256,94 @@ test "context_room caps replies at trained context and rejects full prompts" {
     assert full.starts_with("400:") && full.contains("40960")
     let over = try { let _n = context_room(40961, 1024, 40960)?; "none" } catch { Refused { status, message } => "$status:$message" }
     assert over.starts_with("400:")
+}
+
+test "both APIs build the prompts of Inkling 2 as its template does" {
+    provide { std.sys.Host } {
+        let h = Host { tok: bcpp.Tokenizer.from_json(INK)?, style: bcpp.ChatStyle.Inkling, model: "m", sp: bcpp.ink_sampling(), no_think: false, ctx: 4096, widest: 128 }
+        // The prompt was rendered from the template of the model with Jinja.
+        let all = parse_body(std.sys.Fs.read("tests/ink_chat.json")?)?
+        let want = text_at(all, ["prompt"])
+        let o = openai_ask(mut h, field(all, "openai") ?? std.json.Value.Null, 1)?
+        assert std.text.from_utf8(h.tok.decode(o.prompt))? == want
+        let a = anthropic_ask(mut h, field(all, "anthropic") ?? std.json.Value.Null, 1, false)?
+        assert a.prompt == o.prompt && a.think && o.tools == ToolStyle.Off
+        assert o.sp.temperature == 1.0f32 && !bcpp.InkDraw.of(o.sp)?.filters()
+        // Without `thinking` the Anthropic API answers at once. The OpenAI API follows the server.
+        let user = "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]"
+        let quiet = anthropic_ask(mut h, parse_body(std.bytes.of_str("{\"max_tokens\":5,$user}"))?, 1, false)?
+        assert (std.text.from_utf8(h.tok.decode(quiet.prompt))?).contains("level: 0<") && !quiet.think
+        let plain = openai_ask(mut h, parse_body(std.bytes.of_str("{$user}"))?, 1)?
+        assert (std.text.from_utf8(h.tok.decode(plain.prompt))?).contains("level: 0.9<")
+        assert openai_says(mut h, "{$user,\"reasoning_effort\":\"huge\"}").contains("unknown effort huge")
+        assert openai_says(mut h, "{$user,\"repeat_penalty\":1.1}").contains("repeat_penalty")
+    }
+}
+
+test "a long text that comes again gives the same prompt" {
+    provide { std.sys.Host } {
+        let h = Host { tok: bcpp.Tokenizer.from_json(INK)?, style: bcpp.ChatStyle.Inkling, model: "m", sp: bcpp.ink_sampling(), no_think: false, ctx: 40960, widest: 128 }
+        let one: str = "Read this. "
+        for i in 0u32..900 { one.push("line $i\n") }
+        let two = "$one."
+        for text in [one.clone(), one.clone(), two, one, "short"] {
+            let msgs = [bcpp.ChatMsg { role: bcpp.ChatRole.System, text: text.clone(), calls: [] }, bcpp.ChatMsg { role: bcpp.ChatRole.User, text: "hi", calls: [] }]
+            assert build_prompt(mut h, msgs, [], false, "")? == bcpp.ink_chat_encode(h.tok, msgs, "", "")?
+            assert h.last.text == text || text == "short"
+        }
+    }
+}
+
+/// What a client gets of a reply of Inkling 2. A number is a marker token, and the rest is text.
+priv fn ink_says(stops: Vec<str>, parts: [str]) -> str {
+    let f = Filter.new(stops.clone(), ToolStyle.Off, [])
+    let r = InkReader.new()
+    let m = InkMarks { text: 1, think: 2, call: 3 }
+    let out: str = ""
+    for p in parts {
+        let t: Option<u32> = try std.num.parse_u32(p)
+        let evs = if t is .Some(id) { r.mark(mut f, m, id) } else { r.text(mut f, p) }
+        out.push(seen(evs))
+    }
+    out.push(seen(r.mark(mut f, m, 0)))
+    out
+}
+
+test "a reply of Inkling 2 is split at its marker tokens" {
+    assert ink_says([], ["9", "2", "Let me ", "think.", "8", "9", "1", "Hello ", "there", "8", "7"]) == "(Let me )(think.)Hello there"
+    // The name before a call is part of its JSON too, so it is not shown.
+    assert ink_says([], ["9", "1", "Look.", "8", "9", "add", "3", "{\"name\":\"add\",", "\"args\":{\"x\":1}}", "8", "7"]) == "Look.[add {\"x\":1}]"
+    // A call that was cut off is shown as text, and stop strings count only in the answer.
+    assert ink_says([], ["9", "add", "3", "{\"name\":"]) == "{\"name\":"
+    assert ink_says(["END"], ["9", "2", "an END", "8", "9", "1", "a E", "ND b"]) == "(an END)a "
+    // What looks like the start of a stop string comes when the part ends.
+    assert ink_says(["END"], ["9", "1", "a E", "8"]) == "a E"
+}
+
+test "thinking is a part of its own in both APIs" {
+    let evs = [Ev.Think("h"), Ev.Think("m"), Ev.Text("a")]
+    let r = Reply.new(Api.Anthropic, true, false, "t", "m", 7, 5)
+    for e in evs { r.event(e) }
+    r.end(Finish.Stop)
+    let v = stream_json(r)?
+    assert [text_at(x, ["type"]) for x in v] == ["content_block_start", "content_block_delta", "content_block_delta", "content_block_stop", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"]
+    assert text_at(v[0], ["content_block", "type"]) == "thinking" && text_at(v[2], ["delta", "thinking"]) == "m" && text_at(v[5], ["delta", "text"]) == "a"
+    let one = Reply.new(Api.Anthropic, false, false, "t", "m", 7, 5)
+    for e in evs { one.event(e) }
+    one.end(Finish.Stop)
+    let j = std.json.Value.parse(one.out.to_str()?)?
+    assert text_at(j, ["content", "0", "thinking"]) == "hm" && text_at(j, ["content", "1", "text"]) == "a"
+    let hidden = Reply.new(Api.Anthropic, false, false, "t", "m", 7, 5)
+    hidden.think = false
+    for e in evs { hidden.event(e) }
+    hidden.end(Finish.Stop)
+    assert text_at(std.json.Value.parse(hidden.out.to_str()?)?, ["content", "0", "type"]) == "text"
+    let o = Reply.new(Api.OpenAi, false, false, "t", "m", 7, 5)
+    for e in evs { o.event(e) }
+    o.end(Finish.Stop)
+    let k = std.json.Value.parse(o.out.to_str()?)?
+    assert text_at(k, ["choices", "0", "message", "reasoning_content"]) == "hm" && text_at(k, ["choices", "0", "message", "content"]) == "a"
+    let s = Reply.new(Api.OpenAi, true, false, "t", "m", 7, 5)
+    for e in evs { s.event(e) }
+    assert text_at(stream_json(s)?[0], ["choices", "0", "delta", "reasoning_content"]) == "h"
 }

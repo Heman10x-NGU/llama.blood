@@ -13,11 +13,14 @@ pub struct Host {
     pub tok: bcpp.Tokenizer
     pub style: bcpp.ChatStyle
     pub model: str
+    /// How a request without sampling fields draws.
+    pub sp: bcpp.SampleParams
     pub no_think: bool
     /// Most tokens a prompt may have.
     pub ctx: u32
     /// Longest token in bytes, to refuse a hopeless prompt before it is tokenized.
     pub widest: u64
+    pub last: bcpp.ChatLast = bcpp.ChatLast {}
 }
 
 /// A checked generation request.
@@ -32,6 +35,10 @@ pub struct Ask {
     pub usage: bool
     pub tools: ToolStyle
     pub names: Vec<str>
+    /// Go on after the token that ends the reply, for benchmarks with a fixed length. Only Inkling 2 has this.
+    pub ignore_eos: bool
+    /// Anthropic: the client wants to see the thinking.
+    pub think: bool
 }
 
 /// A longer run without a space costs too much time in BPE.
@@ -82,9 +89,10 @@ priv fn opt_num(v: std.json.Value, key: str, dflt: f32, lo: f64, hi: f64) -> f32
     n.to_f32()
 }
 
-/// Sampling fields, with llama.cpp's defaults for absent ones. `clock` seeds a request without a seed.
-pub fn sampling(v: std.json.Value, clock: u64) -> bcpp.SampleParams fails { Refused } {
-    let top_k: u32 = 40
+/// Sampling fields, with the defaults of the model for absent ones. `clock` seeds a request without a seed.
+pub fn sampling(h: Host, v: std.json.Value, clock: u64) -> bcpp.SampleParams fails { Refused } {
+    let d = h.sp
+    let top_k = d.top_k
     if field(v, "top_k") is .Some(x) {
         let .Some(k) = x.as_u64() else { fail bad("top_k must be a whole number of 0 or more") }
         top_k = std.num.min(k, 4_294_967_295u64).to_u32()
@@ -94,15 +102,17 @@ pub fn sampling(v: std.json.Value, clock: u64) -> bcpp.SampleParams fails { Refu
         // Like llama.cpp, a negative seed means a random one.
         if x.as_u64() is .Some(s) { seed = s } else if x.as_i64() is .None { fail bad("seed must be a whole number") }
     }
-    bcpp.SampleParams {
-        temperature: opt_num(v, "temperature", 0.8f32, 0.0, 100.0)?,
+    let sp = bcpp.SampleParams {
+        temperature: opt_num(v, "temperature", d.temperature, 0.0, 100.0)?,
         top_k: top_k,
-        top_p: opt_num(v, "top_p", 0.95f32, 0.0, 1.0)?,
-        min_p: opt_num(v, "min_p", 0.05f32, 0.0, 1.0)?,
+        top_p: opt_num(v, "top_p", d.top_p, 0.0, 1.0)?,
+        min_p: opt_num(v, "min_p", d.min_p, 0.0, 1.0)?,
         repeat_penalty: opt_num(v, "repeat_penalty", 1.0f32, 0.01, 100.0)?,
         repeat_last_n: 64,
         seed: seed,
     }
+    if h.style == bcpp.ChatStyle.Inkling && sp.repeat_penalty != 1.0f32 { fail bad("this model has no repeat_penalty") }
+    sp
 }
 
 /// Stop strings: a string or a list of strings.
@@ -122,20 +132,50 @@ pub fn stop_list(v: std.json.Value, key: str) -> Vec<str> fails { Refused } {
     out
 }
 
-/// The text of a `content` value: a string, null, or a list of text parts.
-pub fn text_of(content: std.json.Value) -> str fails { Refused } {
-    if content.is_null() { return "" }
-    if content.as_str() is .Some(s) { return s }
+/// The texts of a `content` value: a string, null, or a list of text parts.
+priv fn texts_of(content: std.json.Value) -> Vec<str> fails { Refused } {
+    if content.is_null() { return [""] }
+    if content.as_str() is .Some(s) { return [s] }
     if !content.is_array() { fail bad("content must be a string or a list of parts") }
-    let out: str = ""
+    let out: Vec<str> = []
     for i in 0u64..content.len() {
         let .Some(p) = content.at_view(i) else { break }
         let kind = need_str(p, "type")?
         if kind != "text" { fail bad("content of type $kind is not supported, only text") }
-        if i > 0 { out.push("\n") }
         out.push(need_str(p, "text")?)
     }
     out
+}
+
+/// The same as one text, with a line for each part.
+pub fn text_of(content: std.json.Value) -> str fails { Refused } { std.text.join(texts_of(content)?, "\n") }
+
+/// Adds a message of the system, the user, or a tool. The template of Inkling 2 makes a message of every part.
+pub fn add_message(h: Host, role: bcpp.ChatRole, name: str, content: std.json.Value, mut msgs: Vec<bcpp.ChatMsg>) fails { Refused } {
+    let parts: Vec<str> = if h.style == bcpp.ChatStyle.Inkling { texts_of(content)? } else { [text_of(content)?] }
+    for text in parts { msgs.push(bcpp.ChatMsg { role, text: text.clone(), name: name.clone() }) }
+}
+
+/// The arguments of an earlier tool call as the template of the model prints them.
+pub fn call_args(h: Host, args: std.json.Value) -> str { if h.style == bcpp.ChatStyle.Inkling { json_sorted(args, false) } else { json_text(args, 0) } }
+
+/// A tool call that the conversation has already, to find the name for its result.
+pub struct Called { pub id: str, pub name: str }
+
+/// The name of the tool whose call has the ID in field `key`, or empty.
+pub fn called(calls: [Called], v: std.json.Value, key: str) -> str {
+    let .Some(x) = field(v, key) else { return "" }
+    let id = x.as_str() ?? ""
+    for c in calls { if c.id == id { return c.name.clone() } }
+    ""
+}
+
+/// The value `x` of a field with the thinking effort, checked, or an empty string when it is absent.
+pub fn effort_of(x: Option<std.json.Value>) -> str fails { Refused } {
+    let .Some(v) = x else { return "" }
+    let .Some(name) = v.as_str() else { fail bad("the effort must be a string") }
+    let _level = bcpp.ink_effort(name) catch { bcpp.GpuError { message } => fail bad(message) }
+    name
 }
 
 /// Text of an earlier assistant turn. Qwen3's template drops the thinking part of old turns.
@@ -148,7 +188,8 @@ pub fn old_reply(style: bcpp.ChatStyle, text: str) -> str {
 
 /// The tool style of the loaded model, `Off` when there are no tools.
 pub fn tool_style(style: bcpp.ChatStyle, n_tools: u64) -> ToolStyle {
-    if n_tools == 0 { return ToolStyle.Off }
+    // Inkling 2 marks a call with tokens, which `Gen.read` knows.
+    if n_tools == 0 || style == bcpp.ChatStyle.Inkling { return ToolStyle.Off }
     if style == bcpp.ChatStyle.Llama3 { ToolStyle.Bare } else { ToolStyle.Tagged }
 }
 
@@ -167,16 +208,17 @@ priv fn longest_run(s: str) -> u64 {
     best
 }
 
-/// Prompt tokens for a conversation. `tools` are OpenAI-style tool objects.
-pub fn build_prompt(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_think: bool) -> Vec<u32> fails { Refused } {
+/// Prompt tokens for a conversation. `tools` are OpenAI-style tool objects. Only Inkling 2 has an `effort`.
+pub fn build_prompt(mut h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_think: bool, effort: str) -> Vec<u32> fails { Refused } {
     if msgs.len() == 0 { fail bad("messages must not be empty") }
     let indent: u64 = if h.style == bcpp.ChatStyle.Llama3 { 4 } else { 0 }
-    let texts: Vec<str> = [json_text(t, indent) for t in tools]
+    let ink = h.style == bcpp.ChatStyle.Inkling
+    let texts: Vec<str> = [if ink { ink_tool(t) } else { json_text(t, indent) } for t in tools]
     let bytes: u64 = 0
     let run: u64 = 0
     for m in msgs {
-        bytes += m.text.len()
-        run = std.num.max(run, longest_run(m.text))
+        bytes += m.text.len() + m.thinking.len()
+        run = std.num.max(run, std.num.max(longest_run(m.text), longest_run(m.thinking)))
         for c in m.calls {
             bytes += c.args.len()
             run = std.num.max(run, longest_run(c.args))
@@ -189,7 +231,9 @@ pub fn build_prompt(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_t
     let least = bytes / h.widest
     if least > h.ctx.to_u64() { fail bad("the prompt has at least $least tokens, more than the context size of ${h.ctx}") }
     if run > MAX_RUN { fail bad("the prompt has $run bytes in a row without a space, more than the limit of $MAX_RUN") }
-    let ids = bcpp.chat_encode_tools(h.tok, h.style, msgs, texts) catch { bcpp.GpuError { message } => fail bad(message) }
+    let ids = try {
+        if ink { bcpp.ink_chat_encode_after(h.tok, mut h.last, msgs, if texts.len() > 0 { "[${std.text.join(texts, ",")}]" } else { "" }, if effort == "" && no_think { "none" } else { effort })? } else { bcpp.chat_encode_tools(h.tok, h.style, msgs, texts)? }
+    } catch { bcpp.GpuError { message } => fail bad(message) }
     if no_think && h.style == bcpp.ChatStyle.ChatMl {
         bcpp.chat_no_think(h.tok, h.style, mut ids) catch { bcpp.GpuError { message } => fail bad(message) }
     }

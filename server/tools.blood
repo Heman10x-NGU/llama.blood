@@ -6,6 +6,8 @@ namespace llama_blood_server
 @derive(Eq, std.Show)
 pub enum Ev {
     Text(str)
+    /// What the model thinks before it answers, for models that mark it with tokens.
+    Think(str)
     /// `args` is a JSON object as text.
     Call { name: str, args: str }
 }
@@ -169,14 +171,14 @@ priv fn Filter.tagged(mut f: Filter, mut out: Vec<Ev>) {
     f.buf = f.buf[cut..f.buf.len()].clone()
 }
 
-/// A call from `{"name": NAME, "arguments": OBJECT}` or the same with `parameters`.
+/// A call from `{"name": NAME, "arguments": OBJECT}` or the same with `parameters` or `args`.
 pub fn parse_call(text: str) -> Option<Ev> {
     let .Ok(v) = try std.json.Value.parse(text.trim()) else { return .None }
     let .Some(nv) = v.get_view("name") else { return .None }
     let .Some(name) = nv.as_str() else { return .None }
     if name.is_empty() { return .None }
     let args: str = "{}"
-    for key in ["arguments", "parameters"] {
+    for key in ["arguments", "parameters", "args"] {
         if v.get_view(key) is .Some(a) {
             if !a.is_object() { return .None }
             args = a.encode()
@@ -253,4 +255,33 @@ priv fn put_json(v: std.json.Value, indent: u64, depth: u64, mut out: str) {
         }
         _ => out.push(v.encode())
     }
+}
+
+/// `v` without spaces, as the template of Inkling 2 prints it: an object with its keys in order, and with `deep` also all objects
+/// inside.
+pub fn json_sorted(v: std.json.Value, deep: bool) -> str {
+    match v {
+        .Object { keys, values } => {
+            let order: Vec<u64> = [i for i in 0u64..keys.len()]
+            order.sort_by({ a, b => if keys[a] < keys[b] { .Less } else if keys[b] < keys[a] { .Greater } else { .Equal } })
+            let parts: Vec<str> = ["${std.json.encode<str>(keys[i])}:${if deep { json_sorted(values[i], true) } else { values[i].encode() }}" for i in order]
+            "{${std.text.join(parts, ",")}}"
+        }
+        .List { items } => {
+            if !deep { return v.encode() }
+            let parts: Vec<str> = [json_sorted(items[i], true) for i in 0u64..items.len()]
+            "[${std.text.join(parts, ",")}]"
+        }
+        _ => v.encode()
+    }
+}
+
+/// An OpenAI-style tool as the template of Inkling 2 prints it.
+pub fn ink_tool(t: std.json.Value) -> str {
+    let f = field(t, "function") ?? t.clone()
+    let kind = if field(t, "type") is .Some(k) { k.encode() } else { "\"function\"" }
+    let about = if field(f, "description") is .Some(d) { d.encode() } else { "\"\"" }
+    let schema = if field(f, "parameters") is .Some(p) { json_sorted(p, true) } else { "{}" }
+    let name = if field(f, "name") is .Some(n) { n.encode() } else { "\"\"" }
+    "{\"description\":$about,\"name\":$name,\"parameters\":$schema,\"type\":$kind}"
 }

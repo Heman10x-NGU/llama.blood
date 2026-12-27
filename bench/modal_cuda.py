@@ -273,7 +273,7 @@ RAW = {"kernels-frozen": lambda: frozen("kernel_cases.py {m1} {m3}", " 0 failed"
        for n, m, b in (("1b", M1, BOS), ("3b", M3, BOS), ("qwen3-4b", Q4, ()), ("8b", M8, BOS))}
 
 
-@app.function(image=built, timeout=GPU_TIMEOUT, gpu="L4", cpu=4, memory=24576, volumes={"/models": models}, scaledown_window=2, max_containers=1)
+@app.function(image=built, timeout=900, gpu="L4", cpu=4, memory=24576, volumes={"/models": models}, scaledown_window=2, max_containers=1)
 def l4(stage: str) -> float:
     t = time.monotonic()
     (STAGES | RAW)[stage]()
