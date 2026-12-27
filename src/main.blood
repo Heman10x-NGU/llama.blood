@@ -159,53 +159,30 @@ priv struct GenArgs {
     sp: SampleParams
 }
 
-/// Decodes up to `n` tokens after the prompt and writes each one as it arrives. The prompt minus
-/// its last token is prefilled; the last token is the first decode step's input (PLAN.md section 7, M4).
-/// Plain greedy parameters take the GPU argmax and read no logits back.
-priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
-    let g = Gpu.open()?
-    let m = Model.open(g, a.model)?
-    let tok = Tokenizer.from_head(m.head)?
-    tok.check_model(m.config.n_vocab)?
+priv struct SpecStats {
+    steps: u64
+    drafted: u64
+    accepted: u64
+    draft_ns: u64
+    verify_ns: u64
+    inject_ns: u64
+}
+
+priv fn encode_prompt_ids(a: GenArgs, m: Model, tok: Tokenizer) -> Vec<u32> needs { std.sys.Fs } fails { GpuError } {
     let text = if a.have_prompt { a.prompt.clone() } else { read_file(a.file)? }
-    let ids: Vec<u32> = []
-    if a.chat {
-        let style = chat_style_for(m.head, a.template)?
-        let msgs: Vec<ChatMsg> = []
-        if a.have_system { msgs.push(ChatMsg { role: ChatRole.System, text: a.system.clone() }) }
-        msgs.push(ChatMsg { role: ChatRole.User, text: text })
-        ids = chat_encode(tok, style, msgs)?
-        if a.no_think { chat_no_think(tok, style, mut ids)? }
-    } else {
-        ids = tok.encode(text, tok.add_bos)
-    }
-    let np = ids.len()
-    if np == 0 { fail GpuError { message: "the prompt has no tokens" } }
-    let n = a.n
-    m.config.check_context(np, n)?
-    let sampling = !a.sp.is_plain_greedy()
-    let sampler = Sampler.new(a.sp)
-    if sampling { for t in ids { sampler.accept(t) } }
-    let has_dflash = !a.draft_model.is_empty() && !sampling && !a.ignore_eos
-    let draft_max = if has_dflash {
-        if a.draft > 0 { a.draft } else { 15u32 }
-    } else {
-        a.draft
-    }
-    let use_spec = (has_dflash || draft_max > 0) && !sampling && !a.ignore_eos
-    let cap_p = if use_spec { (np - 1).to_u32() + n + draft_max + 1 } else { (np - 1).to_u32() }
-    let cap_t = if use_spec { 1u32 } else { n + 1 }
-    let gr = Graph.open(g, m, cap_p, cap_t, 1)?
-    gr.set_eog(tok.eog)?
-    let dflash: Option<DFlash> = if has_dflash {
-        let dfm = DFlashModel.open(g, a.draft_model, m.config)?
-        .Some(DFlash.open(move dfm, mut gr)?)
-    } else {
-        .None
-    }
-    let t0 = std.perf.now_ns()
+    if !a.chat { return tok.encode(text, tok.add_bos) }
+    let style = chat_style_for(m.head, a.template)?
+    let msgs: Vec<ChatMsg> = []
+    if a.have_system { msgs.push(ChatMsg { role: ChatRole.System, text: a.system.clone() }) }
+    msgs.push(ChatMsg { role: ChatRole.User, text: text })
+    let ids = chat_encode(tok, style, msgs)?
+    if a.no_think { chat_no_think(tok, style, mut ids)? }
+    ids
+}
+
+priv fn prefill_prompt(mut gr: Graph, mut dflash: Option<DFlash>, ids: [u32]) needs { GpuSys } fails { GpuError } {
+    let p_end = ids.len() - 1
     if std.mem.take(mut dflash) is .Some(df) {
-        let p_end = np - 1
         let off: u64 = 0
         while off < p_end {
             let chunk_end = std.num.min(p_end, off + PREFILL_CHUNK.to_u64())
@@ -216,96 +193,136 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
         }
         dflash = .Some(move df)
     } else {
-        gr.prefill(ids[0..np - 1])?
+        gr.prefill(ids[0..p_end])?
     }
+}
+
+priv fn next_spec_draft(mut dflash: Option<DFlash>, history: [u32], cur: u32, pos0: u32, max_d: u64, made: u64, p_min: f32) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    if std.mem.take(mut dflash) is .Some(df) {
+        let cand: Vec<u32> = if made > 0 && df.ctx_len == pos0 && max_d > 0 {
+            df.draft(cur, pos0, max_d.to_u32(), p_min)?
+        } else {
+            []
+        }
+        dflash = .Some(move df)
+        return cand
+    }
+    ngram_draft(history, max_d)
+}
+
+priv fn emit_gen_tok(tok: Tokenizer, t: u32, json: bool, mut generated: Vec<u32>, mut history: Vec<u32>, mut dec: Utf8Decoder) needs { std.sys.Stdio } fails { GpuError } {
+    generated.push(t)
+    history.push(t)
+    if !json { out(dec.push(tok.token_bytes(t)))? }
+}
+
+priv fn decode_spec_loop(a: GenArgs, tok: Tokenizer, mut gr: Graph, mut dflash: Option<DFlash>, ids: [u32], draft_max: u32, mut generated: Vec<u32>, mut dec: Utf8Decoder) -> SpecStats needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    let st = SpecStats { steps: 0, drafted: 0, accepted: 0, draft_ns: 0, verify_ns: 0, inject_ns: 0 }
+    let history: Vec<u32> = ids.to_vec()
+    let cur = ids[ids.len() - 1]
+    while generated.len() < a.n.to_u64() {
+        let rem = a.n.to_u64() - generated.len()
+        let max_d = std.num.min(draft_max.to_u64(), if rem > 1 { rem - 1 } else { 0u64 })
+        let pos0 = gr.prefix_len
+        let td0 = std.perf.now_ns()
+        let cand = next_spec_draft(mut dflash, history, cur, pos0, max_d, generated.len(), a.draft_p_min)?
+        let td1 = std.perf.now_ns()
+        st.draft_ns += td1 - td0
+        st.drafted += cand.len()
+
+        let batch: Vec<u32> = [cur]
+        for c in cand { batch.push(c) }
+        let preds = gr.verify_step(batch)?
+        st.verify_ns += std.perf.now_ns() - td1
+        st.steps += 1
+
+        let n_acc: u64 = 0
+        let hit_eog = false
+        while n_acc < cand.len() && preds[n_acc] == cand[n_acc] {
+            if tok.is_eog(preds[n_acc]) { hit_eog = true; break }
+            emit_gen_tok(tok, preds[n_acc], a.json, mut generated, mut history, mut dec)?
+            n_acc += 1
+            st.accepted += 1
+        }
+        let conf = (n_acc + 1).to_u32()
+        gr.advance_prefix(conf)?
+        let ti0 = std.perf.now_ns()
+        if std.mem.take(mut dflash) is .Some(df) {
+            if !hit_eog && generated.len() < a.n.to_u64() { df.inject(gr.tap_buffer(), pos0, conf)? }
+            dflash = .Some(move df)
+        }
+        st.inject_ns += std.perf.now_ns() - ti0
+        if hit_eog || tok.is_eog(preds[n_acc]) { break }
+        if generated.len() < a.n.to_u64() {
+            emit_gen_tok(tok, preds[n_acc], a.json, mut generated, mut history, mut dec)?
+        }
+        cur = preds[n_acc]
+    }
+    st
+}
+
+priv fn decode_plain_loop(a: GenArgs, tok: Tokenizer, mut gr: Graph, mut sampler: Sampler, sampling: bool, np: u64, first_tok: u32, mut generated: Vec<u32>, mut dec: Utf8Decoder) -> u64 needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    let cur = first_tok
+    let steps: u64 = 0
+    for s in 0u32..a.n {
+        let pos = (np - 1).to_u32() + s
+        let t = if sampling {
+            let _ = gr.decode_step([cur], [pos], [s + 1], 1)?
+            let row = gr.logits_row(0)?
+            if a.ignore_eos { ban(mut row, tok.eog)? }
+            let picked = sampler.sample(mut row)?
+            sampler.accept(picked)
+            picked
+        } else {
+            gr.decode_step_ex([cur], [pos], [s + 1], 1, a.ignore_eos)?[0]
+        }
+        steps += 1
+        if !a.ignore_eos && tok.is_eog(t) { break }
+        generated.push(t)
+        if !a.json { out(dec.push(tok.token_bytes(t)))? }
+        cur = t
+    }
+    steps
+}
+
+/// Decodes up to `n` tokens after the prompt and writes each one as it arrives. The prompt minus
+/// its last token is prefilled; the last token is the first decode step's input (PLAN.md section 7, M4).
+/// Plain greedy parameters take the GPU argmax and read no logits back.
+priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let g = Gpu.open()?
+    let m = Model.open(g, a.model)?
+    let tok = Tokenizer.from_head(m.head)?
+    tok.check_model(m.config.n_vocab)?
+    let ids = encode_prompt_ids(a, m, tok)?
+    let np = ids.len()
+    if np == 0 { fail GpuError { message: "the prompt has no tokens" } }
+    m.config.check_context(np, a.n)?
+
+    let sampling = !a.sp.is_plain_greedy()
+    let sampler = Sampler.new(a.sp)
+    if sampling { for t in ids { sampler.accept(t) } }
+    let has_dflash = !a.draft_model.is_empty() && !sampling && !a.ignore_eos
+    let draft_max = if has_dflash { if a.draft > 0 { a.draft } else { 15u32 } } else { a.draft }
+    let use_spec = (has_dflash || draft_max > 0) && !sampling && !a.ignore_eos
+    let cap_p = if use_spec { (np - 1).to_u32() + a.n + draft_max + 1 } else { (np - 1).to_u32() }
+    let cap_t = if use_spec { 1u32 } else { a.n + 1 }
+    let gr = Graph.open(g, m, cap_p, cap_t, 1)?
+    gr.set_eog(tok.eog)?
+    let dflash: Option<DFlash> = if has_dflash {
+        let dfm = DFlashModel.open(g, a.draft_model, m.config)?
+        .Some(DFlash.open(move dfm, mut gr)?)
+    } else { .None }
+
+    let t0 = std.perf.now_ns()
+    prefill_prompt(mut gr, mut dflash, ids)?
     let t1 = std.perf.now_ns()
     let generated: Vec<u32> = []
     let dec = Utf8Decoder.new()
-    let cur = ids[np - 1]
-    let steps: u64 = 0
-    let drafted: u64 = 0
-    let accepted: u64 = 0
-    let t_draft_ns: u64 = 0
-    let t_verify_ns: u64 = 0
-    let t_inject_ns: u64 = 0
+    let st = SpecStats { steps: 0, drafted: 0, accepted: 0, draft_ns: 0, verify_ns: 0, inject_ns: 0 }
     if use_spec {
-        let history = ids.clone()
-        while generated.len() < n.to_u64() {
-            let rem = n.to_u64() - generated.len()
-            let max_d = std.num.min(draft_max.to_u64(), if rem > 1 { rem - 1 } else { 0u64 })
-            let pos0 = gr.prefix_len
-            let cand: Vec<u32> = []
-            let td0 = std.perf.now_ns()
-            if std.mem.take(mut dflash) is .Some(df) {
-                if generated.len() > 0 && df.ctx_len == pos0 && max_d > 0 {
-                    cand = df.draft(cur, pos0, max_d.to_u32(), a.draft_p_min)?
-                }
-                dflash = .Some(move df)
-            } else {
-                cand = ngram_draft(history, max_d)
-            }
-            let td1 = std.perf.now_ns()
-            t_draft_ns += td1 - td0
-            drafted += cand.len()
-            let batch: Vec<u32> = [cur]
-            for c in cand { batch.push(c) }
-            let preds = gr.verify_step(batch)?
-            let tv1 = std.perf.now_ns()
-            t_verify_ns += tv1 - td1
-            steps += 1
-            let n_acc: u64 = 0
-            let hit_eog = false
-            while n_acc < cand.len() && preds[n_acc] == cand[n_acc] {
-                let t = preds[n_acc]
-                if tok.is_eog(t) {
-                    hit_eog = true
-                    break
-                }
-                generated.push(t)
-                history.push(t)
-                if !a.json { out(dec.push(tok.token_bytes(t)))? }
-                n_acc += 1
-                accepted += 1
-            }
-            let conf = (n_acc + 1).to_u32()
-            gr.advance_prefix(conf)?
-            let ti0 = std.perf.now_ns()
-            if std.mem.take(mut dflash) is .Some(df) {
-                if !hit_eog && generated.len() < n.to_u64() {
-                    df.inject(gr.tap_buffer(), pos0, conf)?
-                }
-                dflash = .Some(move df)
-            }
-            t_inject_ns += std.perf.now_ns() - ti0
-            if hit_eog { break }
-            let bonus = preds[n_acc]
-            if tok.is_eog(bonus) { break }
-            if generated.len() < n.to_u64() {
-                generated.push(bonus)
-                history.push(bonus)
-                if !a.json { out(dec.push(tok.token_bytes(bonus)))? }
-            }
-            cur = bonus
-        }
+        st = decode_spec_loop(a, tok, mut gr, mut dflash, ids, draft_max, mut generated, mut dec)?
     } else {
-        for s in 0u32..n {
-            let pos = (np - 1).to_u32() + s
-            let t: u32 = 0
-            if sampling {
-                let _argmax = gr.decode_step([cur], [pos], [s + 1], 1)?
-                let row = gr.logits_row(0)?
-                if a.ignore_eos { ban(mut row, tok.eog)? }
-                t = sampler.sample(mut row)?
-                sampler.accept(t)
-            } else {
-                t = gr.decode_step_ex([cur], [pos], [s + 1], 1, a.ignore_eos)?[0]
-            }
-            steps += 1
-            if !a.ignore_eos && tok.is_eog(t) { break }
-            generated.push(t)
-            if !a.json { out(dec.push(tok.token_bytes(t)))? }
-            cur = t
-        }
+        st.steps = decode_plain_loop(a, tok, mut gr, mut sampler, sampling, np, ids[np - 1], mut generated, mut dec)?
     }
     let t2 = std.perf.now_ns()
     if a.json {
@@ -314,9 +331,29 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
         out("${dec.finish()}\n")?
     }
     if use_spec {
-        std.sys.Stdio.eprintln("prompt $np tokens, prefill ${ms(t1 - t0)} ms, decode ${generated.len()} tokens in ${ms(t2 - t1)} ms, ${per_sec(generated.len(), t2 - t1)} tok/s ($steps steps, draft accepted $accepted/$drafted, draft ${ms(t_draft_ns)} ms, verify ${ms(t_verify_ns)} ms, inject ${ms(t_inject_ns)} ms)")
+        std.sys.Stdio.eprintln("prompt $np tokens, prefill ${ms(t1 - t0)} ms, decode ${generated.len()} tokens in ${ms(t2 - t1)} ms, ${per_sec(generated.len(), t2 - t1)} tok/s (${st.steps} steps, draft accepted ${st.accepted}/${st.drafted}, draft ${ms(st.draft_ns)} ms, verify ${ms(st.verify_ns)} ms, inject ${ms(st.inject_ns)} ms)")
     } else {
-        std.sys.Stdio.eprintln("prompt $np tokens, prefill ${ms(t1 - t0)} ms, decode ${generated.len()} tokens in ${ms(t2 - t1)} ms, ${per_sec(steps, t2 - t1)} tok/s")
+        std.sys.Stdio.eprintln("prompt $np tokens, prefill ${ms(t1 - t0)} ms, decode ${generated.len()} tokens in ${ms(t2 - t1)} ms, ${per_sec(st.steps, t2 - t1)} tok/s")
+    }
+}
+
+priv fn take_gen_opt(mut ga: GenArgs, mut sf: SampleFlags, mut have_n: bool, mut have_template: bool, f: str, v: str, usage: str) fails { GpuError } {
+    match f {
+        "--file" => ga.file = v.clone()
+        "--prompt" => { ga.prompt = v.clone(); ga.have_prompt = true }
+        "--system" => { ga.system = v.clone(); ga.have_system = true }
+        "--chat-template" => { ga.template = v.clone(); have_template = true }
+        "-n" => {
+            ga.n = std.num.parse_u32(v) catch { _ => fail GpuError { message: "-n wants a number, got $v" } }
+            have_n = true
+        }
+        "--draft-model" => ga.draft_model = v.clone()
+        "--draft" => {
+            ga.draft = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--draft wants a number, got $v" } }
+            if ga.draft > 15 { fail GpuError { message: "--draft must be from 0 to 15, got ${ga.draft}" } }
+        }
+        "--draft-p-min" => ga.draft_p_min = flag_f32(f, v)?
+        _ => { if !sf.take(f, v)? { fail GpuError { message: usage.clone() } } }
     }
 }
 
@@ -334,34 +371,17 @@ priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fa
     let i: u64 = 2
     while i < args.len() {
         let f = args[i].clone()
-        if f == "--ignore-eos" { ga.ignore_eos = true } else if f == "--json" { ga.json = true } else if f == "--chat" { ga.chat = true } else if f == "--no-think" { ga.no_think = true } else if i + 1 < args.len() {
-            let v = args[i + 1].clone()
-            if f == "--file" {
-                ga.file = v
-            } else if f == "--prompt" {
-                ga.prompt = v
-                ga.have_prompt = true
-            } else if f == "--system" {
-                ga.system = v
-                ga.have_system = true
-            } else if f == "--chat-template" {
-                ga.template = v
-                have_template = true
-            } else if f == "-n" {
-                ga.n = std.num.parse_u32(v) catch { _ => fail GpuError { message: "-n wants a number, got $v" } }
-                have_n = true
-            } else if f == "--draft-model" {
-                ga.draft_model = v
-            } else if f == "--draft" {
-                ga.draft = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--draft wants a number, got $v" } }
-                if ga.draft > 15 { fail GpuError { message: "--draft must be from 0 to 15, got ${ga.draft}" } }
-            } else if f == "--draft-p-min" {
-                ga.draft_p_min = flag_f32(f, v)?
-            } else if !sf.take(f, v)? {
-                fail GpuError { message: usage }
+        match f {
+            "--ignore-eos" => ga.ignore_eos = true
+            "--json" => ga.json = true
+            "--chat" => ga.chat = true
+            "--no-think" => ga.no_think = true
+            _ => {
+                if i + 1 >= args.len() { fail GpuError { message: usage } }
+                take_gen_opt(mut ga, mut sf, mut have_n, mut have_template, f, args[i + 1].clone(), usage)?
+                i += 1
             }
-            i += 1
-        } else { fail GpuError { message: usage } }
+        }
         i += 1
     }
     if (ga.file == "") == !ga.have_prompt || !have_n { fail GpuError { message: usage } }

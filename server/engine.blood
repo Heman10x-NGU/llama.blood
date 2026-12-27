@@ -119,8 +119,6 @@ pub fn Engine.count(en: Engine, p: Phase) -> u64 {
     n
 }
 
-pub fn Engine.busy(en: Engine) -> bool { en.count(Phase.Running) + en.count(Phase.Waiting) > 0 }
-
 /// Caps a request's token limit against the model's trained context length (0 means unknown).
 pub fn context_room(prompt_len: u64, req_limit: u32, trained: u32) -> u32 fails { Refused } {
     if trained == 0 { return req_limit }
@@ -257,81 +255,81 @@ priv fn Engine.place(mut en: Engine, i: u64) {
     }
 }
 
-priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
-    if en.gr.prefix_len.to_u64() < en.shared.len() { en.kv_load() }
-    let have = en.gr.prefix_len.to_u64()
-    if have < en.shared.len() {
-        let to = std.num.min(en.shared.len(), have + bcpp.PREFILL_CHUNK.to_u64())
-        if std.mem.take(mut en.dflash) is .Some(df) {
-            let pos0 = en.gr.prefix_len
-            en.gr.prefill_one_chunk(en.shared.view_of()[have..to])?
-            df.inject(en.gr.tap_buffer(), pos0, (to - have).to_u32())?
-            en.dflash = .Some(move df)
-        } else {
-            en.gr.prefill(en.shared.view_of()[have..to])?
-        }
-        return
+priv fn Engine.compute_prefill(mut en: Engine, have: u64) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    let to = std.num.min(en.shared.len(), have + bcpp.PREFILL_CHUNK.to_u64())
+    if std.mem.take(mut en.dflash) is .Some(df) {
+        let pos0 = en.gr.prefix_len
+        en.gr.prefill_one_chunk(en.shared.view_of()[have..to])?
+        df.inject(en.gr.tap_buffer(), pos0, (to - have).to_u32())?
+        en.dflash = .Some(move df)
+    } else {
+        en.gr.prefill(en.shared.view_of()[have..to])?
     }
-    if en.draft > 0 && en.count(Phase.Running) == 1 {
-        let idx: u64 = 0
-        for i in 0u64..en.gens.len() { if en.gens[i].phase == Phase.Running { idx = i; break } }
-        let ready_spec = en.gens[idx].sampler is .None && en.gens[idx].fed == 0 &&
-            (en.gens[idx].reply.made > 0 || en.gens[idx].prompt.len() == en.shared.len() + 1) &&
+}
+
+priv fn Engine.single_spec_idx(en: Engine) -> Option<u64> {
+    if en.draft == 0 || en.count(Phase.Running) != 1 { return .None }
+    for i in 0u64..en.gens.len() {
+        if en.gens[i].phase != Phase.Running { continue }
+        let g = en.gens[i]
+        let ok = g.sampler is .None && g.fed == 0 &&
+            (g.reply.made > 0 || g.prompt.len() == en.shared.len() + 1) &&
             en.gr.prefix_len.to_u64() + 1 < en.gr.max_prefix.to_u64()
-        if ready_spec {
-            let g_rem = en.gens[idx].limit.to_u64() - en.gens[idx].reply.made
-            let cache_rem = en.gr.max_prefix.to_u64() - en.gr.prefix_len.to_u64()
-            let max_d = std.num.min(en.draft.to_u64(),
-                std.num.min(if g_rem > 1 { g_rem - 1 } else { 0u64 }, if cache_rem > 1 { cache_rem - 1 } else { 0u64 }))
-            let cur = if en.gens[idx].reply.made == 0 {
-                en.gens[idx].prompt[en.gens[idx].prompt.len() - 1]
-            } else {
-                en.gens[idx].last
-            }
-            let pos0 = en.gr.prefix_len
-            let cand: Vec<u32> = []
-            let used_dflash = false
-            if std.mem.take(mut en.dflash) is .Some(df) {
-                used_dflash = true
-                if en.gens[idx].reply.made > 0 && df.ctx_len == pos0 && max_d > 0 {
-                    cand = df.draft(cur, pos0, max_d.to_u32(), en.draft_p_min)?
-                }
-                en.dflash = .Some(move df)
-            } else {
-                cand = bcpp.ngram_draft(en.gens[idx].hist, max_d)
-            }
-            let batch: Vec<u32> = [cur]
-            for c in cand { batch.push(c) }
-            let preds = en.gr.verify_step(batch)?
-            let n_acc: u64 = 0
-            let stopped = false
-            while n_acc < cand.len() && preds[n_acc] == cand[n_acc] {
-                en.shared.push(batch[n_acc])
-                en.gr.advance_prefix(1)?
-                en.accept(idx, preds[n_acc])
-                n_acc += 1
-                if en.gens[idx].phase != Phase.Running {
-                    stopped = true
-                    break
-                }
-            }
-            if !stopped {
-                en.shared.push(batch[n_acc])
-                en.gr.advance_prefix(1)?
-                en.accept(idx, preds[n_acc])
-            }
-            if used_dflash {
-                if std.mem.take(mut en.dflash) is .Some(df) {
-                    let conf = (n_acc + if stopped { 0u64 } else { 1u64 }).to_u32()
-                    if df.ctx_len == pos0 && conf > 0 {
-                        df.inject(en.gr.tap_buffer(), pos0, conf)?
-                    }
-                    en.dflash = .Some(move df)
-                }
-            }
-            return
-        }
+        return if ok { .Some(i) } else { .None }
     }
+    .None
+}
+
+priv fn Engine.draft_tokens(mut en: Engine, idx: u64, cur: u32, pos0: u32, max_d: u64) -> (Vec<u32>, bool) needs { bcpp.GpuSys } fails { bcpp.GpuError } {
+    if std.mem.take(mut en.dflash) is .Some(df) {
+        let cand: Vec<u32> = if en.gens[idx].reply.made > 0 && df.ctx_len == pos0 && max_d > 0 {
+            df.draft(cur, pos0, max_d.to_u32(), en.draft_p_min)?
+        } else {
+            []
+        }
+        en.dflash = .Some(move df)
+        return (cand, true)
+    }
+    (bcpp.ngram_draft(en.gens[idx].hist, max_d), false)
+}
+
+priv fn Engine.compute_spec(mut en: Engine, idx: u64) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    let g_rem = en.gens[idx].limit.to_u64() - en.gens[idx].reply.made
+    let cache_rem = en.gr.max_prefix.to_u64() - en.gr.prefix_len.to_u64()
+    let max_d = std.num.min(en.draft.to_u64(),
+        std.num.min(if g_rem > 1 { g_rem - 1 } else { 0u64 }, if cache_rem > 1 { cache_rem - 1 } else { 0u64 }))
+    let cur = if en.gens[idx].reply.made == 0 {
+        en.gens[idx].prompt[en.gens[idx].prompt.len() - 1]
+    } else {
+        en.gens[idx].last
+    }
+    let pos0 = en.gr.prefix_len
+    let (cand, used_dflash) = en.draft_tokens(idx, cur, pos0, max_d)?
+    let batch: Vec<u32> = [cur]
+    for c in cand { batch.push(c) }
+    let preds = en.gr.verify_step(batch)?
+    let n_acc: u64 = 0
+    let stopped = false
+    while n_acc < cand.len() && preds[n_acc] == cand[n_acc] {
+        en.shared.push(batch[n_acc])
+        en.gr.advance_prefix(1)?
+        en.accept(idx, preds[n_acc])
+        n_acc += 1
+        if en.gens[idx].phase != Phase.Running { stopped = true; break }
+    }
+    if !stopped {
+        en.shared.push(batch[n_acc])
+        en.gr.advance_prefix(1)?
+        en.accept(idx, preds[n_acc])
+    }
+    if used_dflash && std.mem.take(mut en.dflash) is .Some(df) {
+        let conf = (n_acc + if stopped { 0u64 } else { 1u64 }).to_u32()
+        if df.ctx_len == pos0 && conf > 0 { df.inject(en.gr.tap_buffer(), pos0, conf)? }
+        en.dflash = .Some(move df)
+    }
+}
+
+priv fn Engine.compute_decode(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
     let rows: u64 = 0
     for s in 0u64..en.slots.len() { if en.slots[s] != 0 { rows = s + 1 } }
     if rows == 0 { return }
@@ -353,13 +351,28 @@ priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.
         // Outputs before the last prompt token are still reading the prompt.
         if base + en.gens[i].fed.to_u64() < en.gens[i].prompt.len() { continue }
         let slot = en.gens[i].slot
-        let t = best[slot]
-        if en.gens[i].sampler is .Some(_) {
+        let t = if en.gens[i].sampler is .Some(_) {
             let row = en.gr.logits_row(slot.to_u32())?
-            t = draw(mut en.gens[i], mut row)?
+            draw(mut en.gens[i], mut row)?
+        } else {
+            best[slot]
         }
         en.accept(i, t)
     }
+}
+
+priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    if en.gr.prefix_len.to_u64() < en.shared.len() { en.kv_load() }
+    let have = en.gr.prefix_len.to_u64()
+    if have < en.shared.len() {
+        en.compute_prefill(have)?
+        return
+    }
+    if en.single_spec_idx() is .Some(idx) {
+        en.compute_spec(idx)?
+        return
+    }
+    en.compute_decode()?
 }
 
 priv fn draw(mut g: Gen, mut row: Vec<f32>) -> u32 fails { bcpp.GpuError } {

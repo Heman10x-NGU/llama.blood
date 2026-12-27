@@ -208,30 +208,12 @@ priv fn ascii_lower(s: str) -> str {
     out.into_str_lossy()
 }
 
-/// Encodes a conversation with explicit `reasoning_effort` (used by Muse Glimmer).
-pub fn chat_encode_ex(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tools: [str], effort: str) -> Vec<u32> fails { GpuError } {
-    if style != ChatStyle.Glimmer { return chat_encode_tools(tok, style, msgs, tools)? }
-    let strength = glimmer_strength(effort)?
-    let b = ChatBuf { ids: [], plain: "" }
-    b.ids.push(tok.bos)
-
-    let instructions: str = ""
-    let start: u64 = 0
-    if msgs.len() > 0 && msgs[0].role == ChatRole.System {
-        instructions = glimmer_esc(msgs[0].text)
-            .replace("Reasoning effort", "Reasoning strength")
-            .replace("Reasoning Effort", "Reasoning Strength")
-            .replace("reasoning effort", "reasoning strength")
-            .replace("REASONING EFFORT", "REASONING STRENGTH")
-        start = 1
-    }
-
+priv fn glimmer_system_text(instructions: str, tools: [str], strength: str) -> str {
     let sys: str = "You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28."
     if !instructions.is_empty() {
         sys.push("\n\n")
         sys.push(instructions)
     }
-
     let first_tool: str = ""
     if tools.len() > 0 {
         sys.push("\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\n")
@@ -251,11 +233,9 @@ pub fn chat_encode_ex(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tools: 
         sys.push("to=example_tool_name_2.example_function_name_2\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\n")
         sys.push("Tool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.")
     }
-
     if !ascii_lower(instructions).contains("reasoning strength:") {
         sys.push("\n\nReasoning strength: $strength.")
     }
-
     sys.push("\n\nUse the appropriate recipient for each message:\n\n")
     sys.push("- \"self\": private reasoning and tool planning.\n")
     sys.push("- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n")
@@ -266,72 +246,68 @@ pub fn chat_encode_ex(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tools: 
     }
     sys.push("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n")
     sys.push("\n# Valid recipients: $recips, \"user\".")
+    sys
+}
 
+priv fn glimmer_emit_block(mut b: ChatBuf, tok: Tokenizer, hdr: str, body: str, end_tok: str) fails { GpuError } {
     b.mark(tok, "<|start|>")?
-    b.text("system")
+    b.text(hdr)
     b.mark(tok, "<|message|>")?
-    b.text(sys)
-    b.mark(tok, "<|eot|>")?
+    b.text(body)
+    b.mark(tok, end_tok)?
+}
+
+priv fn glimmer_emit_assistant(mut b: ChatBuf, tok: Tokenizer, m: ChatMsg, end_tok: str) fails { GpuError } {
+    if !m.reasoning.is_empty() {
+        glimmer_emit_block(mut b, tok, "assistant to=self", glimmer_esc(m.reasoning), "<|eom|>")?
+    }
+    let body = glimmer_esc(m.text)
+    if m.calls.len() > 0 {
+        if !body.is_empty() {
+            glimmer_emit_block(mut b, tok, "assistant to=commentary", body, "<|eom|>")?
+        }
+        for k in 0u64..m.calls.len() {
+            let et = if k + 1 < m.calls.len() { "<|eom|>" } else { end_tok }
+            glimmer_emit_block(mut b, tok, "assistant to=${glimmer_esc_header(m.calls[k].name)}", glimmer_render_atem(m.calls[k]), et)?
+        }
+    } else if !body.is_empty() || m.reasoning.is_empty() {
+        glimmer_emit_block(mut b, tok, "assistant to=user", body, "<|eot|>")?
+    }
+}
+
+/// Encodes a conversation with explicit `reasoning_effort` (used by Muse Glimmer).
+pub fn chat_encode_ex(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tools: [str], effort: str) -> Vec<u32> fails { GpuError } {
+    if style != ChatStyle.Glimmer { return chat_encode_tools(tok, style, msgs, tools)? }
+    let strength = glimmer_strength(effort)?
+    let b = ChatBuf { ids: [], plain: "" }
+    b.ids.push(tok.bos)
+
+    let instructions: str = ""
+    let start: u64 = 0
+    if msgs.len() > 0 && msgs[0].role == ChatRole.System {
+        instructions = glimmer_esc(msgs[0].text)
+            .replace("Reasoning effort", "Reasoning strength")
+            .replace("Reasoning Effort", "Reasoning Strength")
+            .replace("reasoning effort", "reasoning strength")
+            .replace("REASONING EFFORT", "REASONING STRENGTH")
+        start = 1
+    }
+    let sys = glimmer_system_text(instructions, tools, strength)
+    glimmer_emit_block(mut b, tok, "system", sys, "<|eot|>")?
 
     for i in start..msgs.len() {
         let m = msgs[i]
         let same_next = i + 1 < msgs.len() && msgs[i + 1].role == m.role
         let end_tok: str = if same_next { "<|eom|>" } else { "<|eot|>" }
         match m.role {
-            .System => {
-                b.mark(tok, "<|start|>")?
-                b.text("system")
-                b.mark(tok, "<|message|>")?
-                b.text(glimmer_esc(m.text))
-                b.mark(tok, "<|eot|>")?
-            }
-            .User => {
-                b.mark(tok, "<|start|>")?
-                b.text("user")
-                b.mark(tok, "<|message|>")?
-                b.text(glimmer_esc(m.text))
-                b.mark(tok, "<|eot|>")?
-            }
+            .System => glimmer_emit_block(mut b, tok, "system", glimmer_esc(m.text), "<|eot|>")?
+            .User => glimmer_emit_block(mut b, tok, "user", glimmer_esc(m.text), "<|eot|>")?
             .Tool => {
                 let tn = if !m.tool_name.is_empty() { m.tool_name.clone() } else { "tool" }
-                b.mark(tok, "<|start|>")?
-                b.text("tool ${glimmer_esc_header(tn)}")
-                b.mark(tok, "<|message|>")?
-                b.text("<tool_output name=\"${glimmer_esc_attr(tn)}\">\n${glimmer_esc(m.text)}\n</tool_output>")
-                b.mark(tok, "<|eot|>")?
+                let body = "<tool_output name=\"${glimmer_esc_attr(tn)}\">\n${glimmer_esc(m.text)}\n</tool_output>"
+                glimmer_emit_block(mut b, tok, "tool ${glimmer_esc_header(tn)}", body, "<|eot|>")?
             }
-            .Assistant => {
-                if !m.reasoning.is_empty() {
-                    b.mark(tok, "<|start|>")?
-                    b.text("assistant to=self")
-                    b.mark(tok, "<|message|>")?
-                    b.text(glimmer_esc(m.reasoning))
-                    b.mark(tok, "<|eom|>")?
-                }
-                let body = glimmer_esc(m.text)
-                if m.calls.len() > 0 {
-                    if !body.is_empty() {
-                        b.mark(tok, "<|start|>")?
-                        b.text("assistant to=commentary")
-                        b.mark(tok, "<|message|>")?
-                        b.text(body)
-                        b.mark(tok, "<|eom|>")?
-                    }
-                    for k in 0u64..m.calls.len() {
-                        b.mark(tok, "<|start|>")?
-                        b.text("assistant to=${glimmer_esc_header(m.calls[k].name)}")
-                        b.mark(tok, "<|message|>")?
-                        b.text(glimmer_render_atem(m.calls[k]))
-                        b.mark(tok, if k + 1 < m.calls.len() { "<|eom|>" } else { end_tok })?
-                    }
-                } else if !body.is_empty() || m.reasoning.is_empty() {
-                    b.mark(tok, "<|start|>")?
-                    b.text("assistant to=user")
-                    b.mark(tok, "<|message|>")?
-                    b.text(body)
-                    b.mark(tok, "<|eot|>")?
-                }
-            }
+            .Assistant => glimmer_emit_assistant(mut b, tok, m, end_tok)?
         }
     }
     b.mark(tok, "<|start|>")?

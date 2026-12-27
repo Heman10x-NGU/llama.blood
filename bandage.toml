@@ -1,0 +1,22 @@
+# bandage static analysis config (https://github.com/anveld-dev/bandage)
+# Run `bandage` locally or `bandage audit --base origin/main --fail-on warn` in CI.
+
+# Generated Unicode category range tables naturally share sub-ranges across o200k classes.
+ignore = ["src/unicode_tables.blood"]
+
+[rules]
+unused-file = "error"
+unused-function = "error"
+unused-type = "error"
+unused-const = "error"
+unused-dependency = "error"
+unlisted-dependency = "error"
+package-cycle = "error"
+boundary-violation = "error"
+parse-error = "error"
+code-duplication = "warn"
+duplicate-function = "warn"
+high-complexity = "warn"
+
+[complexity]
+max = 25

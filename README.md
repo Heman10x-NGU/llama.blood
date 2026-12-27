@@ -2,15 +2,16 @@
 
 # llama.blood
 
-**LLM inference written from scratch in [Blood `0.0.22`](https://github.com/anomalyco/blood), on Apple Metal and NVIDIA CUDA**
+**LLM inference written from scratch in [Blood `0.0.25`](https://github.com/anomalyco/blood), on Apple Metal, NVIDIA CUDA, and Vulkan 1.3**
 
-Reads GGUF files · A CLI with no network code · An OpenAI and Anthropic API server · Up to **16 local agents** on one shared prompt, which **8 agents read together**
+Reads GGUF files · A CLI with no network code · An OpenAI and Anthropic API server · Up to **16 local agents** on one shared prompt, which **8 agents read together** · Lossless **DFlash2** & **n-gram** speculative decoding
 
 <p>
   <a href="https://github.com/Heman10x-NGU/llama.blood/stargazers"><img src="https://img.shields.io/github/stars/Heman10x-NGU/llama.blood?style=flat-square&color=E81728" alt="GitHub stars"></a>
-  <img src="https://img.shields.io/badge/Blood-0.0.22-E81728?style=flat-square" alt="Blood 0.0.22">
+  <img src="https://img.shields.io/badge/Blood-0.0.25-E81728?style=flat-square" alt="Blood 0.0.25">
   <img src="https://img.shields.io/badge/Apple_Silicon-Metal-111111?style=flat-square" alt="Apple Silicon Metal">
   <img src="https://img.shields.io/badge/NVIDIA-CUDA-111111?style=flat-square" alt="NVIDIA CUDA">
+  <img src="https://img.shields.io/badge/Vulkan-1.3_BDA_+_XMX-E81728?style=flat-square" alt="Vulkan 1.3 BDA + XMX">
   <img src="https://img.shields.io/badge/CLI_binary-685_KB-E81728?style=flat-square" alt="685 KB CLI binary">
   <img src="https://img.shields.io/badge/network-zero_.Net_cap-111111?style=flat-square" alt="Zero network capability">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License"></a>
@@ -33,23 +34,23 @@ Reads GGUF files · A CLI with no network code · An OpenAI and Anthropic API se
 
 ---
 
-**`llama.blood`** is an LLM inference engine written in [Blood `0.0.22`](https://github.com/anomalyco/blood), with its own Metal and CUDA kernels. It is built to run up to **16 agents that share one long prompt**: one GPU thread group handles up to 8 agents, so 1 to 8 agents read the shared KV cache (the model's memory of the prompt) **once per step**, and 9 to 16 agents read it twice.
+**`llama.blood`** is an LLM inference engine written in [Blood `0.0.25`](https://github.com/anomalyco/blood), with its own Metal, CUDA, and Vulkan 1.3 BDA kernels. It is built to run up to **16 agents that share one long prompt**: one GPU thread group handles up to 8 agents, so 1 to 8 agents read the shared KV cache (the model's memory of the prompt) **once per step**, and 9 to 16 agents read it twice.
 
 - **Two small binaries:** on macOS, the CLI is 685 KB (`701,366` bytes) with its Metal shaders inside, and the server is 1.5 MB.
-- **Unmodified GGUF files** from Hugging Face: Llama 3.2, Llama 3.1, and Qwen3, with `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `BF16` weights.
+- **Unmodified GGUF files** from Hugging Face: Llama 3.2, Llama 3.1, Qwen3, and **Muse Glimmer 1.5** (plus **DFlash2** speculative drafters), with `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `BF16` weights.
 - **A CLI with no network code:** `src/package.blood` leaves out the `.Net` capability, so the Blood compiler rejects network calls in the CLI's Blood code. It does declare `.Process`, for Ctrl-C handling, and the native GPU bridges (Objective-C and C) are outside Blood's capability checker. So `tests/check_seal.sh` also scans the compiled binary: 0 network symbols in `blood_cpp`, and 6 in `llama-blood-server`, which needs them.
-- **Checked against references:** every kernel is compared with NumPy, and greedy tokens with `llama-server b13707`. See [Verification](#verification).
+- **Checked against references:** every kernel is compared with NumPy, greedy tokens with `llama-server`, and dead code/duplication/complexity with [`bandage`](https://github.com/anveld-dev/bandage). See [Verification](#verification) and [Vulkan + DFlash2 guide](docs/VULKAN_DFLASH.md).
 
 ## Quick start
 
-You need [Blood `0.0.22`](https://github.com/anomalyco/blood) and either a Mac with Apple Silicon and macOS 15 or later, or x86-64 Linux with an NVIDIA GPU and `nvcc`.
+You need [Blood `0.0.25`](https://github.com/anomalyco/blood) and either a Mac with Apple Silicon (macOS 15+), Linux with a Vulkan 1.3 GPU and `glslc`, or x86-64 Linux with an NVIDIA GPU and `nvcc`.
 
 ```sh
 git clone https://github.com/Heman10x-NGU/llama.blood && cd llama.blood
 mkdir -p models && curl -L -o models/l32-3b-q4_0.gguf \
   https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_0.gguf
 
-bash tools/build_cuda.sh   # Linux only: compiles the CUDA kernels
+bash tools/build_vulkan.sh # Linux Vulkan: compiles SPIR-V kernels (or build_cuda.sh for CUDA)
 blood pkg fetch            # once per clone: fetches the locked dependencies
 blood build bcpp.main --release -o blood_cpp
 blood build llama_blood_server.main --release -o llama-blood-server
@@ -150,6 +151,19 @@ The tables come from the files in `bench/results/`, which also hold the exact co
 - For one user at a time, `llama-server` is faster in every HTTP row.
 - On Qwen3 32B, the `llama.cpp` engine is about 1.4 to 1.6 times faster than ours. Large models are our weakest point today.
 - On NVIDIA, vLLM is faster than both on Llama 3.1 8B with 8 and 16 requests.
+
+### Intel Arc B390 (Vulkan 1.3 BDA + XMX + DFlash2)
+
+`Muse-Glimmer-1.5-30B-INT4-Q4_K` (15.7 GB) + `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K` (5-layer DFlash2 drafter) on Intel Panther Lake Arc B390 (12 Xe3 cores, 62 GiB unified memory). See [docs/VULKAN_DFLASH.md](docs/VULKAN_DFLASH.md) for architecture and tuning details.
+
+![Intel Arc B390 Vulkan benchmark comparison](docs/assets/arc-b390-bench.svg)
+
+| Workload | `llama.blood` Vulkan | `llama.cpp` Vulkan |
+|---|---:|---:|
+| Prefill (`pp161` peak / sustained) | **84.6 / 62.1 tok/s** | 51.6 tok/s (`KHR_coopmat`) |
+| Base decode (novel prose) | **3.9–4.3 tok/s** | 2.82 tok/s |
+| DFlash2 decode (code refactor, 256 tok) | **10.3 tok/s** (`78%` accept) | 11.1 tok/s |
+| DFlash2 decode (novel prose / reasoning) | **4.2–5.4 tok/s** (up to `15/15` block hits) | — |
 
 ### NVIDIA H100
 
@@ -314,6 +328,7 @@ blood pkg fetch   # once per clone, before the first check or build
 blood check
 blood test src
 blood test server
+bandage audit --base origin/main --fail-on warn
 ./blood_cpp selfcheck
 bash tests/check_cli.sh
 ```

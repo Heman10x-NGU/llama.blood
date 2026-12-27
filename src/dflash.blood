@@ -271,7 +271,7 @@ pub struct DFlash {
 pub fn DFlash.open(move m: DFlashModel, mut tgt: Graph) -> DFlash needs { GpuSys } fails { GpuError } {
     let g = tgt.gpu()
     let c = m.config
-    tgt.enable_tap(c.target_layers.clone())?
+    tgt.enable_tap(c.target_layers)?
 
     let s = Shape { rows: 1, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK }
     let ops = OpsPipes.open(g, s)?.split_rope()
@@ -281,27 +281,18 @@ pub fn DFlash.open(move m: DFlashModel, mut tgt: Graph) -> DFlash needs { GpuSys
     let mm_r16 = MatmulPipes.open(g, Shape { rows: 16, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK })?
     let mm_pre = MatmulPrePipes.open(g, s)?
 
-    let half = c.head_dim.to_u64() / 2
-    let inv: Vec<u8> = []
-    for i in 0u64..half {
-        let f = std.f64.pow(c.rope_base.to_f64(), -((2 * i).to_f64() / c.head_dim.to_f64())).to_f32()
-        inv.push_u32_le(f.to_bits())
-    }
-    let inv_freq = g.buffer(half * 4)?
-    inv_freq.write(0, inv)?
+    let inv_freq = build_inv_freq(g, c.head_dim, c.rope_base, [], false)?
 
     // Capacity matches target prefix + block_size so noise-block K/V fits at [pos0 .. pos0 + block_size).
     let cap_ctx = tgt.max_prefix + c.block_size + 16
-    let l = c.layers.to_u64()
     let gd = c.kv_heads.to_u64() * c.head_dim.to_u64()
     let hd = c.heads.to_u64() * c.head_dim.to_u64()
-    let e = c.n_embd.to_u64()
-    let f = c.n_ff.to_u64()
     let nb = PREFILL_CHUNK.to_u64()
     let bs = c.block_size.to_u64()
+    let e = c.n_embd.to_u64()
+    let f = c.n_ff.to_u64()
     let conv_proj_dim = (2 * c.conv_kernel_size * (c.n_embd / c.conv_group_size)).to_u64()
-
-    let ctx_bytes = 2 * l * gd * cap_ctx.to_u64()
+    let ctx_bytes = 2 * c.layers.to_u64() * gd * cap_ctx.to_u64()
     DFlash {
         config: c,
         ctx_len: 0,

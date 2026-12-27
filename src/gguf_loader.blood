@@ -120,6 +120,81 @@ priv fn check_no_overlaps(names: [str], starts: [u64], ends: [u64]) -> () fails 
     }
 }
 
+priv struct TensorTable {
+    names: Vec<str>
+    index: Map<str, u64>
+    refs: Vec<TensorRef>
+    starts: Vec<u64>
+    ends: Vec<u64>
+}
+
+priv fn read_tensor_table(head: [u8], info: gguf.Info, file_len: u64) -> TensorTable fails { GpuError } {
+    let names: Vec<str> = []
+    let index: Map<str, u64> = Map.new()
+    let refs: Vec<TensorRef> = []
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let it = gguf.TensorIter.new(info)
+    while it.next(head) is .Some(t) {
+        let .Some(name) = t.name.to_str(head) else { fail GpuError { message: "tensor name is not UTF-8" } }
+        if !weight_type_ok(t.elem_type) && !vector_type_ok(t.elem_type) {
+            fail GpuError { message: "unsupported tensor type ${t.elem_type} (${type_name(t.elem_type)}) in $name, want F32, F16, Q4_0, Q4_1, Q8_0, Q4_K, Q6_K, or BF16" }
+        }
+        if t.n_dims == 0 || t.n_dims > 4 { fail GpuError { message: "unsupported tensor rank ${t.n_dims} in $name" } }
+        if (t.n_dims >= 3 && t.dims[2] != 1) || (t.n_dims >= 4 && t.dims[3] != 1) {
+            fail GpuError { message: "unexpected higher dimensions in $name" }
+        }
+        let start = info.data_offset + t.offset
+        let end = start + t.byte_len
+        if end < start || end > file_len { fail GpuError { message: "tensor $name extends past end of file" } }
+        if index.contains(name) { fail GpuError { message: "duplicate tensor $name" } }
+        index.insert(name.clone(), names.len())
+        names.push(name)
+        refs.push(to_ref(t, info.data_offset))
+        starts.push(start)
+        ends.push(end)
+    }
+    if names.len() != info.tensor_count { fail GpuError { message: "tensor table ended early" } }
+    TensorTable { names: names, index: index, refs: refs, starts: starts, ends: ends }
+}
+
+priv fn read_swa_pattern(head: [u8], arch: str, n_layers: u32) -> Vec<bool> {
+    let swa_pattern: Vec<bool> = []
+    if gguf.get_array_info(head, "$arch.attention.sliding_window_pattern") is .Some(pat) {
+        if pat.count == n_layers.to_u64() && pat.data_offset + pat.count <= head.len() {
+            for l in 0u64..pat.count { swa_pattern.push(head[pat.data_offset + l] != 0) }
+        }
+    }
+    if swa_pattern.len() != n_layers.to_u64() {
+        swa_pattern.clear()
+        for l in 0u32..n_layers { swa_pattern.push((l % 4) < 3) }
+    }
+    swa_pattern
+}
+
+priv fn load_layer(index: Map<str, u64>, refs: [TensorRef], l: u32, n_embd: u32, n_ff: u32, q_dim: u32, kv_dim: u32, head_dim: u32, has_qk: bool, is_glimmer: bool, layer_swa: bool) -> Layer fails { GpuError } {
+    let p = "blk.$l."
+    let none = TensorRef { off: 0, ggml_type: 0, n_in: 0, n_out: 0, row_bytes: 0 }
+    Layer {
+        attn_norm: need_vector(index, refs, "${p}attn_norm.weight", n_embd)?,
+        attn_q_norm: if has_qk { need_vector(index, refs, "${p}attn_q_norm.weight", head_dim)? } else { none },
+        attn_k_norm: if has_qk { need_vector(index, refs, "${p}attn_k_norm.weight", head_dim)? } else { none },
+        attn_q: need_weight(index, refs, "${p}attn_q.weight", n_embd, q_dim)?,
+        attn_k: need_weight(index, refs, "${p}attn_k.weight", n_embd, kv_dim)?,
+        attn_v: need_weight(index, refs, "${p}attn_v.weight", n_embd, kv_dim)?,
+        attn_gate: if is_glimmer { need_weight(index, refs, "${p}attn_gate.weight", n_embd, q_dim)? } else { none },
+        attn_output: need_weight(index, refs, "${p}attn_output.weight", q_dim, n_embd)?,
+        attn_post_norm: if is_glimmer { need_vector(index, refs, "${p}post_attention_norm.weight", n_embd)? } else { none },
+        ffn_norm: need_vector(index, refs, "${p}ffn_norm.weight", n_embd)?,
+        ffn_gate: need_weight(index, refs, "${p}ffn_gate.weight", n_embd, n_ff)?,
+        ffn_up: need_weight(index, refs, "${p}ffn_up.weight", n_embd, n_ff)?,
+        ffn_down: need_weight(index, refs, "${p}ffn_down.weight", n_ff, n_embd)?,
+        ffn_post_norm: if is_glimmer { need_vector(index, refs, "${p}post_ffw_norm.weight", n_embd)? } else { none },
+        is_swa: layer_swa,
+        has_rope: if is_glimmer { layer_swa } else { true },
+    }
+}
+
 /// Validates a GGUF header held in `head` and builds the config and weight table.
 /// `file_len` is the real file size, so a file cut short fails here.
 pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
@@ -141,37 +216,12 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     }
     let is_glimmer = arch == "muse-glimmer"
 
-    let names: Vec<str> = []
-    // Tensor name to its place in `refs`.
-    let index: Map<str, u64> = Map.new()
-    let refs: Vec<TensorRef> = []
-    let starts: Vec<u64> = []
-    let ends: Vec<u64> = []
-    let it = gguf.TensorIter.new(info)
-    while it.next(head) is .Some(t) {
-        let .Some(name) = t.name.to_str(head) else { fail GpuError { message: "tensor name is not UTF-8" } }
-        if !weight_type_ok(t.elem_type) && !vector_type_ok(t.elem_type) {
-            fail GpuError { message: "unsupported tensor type ${t.elem_type} (${type_name(t.elem_type)}) in $name, want F32, F16, Q4_0, Q4_1, Q8_0, Q4_K, Q6_K, or BF16" }
-        }
-        if t.n_dims == 0 || t.n_dims > 4 {
-            fail GpuError { message: "unsupported tensor rank ${t.n_dims} in $name" }
-        }
-        if (t.n_dims >= 3 && t.dims[2] != 1) || (t.n_dims >= 4 && t.dims[3] != 1) {
-            fail GpuError { message: "unexpected higher dimensions in $name" }
-        }
-        let start = info.data_offset + t.offset
-        let end = start + t.byte_len
-        if end < start || end > file_len {
-            fail GpuError { message: "tensor $name extends past end of file" }
-        }
-        if index.contains(name) { fail GpuError { message: "duplicate tensor $name" } }
-        index.insert(name.clone(), names.len())
-        names.push(name)
-        refs.push(to_ref(t, info.data_offset))
-        starts.push(start)
-        ends.push(end)
-    }
-    if names.len() != info.tensor_count { fail GpuError { message: "tensor table ended early" } }
+    let tt = read_tensor_table(head, info, file_len)?
+    let names = tt.names
+    let index = tt.index
+    let refs = tt.refs
+    let starts = tt.starts
+    let ends = tt.ends
     if index.contains("blk.0.attn_q.bias") { fail GpuError { message: "attention bias is not supported" } }
 
     let n_layers = need_u32(head, "$arch.block_count")?
@@ -193,7 +243,6 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let kv_dim = kv_heads * head_dim
 
     let token_embd = need_tensor(index, refs, "token_embd.weight")?
-    // Q4_1 has a matrix product kernel but no embed kernel.
     if !weight_type_ok(token_embd.ggml_type) || token_embd.ggml_type == 3 {
         fail GpuError { message: "token_embd.weight has type ${token_embd.ggml_type} (${type_name(token_embd.ggml_type)}), want F16, Q4_0, Q8_0, Q4_K, Q6_K, or BF16" }
     }
@@ -210,44 +259,12 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let output = if index.contains("output.weight") { need_weight(index, refs, "output.weight", n_embd, n_vocab)? } else { token_embd }
 
     let swa_window = if is_glimmer { gguf.get_u32(head, "$arch.attention.sliding_window") ?? 0 } else { 0u32 }
-    let swa_pattern: Vec<bool> = []
-    if is_glimmer {
-        if gguf.get_array_info(head, "$arch.attention.sliding_window_pattern") is .Some(pat) {
-            if pat.count == n_layers.to_u64() && pat.data_offset + pat.count <= head.len() {
-                for l in 0u64..pat.count { swa_pattern.push(head[pat.data_offset + l] != 0) }
-            }
-        }
-        if swa_pattern.len() != n_layers.to_u64() {
-            // Default 3 SWA + 1 full pattern (load_swa_pattern(ml, 4)).
-            swa_pattern.clear()
-            for l in 0u32..n_layers { swa_pattern.push((l % 4) < 3) }
-        }
-    }
-
+    let swa_pattern = if is_glimmer { read_swa_pattern(head, arch, n_layers) } else { [] }
+    let has_qk = arch == "qwen3" || is_glimmer
     let layers: Vec<Layer> = []
     for l in 0u32..n_layers {
-        let p = "blk.$l."
-        let has_qk = arch == "qwen3" || is_glimmer
         let layer_swa = if is_glimmer { swa_pattern[l.to_u64()] } else { false }
-        layers.push(Layer {
-            attn_norm: need_vector(index, refs, "${p}attn_norm.weight", n_embd)?,
-            attn_q_norm: if has_qk { need_vector(index, refs, "${p}attn_q_norm.weight", head_dim)? } else { none },
-            attn_k_norm: if has_qk { need_vector(index, refs, "${p}attn_k_norm.weight", head_dim)? } else { none },
-            attn_q: need_weight(index, refs, "${p}attn_q.weight", n_embd, q_dim)?,
-            attn_k: need_weight(index, refs, "${p}attn_k.weight", n_embd, kv_dim)?,
-            attn_v: need_weight(index, refs, "${p}attn_v.weight", n_embd, kv_dim)?,
-            attn_gate: if is_glimmer { need_weight(index, refs, "${p}attn_gate.weight", n_embd, q_dim)? } else { none },
-            attn_output: need_weight(index, refs, "${p}attn_output.weight", q_dim, n_embd)?,
-            attn_post_norm: if is_glimmer { need_vector(index, refs, "${p}post_attention_norm.weight", n_embd)? } else { none },
-            ffn_norm: need_vector(index, refs, "${p}ffn_norm.weight", n_embd)?,
-            ffn_gate: need_weight(index, refs, "${p}ffn_gate.weight", n_embd, n_ff)?,
-            ffn_up: need_weight(index, refs, "${p}ffn_up.weight", n_embd, n_ff)?,
-            ffn_down: need_weight(index, refs, "${p}ffn_down.weight", n_ff, n_embd)?,
-            ffn_post_norm: if is_glimmer { need_vector(index, refs, "${p}post_ffw_norm.weight", n_embd)? } else { none },
-            is_swa: layer_swa,
-            // In Muse Glimmer, rope_pattern == is_swa_impl: global layers are NoPE.
-            has_rope: if is_glimmer { layer_swa } else { true },
-        })
+        layers.push(load_layer(index, refs, l, n_embd, n_ff, q_dim, kv_dim, head_dim, has_qk, is_glimmer, layer_swa)?)
     }
 
     check_no_overlaps(names, starts, ends)?

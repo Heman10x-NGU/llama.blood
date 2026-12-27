@@ -1,0 +1,25 @@
+name: bandage
+
+on:
+  pull_request:
+  push:
+    branches: [main, vulkan-glimmer]
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install bandage
+        run: |
+          curl -fsSL https://github.com/anveld-dev/bandage/releases/latest/download/bandage-linux-x86_64.tar.gz | tar xz bandage
+          chmod +x bandage
+      - name: Run bandage
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            ./bandage audit --base "origin/${{ github.base_ref }}" --fail-on warn --format github
+          else
+            ./bandage --format github
+          fi

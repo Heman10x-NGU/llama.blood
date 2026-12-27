@@ -86,6 +86,48 @@ priv fn unescape_attr(s: str) -> str {
     s.replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
+priv fn parse_attr_name(tag: str, fallback: str) -> str {
+    if (try tag.find("name=\"")) is .Ok(ni) {
+        let ns = ni + 6
+        if (try tag.find_from("\"", ns)) is .Ok(ne) {
+            return unescape_attr(tag[ns..ne].clone())
+        }
+    }
+    fallback.clone()
+}
+
+priv fn atem_param_json(pval: str) -> str {
+    let trimmed = pval.trim()
+    if trimmed == "true" || trimmed == "false" || trimmed == "null" { return trimmed }
+    if (trimmed.starts_with("{") && trimmed.ends_with("}")) || (trimmed.starts_with("[") && trimmed.ends_with("]")) {
+        if (try std.json.Value.parse(trimmed)) is .Ok(jv) { return jv.encode() }
+    }
+    std.json.encode<str>(pval)
+}
+
+priv fn parse_atem_params(body: str) -> str {
+    let args: str = "{"
+    let first = true
+    let p: u64 = 0
+    while true {
+        let ps = body.find_from("<atem:parameter", p) ?? std.u64.MAX
+        if ps == std.u64.MAX { break }
+        let pgt = body.find_from(">", ps) ?? std.u64.MAX
+        if pgt == std.u64.MAX { break }
+        let pend = body.find_from("</atem:parameter>", pgt + 1) ?? std.u64.MAX
+        if pend == std.u64.MAX { break }
+        let pname = parse_attr_name(body[ps..pgt].clone(), "")
+        if !pname.is_empty() {
+            if !first { args.push(",") }
+            first = false
+            args.push("${std.json.encode<str>(pname)}:${atem_param_json(body[pgt + 1..pend].clone())}")
+        }
+        p = pend + 17
+    }
+    args.push("}")
+    args
+}
+
 /// Parses `<atem:function_calls><atem:invoke name="...">...</atem:invoke></atem:function_calls>` into tool call events.
 pub fn parse_atem_calls(text: str, fallback_name: str) -> Vec<Ev> {
     let out: Vec<Ev> = []
@@ -96,55 +138,9 @@ pub fn parse_atem_calls(text: str, fallback_name: str) -> Vec<Ev> {
         let gt = text.find_from(">", inv) ?? std.u64.MAX
         if gt == std.u64.MAX { break }
         let end_inv = text.find_from("</atem:invoke>", gt + 1) ?? text.len()
-        let open_tag = text[inv..gt].clone()
-        let name = fallback_name.clone()
-        if (try open_tag.find("name=\"")) is .Ok(ni) {
-            let ns = ni + 6
-            if (try open_tag.find_from("\"", ns)) is .Ok(ne) {
-                name = unescape_attr(open_tag[ns..ne].clone())
-            }
-        }
-        let body = text[gt + 1..end_inv].clone()
-        let args: str = "{"
-        let first = true
-        let p: u64 = 0
-        while true {
-            let ps = body.find_from("<atem:parameter", p) ?? std.u64.MAX
-            if ps == std.u64.MAX { break }
-            let pgt = body.find_from(">", ps) ?? std.u64.MAX
-            if pgt == std.u64.MAX { break }
-            let pend = body.find_from("</atem:parameter>", pgt + 1) ?? std.u64.MAX
-            if pend == std.u64.MAX { break }
-            let ptag = body[ps..pgt].clone()
-            let pname: str = ""
-            if (try ptag.find("name=\"")) is .Ok(pi) {
-                let pns = pi + 6
-                if (try ptag.find_from("\"", pns)) is .Ok(pne) {
-                    pname = unescape_attr(ptag[pns..pne].clone())
-                }
-            }
-            let pval = body[pgt + 1..pend].clone()
-            if !pname.is_empty() {
-                if !first { args.push(",") }
-                first = false
-                args.push(std.json.encode<str>(pname))
-                args.push(":")
-                let trimmed = pval.trim()
-                let raw_json = if trimmed == "true" || trimmed == "false" || trimmed == "null" {
-                    trimmed.clone()
-                } else if (trimmed.starts_with("{") && trimmed.ends_with("}")) || (trimmed.starts_with("[") && trimmed.ends_with("]")) {
-                    if (try std.json.Value.parse(trimmed)) is .Ok(jv) { jv.encode() } else { std.json.encode<str>(pval) }
-                } else {
-                    std.json.encode<str>(pval)
-                }
-                args.push(raw_json)
-            }
-            p = pend + 17
-        }
-        args.push("}")
-        if !name.is_empty() {
-            out.push(Ev.Call { name: name, args: args })
-        }
+        let name = parse_attr_name(text[inv..gt].clone(), fallback_name.clone())
+        let args = parse_atem_params(text[gt + 1..end_inv].clone())
+        if !name.is_empty() { out.push(Ev.Call { name: name, args: args }) }
         pos = if end_inv < text.len() { end_inv + 14 } else { text.len() }
     }
     out
@@ -156,89 +152,91 @@ priv fn glimmer_recipient(hdr: str) -> str {
     hdr[i + 3..hdr.len()].trim()
 }
 
+priv fn Filter.emit_glimmer_tool(mut f: Filter, body: str, mut out: Vec<Ev>) {
+    let calls = parse_atem_calls(body, f.gl_recip)
+    if !calls.is_empty() {
+        f.calls += calls.len()
+        for c in move calls { out.push(move c) }
+    } else if !body.trim().is_empty() {
+        push_text(mut out, body)
+    }
+}
+
+priv fn Filter.glimmer_header(mut f: Filter, mut out: Vec<Ev>, eof: bool) -> bool {
+    let i = f.buf.find(GL_MSG) ?? std.u64.MAX
+    if i == std.u64.MAX {
+        if eof && !f.buf.trim().is_empty() { push_text(mut out, std.mem.take(mut f.buf)) }
+        return false
+    }
+    let hdr = f.buf[0..i].clone()
+    f.buf = f.buf[i + GL_MSG.len()..f.buf.len()].clone()
+    let recip = glimmer_recipient(hdr)
+    f.gl_recip = recip.clone()
+    f.gl_state = if recip == "self" {
+        GlimmerState.SelfBody
+    } else if recip == "user" || recip == "commentary" {
+        GlimmerState.UserBody
+    } else {
+        GlimmerState.ToolBody
+    }
+    true
+}
+
+priv fn Filter.glimmer_body(mut f: Filter, mut out: Vec<Ev>, eof: bool, is_self: bool) -> bool {
+    let eom = f.buf.find(GL_EOM) ?? std.u64.MAX
+    let st = f.buf.find(GL_START) ?? std.u64.MAX
+    let hit = std.num.min(eom, st)
+    if hit != std.u64.MAX {
+        let chunk = f.buf[0..hit].clone()
+        if is_self { push_reasoning(mut out, chunk) } else { push_text(mut out, chunk) }
+        let skip = if hit == eom { GL_EOM.len() } else { GL_START.len() }
+        f.buf = f.buf[hit + skip..f.buf.len()].clone()
+        f.gl_state = GlimmerState.Header
+        return true
+    }
+    if eof {
+        let rest = std.mem.take(mut f.buf)
+        if is_self { push_reasoning(mut out, rest) } else { push_text(mut out, rest) }
+        return false
+    }
+    let keep = std.num.max(partial(f.buf, GL_EOM), partial(f.buf, GL_START))
+    let cut = f.buf.len() - keep
+    if cut > 0 {
+        let chunk = f.buf[0..cut].clone()
+        f.buf = f.buf[cut..f.buf.len()].clone()
+        if is_self { push_reasoning(mut out, chunk) } else { push_text(mut out, chunk) }
+    }
+    false
+}
+
+priv fn Filter.glimmer_tool_body(mut f: Filter, mut out: Vec<Ev>, eof: bool) -> bool {
+    let eom = f.buf.find(GL_EOM) ?? std.u64.MAX
+    let st = f.buf.find(GL_START) ?? std.u64.MAX
+    let hit = std.num.min(eom, st)
+    if hit != std.u64.MAX {
+        let body = f.buf[0..hit].clone()
+        let skip = if hit == eom { GL_EOM.len() } else { GL_START.len() }
+        f.buf = f.buf[hit + skip..f.buf.len()].clone()
+        f.emit_glimmer_tool(body, mut out)
+        f.gl_state = GlimmerState.Header
+        return true
+    }
+    if eof {
+        let body = std.mem.take(mut f.buf)
+        f.emit_glimmer_tool(body, mut out)
+    }
+    false
+}
+
 priv fn Filter.glimmer(mut f: Filter, mut out: Vec<Ev>, eof: bool) {
     while true {
-        match f.gl_state {
-            .Header => {
-                let i = f.buf.find(GL_MSG) ?? std.u64.MAX
-                if i == std.u64.MAX {
-                    if eof && !f.buf.trim().is_empty() {
-                        // Model did not emit a recipient header; treat as plain text.
-                        let rest = std.mem.take(mut f.buf)
-                        push_text(mut out, rest)
-                    }
-                    return
-                }
-                let hdr = f.buf[0..i].clone()
-                f.buf = f.buf[i + GL_MSG.len()..f.buf.len()].clone()
-                let recip = glimmer_recipient(hdr)
-                f.gl_recip = recip.clone()
-                if recip == "self" {
-                    f.gl_state = GlimmerState.SelfBody
-                } else if recip == "user" || recip == "commentary" {
-                    f.gl_state = GlimmerState.UserBody
-                } else {
-                    f.gl_state = GlimmerState.ToolBody
-                }
-            }
-            .SelfBody | .UserBody => {
-                let is_self = f.gl_state == GlimmerState.SelfBody
-                let eom = f.buf.find(GL_EOM) ?? std.u64.MAX
-                let st = f.buf.find(GL_START) ?? std.u64.MAX
-                let hit = std.num.min(eom, st)
-                if hit != std.u64.MAX {
-                    let chunk = f.buf[0..hit].clone()
-                    if is_self { push_reasoning(mut out, chunk) } else { push_text(mut out, chunk) }
-                    let skip = if hit == eom { GL_EOM.len() } else { GL_START.len() }
-                    f.buf = f.buf[hit + skip..f.buf.len()].clone()
-                    f.gl_state = GlimmerState.Header
-                    continue
-                }
-                if eof {
-                    let rest = std.mem.take(mut f.buf)
-                    if is_self { push_reasoning(mut out, rest) } else { push_text(mut out, rest) }
-                    return
-                }
-                let keep = std.num.max(partial(f.buf, GL_EOM), partial(f.buf, GL_START))
-                let cut = f.buf.len() - keep
-                if cut > 0 {
-                    let chunk = f.buf[0..cut].clone()
-                    f.buf = f.buf[cut..f.buf.len()].clone()
-                    if is_self { push_reasoning(mut out, chunk) } else { push_text(mut out, chunk) }
-                }
-                return
-            }
-            .ToolBody => {
-                let eom = f.buf.find(GL_EOM) ?? std.u64.MAX
-                let st = f.buf.find(GL_START) ?? std.u64.MAX
-                let hit = std.num.min(eom, st)
-                if hit != std.u64.MAX {
-                    let body = f.buf[0..hit].clone()
-                    let skip = if hit == eom { GL_EOM.len() } else { GL_START.len() }
-                    f.buf = f.buf[hit + skip..f.buf.len()].clone()
-                    let calls = parse_atem_calls(body, f.gl_recip)
-                    if !calls.is_empty() {
-                        f.calls += calls.len()
-                        for c in move calls { out.push(move c) }
-                    } else if !body.trim().is_empty() {
-                        push_text(mut out, body)
-                    }
-                    f.gl_state = GlimmerState.Header
-                    continue
-                }
-                if eof {
-                    let body = std.mem.take(mut f.buf)
-                    let calls = parse_atem_calls(body, f.gl_recip)
-                    if !calls.is_empty() {
-                        f.calls += calls.len()
-                        for c in move calls { out.push(move c) }
-                    } else if !body.trim().is_empty() {
-                        push_text(mut out, body)
-                    }
-                }
-                return
-            }
+        let more = match f.gl_state {
+            .Header => f.glimmer_header(mut out, eof)
+            .SelfBody => f.glimmer_body(mut out, eof, true)
+            .UserBody => f.glimmer_body(mut out, eof, false)
+            .ToolBody => f.glimmer_tool_body(mut out, eof)
         }
+        if !more { return }
     }
 }
 

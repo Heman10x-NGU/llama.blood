@@ -51,6 +51,43 @@ pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused
     }
 }
 
+priv fn openai_tool_name(m: std.json.Value, call_names: Map<str, str>) -> str {
+    if field(m, "name") is .Some(nv) {
+        let s = nv.as_str() ?? ""
+        if !s.is_empty() { return s }
+    }
+    if field(m, "tool_call_id") is .Some(cid) {
+        if cid.as_str() is .Some(id_s) { return call_names.lookup(id_s) ?? id_s }
+    }
+    ""
+}
+
+priv fn openai_tool_calls(m: std.json.Value, mut call_names: Map<str, str>) -> Vec<bcpp.ChatCall> fails { Refused } {
+    let calls: Vec<bcpp.ChatCall> = []
+    let .Some(list) = field(m, "tool_calls") else { return calls }
+    if !list.is_array() { fail bad("tool_calls must be a list") }
+    for i in 0u64..list.len() {
+        let .Some(t) = list.at_view(i) else { break }
+        let .Some(f) = field(t, "function") else { fail bad("tool_calls must hold function calls") }
+        let cname = need_str(f, "name")?
+        if field(t, "id") is .Some(cid) {
+            if cid.as_str() is .Some(id_s) { call_names.insert(id_s, cname.clone()) }
+        }
+        let raw = need_str(f, "arguments")?
+        let args = std.json.Value.parse(if raw.trim().is_empty() { "{}" } else { raw }) catch {
+            std.json.Bad { .. } => fail bad("tool call arguments must be JSON text")
+        }
+        calls.push(bcpp.ChatCall { name: cname, args: json_text(args, 0) })
+    }
+    calls
+}
+
+priv fn openai_reasoning_field(m: std.json.Value) -> str {
+    if field(m, "reasoning_content") is .Some(rc) { return rc.as_str() ?? "" }
+    if field(m, "reasoning") is .Some(rc) { return rc.as_str() ?? "" }
+    ""
+}
+
 priv fn openai_message(h: Host, m: std.json.Value, mut call_names: Map<str, str>) -> bcpp.ChatMsg fails { Refused } {
     let role = need_str(m, "role")?
     let text: str = ""
@@ -58,43 +95,12 @@ priv fn openai_message(h: Host, m: std.json.Value, mut call_names: Map<str, str>
     match role {
         "system" | "developer" => bcpp.ChatMsg { role: bcpp.ChatRole.System, text: text }
         "user" => bcpp.ChatMsg { role: bcpp.ChatRole.User, text: text }
-        "tool" => {
-            let tname: str = ""
-            if field(m, "name") is .Some(nv) { tname = nv.as_str() ?? "" }
-            if tname.is_empty() {
-                if field(m, "tool_call_id") is .Some(cid) {
-                    if cid.as_str() is .Some(id_s) {
-                        tname = call_names.lookup(id_s) ?? id_s
-                    }
-                }
-            }
-            bcpp.ChatMsg { role: bcpp.ChatRole.Tool, text: text, tool_name: tname }
-        }
-        "assistant" => {
-            let reasoning: str = ""
-            if field(m, "reasoning_content") is .Some(rc) {
-                reasoning = rc.as_str() ?? ""
-            } else if field(m, "reasoning") is .Some(rc) {
-                reasoning = rc.as_str() ?? ""
-            }
-            let calls: Vec<bcpp.ChatCall> = []
-            if field(m, "tool_calls") is .Some(list) {
-                if !list.is_array() { fail bad("tool_calls must be a list") }
-                for i in 0u64..list.len() {
-                    let .Some(t) = list.at_view(i) else { break }
-                    let .Some(f) = field(t, "function") else { fail bad("tool_calls must hold function calls") }
-                    let cname = need_str(f, "name")?
-                    if field(t, "id") is .Some(cid) {
-                        if cid.as_str() is .Some(id_s) { call_names.insert(id_s, cname.clone()) }
-                    }
-                    let raw = need_str(f, "arguments")?
-                    let args = std.json.Value.parse(if raw.trim().is_empty() { "{}" } else { raw }) catch {
-                        std.json.Bad { .. } => fail bad("tool call arguments must be JSON text")
-                    }
-                    calls.push(bcpp.ChatCall { name: cname, args: json_text(args, 0) })
-                }
-            }
-            bcpp.ChatMsg { role: bcpp.ChatRole.Assistant, text: old_reply(h.style, text), calls: calls, reasoning: reasoning }
+        "tool" => bcpp.ChatMsg { role: bcpp.ChatRole.Tool, text: text, tool_name: openai_tool_name(m, call_names) }
+        "assistant" => bcpp.ChatMsg {
+            role: bcpp.ChatRole.Assistant,
+            text: old_reply(h.style, text),
+            calls: openai_tool_calls(m, mut call_names)?,
+            reasoning: openai_reasoning_field(m),
         }
         _ => fail bad("unknown message role $role")
     }

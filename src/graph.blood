@@ -106,6 +106,22 @@ priv fn bytes_f32(b: [u8]) -> Vec<f32> {
     out
 }
 
+/// Computes `inv_freq[i] = base^(-2i/D) / rope_freqs[i]` in f64 and uploads it to a GPU buffer.
+pub fn build_inv_freq(g: Gpu, head_dim: u32, rope_base: f32, rf: [u8], scaled: bool) -> Buf needs { GpuSys } fails { GpuError } {
+    let half = head_dim.to_u64() / 2
+    let inv: Vec<u8> = []
+    let ln_base = std.f64.ln(rope_base.to_f64())
+    for i in 0u64..half {
+        let step = (2 * i).to_f64() / head_dim.to_f64()
+        let f = if scaled { std.f32.from_bits(std.bytes.load_u32_le(rf, i * 4)).to_f64() } else { 1.0 }
+        let val = std.f64.exp(-step * ln_base) / f
+        inv.push_u32_le(val.to_f32().to_bits())
+    }
+    let buf = g.buffer(half * 4)?
+    buf.write(0, inv)?
+    buf
+}
+
 pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: u32) -> Graph needs { GpuSys } fails { GpuError } {
     let c = m.config
     if max_agents == 0 || max_agents > 16 { fail GpuError { message: "max_agents must be 1 to 16, got $max_agents" } }
@@ -119,22 +135,11 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
     let mm_r16 = if rows == 16 { p.mm } else { MatmulPipes.open(g, Shape { rows: 16, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK })? }
     let mm_pre = MatmulPrePipes.open(g, s)?
 
-    // inv_freq[i] = base^(-2i/D) / rope_freqs[i], in f64 like tests/ref_numpy.py. Without
-    // rope_freqs the divisor is 1; the loader refuses a scaled model that lacks them.
     let half = c.head_dim.to_u64() / 2
     let rf: Vec<u8> = Vec.filled(half * 4, 0u8)
     let scaled = m.weights.rope_freqs.n_in != 0
     if scaled { m.buf.read(m.weights.rope_freqs.off, mut rf)? }
-    let inv: Vec<u8> = []
-    let ln_base = std.f64.ln(c.rope_base.to_f64())
-    for i in 0u64..half {
-        let step = (2 * i).to_f64() / c.head_dim.to_f64()
-        let f = if scaled { std.f32.from_bits(std.bytes.load_u32_le(rf, i * 4)).to_f64() } else { 1.0 }
-        let val = std.f64.exp(-step * ln_base) / f
-        inv.push_u32_le(val.to_f32().to_bits())
-    }
-    let inv_freq = g.buffer(half * 4)?
-    inv_freq.write(0, inv)?
+    let inv_freq = build_inv_freq(g, c.head_dim, c.rope_base, rf, scaled)?
 
     let l = c.layers.to_u64()
     let gd = c.kv_heads.to_u64() * c.head_dim.to_u64()
@@ -501,6 +506,14 @@ pub fn Graph.verify_step(mut gr: Graph, tokens: [u32]) -> Vec<u32> needs { GpuSy
     [std.bytes.load_u32_le(gr.io, i.to_u64() * 4) for i in 0u32..n]
 }
 
+priv fn ngram_match_at(history: [u32], i: u64, suffix_start: u64, ng: u64) -> bool {
+    for k in 0u64..ng {
+        if history[i + k] != history[suffix_start + k] { break false }
+    } else {
+        true
+    }
+}
+
 /// Finds the most recent longest suffix match (n=4 or 3) in `history` and drafts up to `max_draft`
 /// following tokens for lossless self-speculative decoding.
 pub fn ngram_draft(history: [u32], max_draft: u64) -> Vec<u32> {
@@ -514,17 +527,9 @@ pub fn ngram_draft(history: [u32], max_draft: u64) -> Vec<u32> {
         let window_start = if search_end > 8192 { search_end - 8192 } else { 0u64 }
         let i = search_end
         while true {
-            let ok = true
-            for k in 0u64..ng {
-                if history[i + k] != history[suffix_start + k] {
-                    ok = false
-                    break
-                }
-            }
-            if ok {
+            if ngram_match_at(history, i, suffix_start, ng) {
                 let src = i + ng
-                let avail = len - src
-                let take = std.num.min(max_draft, avail)
+                let take = std.num.min(max_draft, len - src)
                 for k in 0u64..take { out.push(history[src + k]) }
                 return out
             }

@@ -383,6 +383,12 @@ priv fn split_end(s: [u32], i: u64, max_digits: u64) -> u64 {
         while j < n && is_nl(s[j]) { j += 1 }
         return j
     }
+    trailing_space_end(s, i, j)
+}
+
+priv fn trailing_space_end(s: [u32], i: u64, start_j: u64) -> u64 {
+    let n = s.len()
+    let j = start_j
     while j < n && is_space(s[j]) { j += 1 }
     let k = j
     while k > i {
@@ -392,31 +398,25 @@ priv fn split_end(s: [u32], i: u64, max_digits: u64) -> u64 {
     if j < n && j - i > 1 { j - 1 } else { j }
 }
 
+priv fn o200k_word_span(s: [u32], start: u64) -> u64 {
+    let n = s.len()
+    let k = start
+    while k < n && is_o200k_upper(s[k]) { k += 1 }
+    if k < n && is_o200k_lower(s[k]) {
+        while k < n && is_o200k_lower(s[k]) { k += 1 }
+        return k
+    }
+    if k > start { return k }
+    0
+}
+
 /// o200k word match at `start` (without optional prefix): `upper* lower+ | upper+ lower*`, then optional contraction.
 /// Returns 0 if neither branch matches at `start`.
 priv fn o200k_word_end(s: [u32], start: u64) -> u64 {
     let n = s.len()
     if start >= n { return 0 }
-    // Branch 1: upper* lower+
-    let k = start
-    while k < n && is_o200k_upper(s[k]) { k += 1 }
-    let matched = false
-    if k < n && is_o200k_lower(s[k]) {
-        while k < n && is_o200k_lower(s[k]) { k += 1 }
-        matched = true
-    } else if k > start && is_o200k_lower(s[k - 1]) {
-        matched = true
-    }
-    if !matched {
-        // Branch 2: upper+ lower*
-        if is_o200k_upper(s[start]) {
-            k = start
-            while k < n && is_o200k_upper(s[k]) { k += 1 }
-            while k < n && is_o200k_lower(s[k]) { k += 1 }
-            matched = true
-        }
-    }
-    if !matched { return 0 }
+    let k = o200k_word_span(s, start)
+    if k == 0 { return 0 }
     if k < n && s[k] == '\'' {
         let cs = contraction(s, k)
         if cs > 0 { k += 1 + cs }
@@ -424,12 +424,19 @@ priv fn o200k_word_end(s: [u32], start: u64) -> u64 {
     k
 }
 
+priv fn o200k_other_end(s: [u32], start_j: u64) -> u64 {
+    let n = s.len()
+    let j = start_j
+    while j < n && is_other(s[j]) { j += 1 }
+    while j < n && (is_nl(s[j]) || s[j] == '/') { j += 1 }
+    j
+}
+
 /// End of the pre-token at `i` for o200k / inkling2.
 priv fn split_end_o200k(s: [u32], i: u64) -> u64 {
     let n = s.len()
     let c = s[i]
-    let has_prefix = !is_nl(c) && !is_unicode_letter(c) && !is_unicode_number(c)
-    if has_prefix {
+    if !is_nl(c) && !is_unicode_letter(c) && !is_unicode_number(c) {
         let end = o200k_word_end(s, i + 1)
         if end > 0 { return end }
     }
@@ -441,18 +448,8 @@ priv fn split_end_o200k(s: [u32], i: u64) -> u64 {
         return k
     }
     let j = if c == ' ' { i + 1 } else { i }
-    if j < n && is_other(s[j]) {
-        while j < n && is_other(s[j]) { j += 1 }
-        while j < n && (is_nl(s[j]) || s[j] == '/') { j += 1 }
-        return j
-    }
-    while j < n && is_space(s[j]) { j += 1 }
-    let k = j
-    while k > i {
-        if is_nl(s[k - 1]) { return k }
-        k -= 1
-    }
-    if j < n && j - i > 1 { j - 1 } else { j }
+    if j < n && is_other(s[j]) { return o200k_other_end(s, j) }
+    trailing_space_end(s, i, j)
 }
 
 /// Splits plain text bytes `b[from..to]` (valid UTF-8, no special tokens) and BPE-encodes each piece.

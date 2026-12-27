@@ -14,9 +14,7 @@ pub fn AttnPipes.open(g: Gpu, s: Shape) -> AttnPipes needs { GpuSys } fails { Gp
     AttnPipes { prefix: g.pipeline(name, s.consts())?, merge: g.pipeline("attn_merge", s.consts())? }
 }
 
-pub fn AttnPipes.enc_prefix(p: AttnPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, part_o: At, part_ms: At) needs { GpuSys } fails { GpuError } {
-    // An empty prefix has no parts to compute.
-    if a.n_prefix_parts == 0 { return }
+priv fn AttnPipes.enc_prefix_common(p: AttnPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, part_o: At, part_ms: At) needs { GpuSys } fails { GpuError } {
     e.pipe(p.prefix)?
     e.buf(0, q.buf, q.off)?
     e.buf(1, k.buf, k.off)?
@@ -24,19 +22,19 @@ pub fn AttnPipes.enc_prefix(p: AttnPipes, e: Enc, s: Shape, a: AttnParams, q: At
     e.buf(3, part_o.buf, part_o.off)?
     e.buf(4, part_ms.buf, part_ms.off)?
     e.params(5, a.words())?
+}
+
+pub fn AttnPipes.enc_prefix(p: AttnPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, part_o: At, part_ms: At) needs { GpuSys } fails { GpuError } {
+    // An empty prefix has no parts to compute.
+    if a.n_prefix_parts == 0 { return }
+    p.enc_prefix_common(e, s, a, q, k, v, part_o, part_ms)?
     let gx = if s.rows == 16 { 2u32 } else { 1u32 }
     e.dispatch([gx, s.kv_heads, a.n_prefix_parts], [s.head_dim, 1u32, 1u32])?
 }
 
 pub fn AttnPipes.enc_prefix_swa(p: AttnPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, part_o: At, part_ms: At, pos: At) needs { GpuSys } fails { GpuError } {
     if a.n_prefix_parts == 0 { return }
-    e.pipe(p.prefix)?
-    e.buf(0, q.buf, q.off)?
-    e.buf(1, k.buf, k.off)?
-    e.buf(2, v.buf, v.off)?
-    e.buf(3, part_o.buf, part_o.off)?
-    e.buf(4, part_ms.buf, part_ms.off)?
-    e.params(5, a.words())?
+    p.enc_prefix_common(e, s, a, q, k, v, part_o, part_ms)?
     e.buf(6, pos.buf, pos.off)?
     let gx = if s.rows == 16 { 2u32 } else { 1u32 }
     e.dispatch([gx, s.kv_heads, a.n_prefix_parts], [s.head_dim, 1u32, 1u32])?

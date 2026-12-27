@@ -109,7 +109,7 @@ pub fn Engine.open_ex(path: str, alias: str, ctx: u32, tail: u32, agents: u32, t
     let trained = m.config.context_length
     let most = if trained > 0 { std.num.min(ctx, trained) } else { ctx }
     let gr = bcpp.Graph.open(g, m, most, tail, agents)?
-    gr.set_eog(tok.eog.clone())?
+    gr.set_eog(tok.eog)?
     gr.open_row_sizes()?
     let widest: u64 = 1
     for t in tok.vocab { widest = std.num.max(widest, t.len()) }
