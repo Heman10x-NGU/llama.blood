@@ -290,7 +290,25 @@ priv fn pair_rank(tok: Tokenizer, word: [u8], ends: [u64], k: u64, mut key: Vec<
     rank_of(tok, key)
 }
 
+/// The rank of part k and the part after it (next[k]) joined. key is scratch space.
+priv fn pair_rank_linked(tok: Tokenizer, word: [u8], ends: [u64], prev: [u64], next: [u64], k: u64, mut key: Vec<u8>) -> u32 {
+    let st = if prev[k] == k { 0u64 } else { ends[prev[k]] }
+    key.clear()
+    for i in st..ends[next[k]] { key.push(word[i]) }
+    rank_of(tok, key)
+}
+
+/// One candidate merge: the pair that starts at part `at`, with merge rank `rank`.
+@derive(Copy, Eq, Ord)
+priv struct Merge {
+    rank: u32
+    at: u64
+}
+
 /// BPE on one pre-token: merge the adjacent pair with the lowest ID until none merges.
+/// Candidate pairs sit in a min-heap ordered by (rank, position), so the leftmost pair wins ties,
+/// as in the earlier scan. Merged-away parts stay in place and are skipped through `next`/`prev`;
+/// heap entries that no longer match the current pair rank are dropped when popped.
 priv fn bpe(tok: Tokenizer, word: [u8], mut out: Vec<u32>) {
     let key: Vec<u8> = []
     for b in word { key.push(b) }
@@ -299,32 +317,68 @@ priv fn bpe(tok: Tokenizer, word: [u8], mut out: Vec<u32>) {
         out.push(whole)
         return
     }
-    // ends[k] is where part k stops; part k starts at ends[k - 1] (or 0).
+    let n = word.len()
+    // ends[k] is where part k stops; part k starts at ends[prev[k]] (or 0).
+    // prev[k] == k marks the first part; next[k] == n marks the last part.
     let ends: Vec<u64> = []
-    for i in 1u64..=word.len() { ends.push(i) }
-    // ranks[k] is the rank of parts k and k + 1 joined. A merge changes at most two of them.
+    let prev: Vec<u64> = []
+    let next: Vec<u64> = []
     let ranks: Vec<u32> = []
-    for k in 0u64..ends.len() - 1 { ranks.push(pair_rank(tok, word, ends, k, mut key)) }
-    while ends.len() > 1 {
-        let best = NO_RANK
-        let at: u64 = 0
-        for k in 0u64..ranks.len() {
-            if ranks[k] < best {
-                best = ranks[k]
-                at = k
-            }
-        }
-        if best == NO_RANK { break }
-        let _ = try ends.remove(at)
-        let _ = try ranks.remove(at)
-        if at < ranks.len() { ranks[at] = pair_rank(tok, word, ends, at, mut key) }
-        if at > 0 { ranks[at - 1] = pair_rank(tok, word, ends, at - 1, mut key) }
+    let alive: Vec<bool> = []
+    for i in 0u64..n {
+        ends.push(i + 1)
+        prev.push(if i == 0 { 0u64 } else { i - 1 })
+        next.push(i + 1)
+        ranks.push(NO_RANK)
+        alive.push(true)
     }
-    for k in 0u64..ends.len() {
-        let st = if k == 0 { 0u64 } else { ends[k - 1] }
+    let heap: std.BinaryHeap<std.Reverse<Merge>> = std.BinaryHeap.new()
+    for k in 0u64..n - 1 {
+        let r = pair_rank_linked(tok, word, ends, prev, next, k, mut key)
+        ranks[k] = r
+        if r != NO_RANK { std.BinaryHeap.push(mut heap, std.Reverse.new(Merge { rank: r, at: k })) }
+    }
+    loop {
+        match std.BinaryHeap.pop(mut heap) {
+            .None => { break },
+            .Some(w) => {
+                let m = w.value
+                let at = m.at
+                let nx = next[at]
+                // Stale if this part has no right neighbour or its pair changed since it was pushed.
+                // Also stale if this part was merged into its left neighbour earlier.
+                if alive[at] && nx < n && ranks[at] == m.rank {
+                    // Merge part `at` with part `nx`: `nx` disappears into `at`.
+                    ends[at] = ends[nx]
+                    let nn = next[nx]
+                    alive[nx] = false
+                    next[at] = nn
+                    if nn < n { prev[nn] = at }
+                    if nn < n {
+                        let r = pair_rank_linked(tok, word, ends, prev, next, at, mut key)
+                        ranks[at] = r
+                        if r != NO_RANK { std.BinaryHeap.push(mut heap, std.Reverse.new(Merge { rank: r, at: at })) }
+                    } else {
+                        ranks[at] = NO_RANK
+                    }
+                    let pv = prev[at]
+                    if pv != at {
+                        let r = pair_rank_linked(tok, word, ends, prev, next, pv, mut key)
+                        ranks[pv] = r
+                        if r != NO_RANK { std.BinaryHeap.push(mut heap, std.Reverse.new(Merge { rank: r, at: pv })) }
+                    }
+                }
+            },
+        }
+    }
+    let k = 0u64
+    loop {
+        let st = if prev[k] == k { 0u64 } else { ends[prev[k]] }
         key.clear()
         for i in st..ends[k] { key.push(word[i]) }
         out.push(rank_of(tok, key))
+        if next[k] >= n { break }
+        k = next[k]
     }
 }
 
