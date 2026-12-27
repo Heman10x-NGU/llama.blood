@@ -7,13 +7,16 @@ priv const MAX_BODY: u64 = 16_777_216
 
 priv struct Flags {
     model: str
+    alias: str
     port: u16
     ctx: u32
     tail: u32
     agents: u32
     template: str
+    reasoning_effort: str
     no_think: bool
     origins: Vec<str>
+    hosts: Vec<str>
     kv_dir: str
     kv_gb: u32
 }
@@ -26,7 +29,7 @@ priv fn number(flag: str, v: str, lo: u32, hi: u32) -> u32 fails { bcpp.GpuError
 
 priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
     if args.len() == 0 || args[0].starts_with("-") { fail bcpp.GpuError { message: USAGE } }
-    let f = Flags { model: args[0].clone(), port: 8080, ctx: 8192, tail: 1024, agents: 16, template: "", no_think: false, origins: [], kv_dir: "", kv_gb: 20 }
+    let f = Flags { model: args[0].clone(), alias: "", port: 8080, ctx: 8192, tail: 1024, agents: 16, template: "", reasoning_effort: "high", no_think: false, origins: [], hosts: [], kv_dir: "", kv_gb: 20 }
     let i: u64 = 1
     while i < args.len() {
         let a = args[i].clone()
@@ -39,12 +42,15 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
         let v = args[i].clone()
         i += 1
         match a {
+            "--alias" => f.alias = v
             "--port" => f.port = number(a, v, 0, 65535)?.to_u16()
             "--ctx" => f.ctx = number(a, v, 16, 1_048_576)?
             "--tail" => f.tail = number(a, v, 64, 1_048_576)?
             "--agents" => f.agents = number(a, v, 1, 16)?
             "--chat-template" => f.template = v
+            "--reasoning-effort" => f.reasoning_effort = v
             "--allow-origin" => f.origins.push(v)
+            "--allow-host" => f.hosts.push(v)
             "--kv-cache-dir" => f.kv_dir = v
             "--kv-cache-size" => f.kv_gb = number(a, v, 1, 1_000_000)?
             _ => fail bcpp.GpuError { message: USAGE }
@@ -80,6 +86,10 @@ priv fn open_kv(g: bcpp.Gpu, m: bcpp.Model, dir: str, limit: u64, reserve: u64) 
 }
 
 pub fn Engine.open(path: str, ctx: u32, tail: u32, agents: u32, template: str, no_think: bool, kv_dir: str, kv_limit: u64, kv_reserve: u64) -> Engine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    Engine.open_ex(path, "", ctx, tail, agents, template, "high", no_think, kv_dir, kv_limit, kv_reserve)?
+}
+
+pub fn Engine.open_ex(path: str, alias: str, ctx: u32, tail: u32, agents: u32, template: str, reasoning_effort: str, no_think: bool, kv_dir: str, kv_limit: u64, kv_reserve: u64) -> Engine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
     let g = bcpp.Gpu.open()?
     let m = bcpp.Model.open(g, path)?
     let tok = bcpp.Tokenizer.from_head(m.head)?
@@ -88,13 +98,15 @@ pub fn Engine.open(path: str, ctx: u32, tail: u32, agents: u32, template: str, n
     let trained = m.config.context_length
     let most = if trained > 0 { std.num.min(ctx, trained) } else { ctx }
     let gr = bcpp.Graph.open(g, m, most, tail, agents)?
+    gr.set_eog(tok.eog.clone())?
     gr.open_row_sizes()?
     let widest: u64 = 1
     for t in tok.vocab { widest = std.num.max(widest, t.len()) }
     let kv = if kv_dir.is_empty() { KvStore.off() } else { open_kv(g, m, kv_dir, kv_limit, kv_reserve)? }
     if kv.on() && gr.kv_bytes(KV_BLOCK) != kv.shape.payload() { fail bcpp.GpuError { message: "kv cache: block size does not match the graph" } }
+    let mname = if alias.is_empty() { model_name(path) } else { alias.clone() }
     Engine {
-        host: Host { tok: move tok, style: style, model: model_name(path), no_think: no_think, ctx: most, widest: widest },
+        host: Host { tok: move tok, style: style, model: mname, no_think: no_think, reasoning_effort: reasoning_effort.clone(), ctx: most, widest: widest },
         gens: [], shared: [], gr: move gr, slots: Vec.filled(agents.to_u64(), 0u64), tail: tail, trained: trained, steps: 1, boot: std.perf.now_ns(),
         kv: move kv, kv_keys: [], kv_saved: 0, kv_probed: false,
     }
@@ -104,7 +116,7 @@ priv fn serve(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuErro
     // Free disk space a save leaves, in GB. Only tests change it.
     let reserve_gb = std.num.parse_u64(std.sys.Env.var("LLAMA_BLOOD_KV_RESERVE_GB") ?? "10") ?? 10
     let reserve = if reserve_gb > 1_000_000_000 { std.u64.MAX } else { reserve_gb * 1_000_000_000 }
-    let en = Engine.open(f.model, f.ctx, f.tail, f.agents, f.template, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve)?
+    let en = Engine.open_ex(f.model, f.alias, f.ctx, f.tail, f.agents, f.template, f.reasoning_effort, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve)?
     let about = "${en.host.model}, context ${en.host.ctx}, ${f.agents} requests at once"
     let state = std.sync.Shared.new_mutex<Engine>(move en)
     defer std.sync.Shared.release_mutex<Engine>(move state)
@@ -112,7 +124,7 @@ priv fn serve(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuErro
     defer { stop.close() ?? () }
     let (srv, h) = http.BoundServer.bind(http.ServerConfig { port: f.port, config: http.Config { max_body: MAX_BODY }, drain_ms: 2000 })?
     defer h.release()
-    let access = Access { port: h.port(), origins: f.origins.clone() }
+    let access = Access { port: h.port(), origins: f.origins.clone(), hosts: f.hosts.clone() }
     std.sys.Stdio.eprintln("llama-blood-server: $about\nlistening on http://127.0.0.1:${access.port}")
     provide { Server(state, access, h), http.WorkerLane.None, http.PipeLane.None, http.SseHub.None, http.Ticker.None } {
         http.BoundServer.run_on_signals(move srv, stop)?

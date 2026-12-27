@@ -1,0 +1,21 @@
+#version 450
+#include "common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t gate;
+    uint64_t up;
+    uint64_t out_buf;
+    uint n;
+    uint n_rows;
+    uint row_bytes;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= (pc.n >> 2)) return;
+    vec4 g = Vec4Buf(pc.gate).d[i];
+    vec4 u = Vec4Buf(pc.up).d[i];
+    Vec4BufRW(pc.out_buf).d[i] = (g / (vec4(1.0) + exp(-g))) * u;
+}

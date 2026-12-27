@@ -3,7 +3,11 @@
 namespace bcpp
 
 /// Prompt tokens per prefill command buffer, the most `mul_mm_pre` takes.
-pub const PREFILL_CHUNK: u32 = 512
+pub const PREFILL_CHUNK: u32 = 128
+
+/// Layers submitted per Vulkan prefill command buffer, keeping each submission well under
+/// Linux GPU hangcheck timeouts even on 30B+ models.
+priv const PREFILL_LAYER_STEP: u64 = 4
 
 /// Engine state for one model. `max_prefix` is the shared KV capacity P, `max_tail` the
 /// private tail capacity T, `max_agents` the agent count A (PLAN.md 4.3).
@@ -217,12 +221,16 @@ priv fn read_f32(b: Buf, off: u64, count: u64) -> Vec<f32> needs { GpuSys } fail
 }
 
 /// Feed-forward half of layer `li` for `n` rows: fused residual add + ffn_norm, gate/up,
-/// swiglu, down, then either fused residual add + next norm (when `next_norm_off != 0`) or plain
-/// residual add. `pre` picks the prefill matrix kernel.
+/// swiglu, down, optional post_ffw_norm, then either fused residual add + next norm
+/// (when `next_norm_off != 0`) or plain residual add. `pre` picks the prefill matrix kernel.
 priv fn Graph.enc_ffn(gr: Graph, e: Enc, li: u64, n: u32, pre: bool, next_norm_off: u64) needs { GpuSys } fails { GpuError } {
     let c = gr.config
     let ly = gr.layers[li]
     let ne = n * c.n_embd
+    if ly.attn_post_norm.n_in != 0 {
+        gr.ops.enc_rms_norm(e, at(gr.o, 0), at(gr.w, ly.attn_post_norm.off), at(gr.o, 0), n, c.n_embd, c.post_norm_eps)?
+        e.barrier()?
+    }
     gr.ops.enc_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, ly.ffn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
     e.barrier()?
     gr.mat(e, ly.ffn_gate, gr.xn, gr.gate, n, pre)?
@@ -232,6 +240,10 @@ priv fn Graph.enc_ffn(gr: Graph, e: Enc, li: u64, n: u32, pre: bool, next_norm_o
     e.barrier()?
     gr.mat(e, ly.ffn_down, gr.act, gr.o, n, pre)?
     e.barrier()?
+    if ly.ffn_post_norm.n_in != 0 {
+        gr.ops.enc_rms_norm(e, at(gr.o, 0), at(gr.w, ly.ffn_post_norm.off), at(gr.o, 0), n, c.n_embd, c.post_norm_eps)?
+        e.barrier()?
+    }
     if next_norm_off != 0 {
         gr.ops.enc_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, next_norm_off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
     } else {
@@ -266,6 +278,10 @@ priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u
     if from == 0 {
         gr.ops.enc_embed(e, gr.w, gr.token_embd, at(gr.tokens, 0), at(gr.x, 0), n)?
         e.barrier()?
+        if c.embd_rms_norm {
+            gr.ops.enc_rms_norm_no_weight(e, at(gr.x, 0), at(gr.x, 0), n, c.n_embd, c.norm_eps)?
+            e.barrier()?
+        }
     }
     if from < to {
         gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.layers[from].attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
@@ -274,17 +290,32 @@ priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u
     for li in from..to {
         let ly = gr.layers[li]
         let kv_off = li * layer_bytes
+        let al = a
+        al.swa_window = if ly.is_swa { c.swa_window } else { 0u32 }
         gr.mat(e, ly.attn_q, gr.xn, gr.q, n, true)?
         gr.mat(e, ly.attn_k, gr.xn, gr.k, n, true)?
         gr.mat(e, ly.attn_v, gr.xn, gr.v, n, true)?
         e.barrier()?
         gr.enc_qk_norm(e, ly, n)?
-        gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), at(gr.inv_freq, 0), at(gr.pos, 0), n)?
-        gr.ops.enc_kv_store(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off),
-            at(gr.inv_freq, 0), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_p * c.head_dim)?
+        let q_attn = if ly.has_rope {
+            gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), at(gr.inv_freq, 0), at(gr.pos, 0), n)?
+            gr.ops.enc_kv_store(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off),
+                at(gr.inv_freq, 0), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_p * c.head_dim)?
+            gr.qr
+        } else {
+            gr.ops.enc_kv_store_nope(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off),
+                at(gr.inv_freq, 0), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_p * c.head_dim)?
+            gr.q
+        }
         e.barrier()?
-        gr.tail.enc_prefill(e, s, a, at(gr.qr, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off), at(gr.att, 0), n)?
+        gr.tail.enc_prefill(e, s, al, at(q_attn, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off), at(gr.att, 0), n)?
         e.barrier()?
+        if ly.attn_gate.n_in != 0 {
+            gr.mat(e, ly.attn_gate, gr.xn, gr.q, n, true)?
+            e.barrier()?
+            gr.ops.enc_sigmoid_mul(e, at(gr.att, 0), at(gr.q, 0), at(gr.att, 0), n * c.heads * c.head_dim)?
+            e.barrier()?
+        }
         gr.mat(e, ly.attn_output, gr.att, gr.o, n, true)?
         e.barrier()?
         let next_norm = if li + 1 < to { gr.layers[li + 1].attn_norm.off } else { 0u64 }
@@ -319,15 +350,24 @@ pub fn Graph.prefill(mut gr: Graph, tokens: [u32]) needs { GpuSys } fails { GpuE
     if gr.prefix_len.to_u64() + total > gr.cap_p.to_u64() {
         fail GpuError { message: "prefill of $total tokens overflows the shared cache (${gr.prefix_len} of ${gr.cap_p} used)" }
     }
+    let nl = gr.layers.len()
     let i: u64 = 0
     while i < total {
         let end = if i + PREFILL_CHUNK.to_u64() < total { i + PREFILL_CHUNK.to_u64() } else { total }
         let n = (end - i).to_u32()
         let pos0 = gr.prefix_len
         gr.put_prefill(tokens[i..end], pos0)?
-        let e = gr.g.begin()?
-        gr.enc_prefill(e, n, pos0, 0, gr.layers.len())?
-        gr.finish(e)?
+        let total_ns: u64 = 0
+        let l0: u64 = 0
+        while l0 < nl {
+            let l1 = if l0 + PREFILL_LAYER_STEP < nl { l0 + PREFILL_LAYER_STEP } else { nl }
+            let e = gr.g.begin()?
+            gr.enc_prefill(e, n, pos0, l0, l1)?
+            gr.finish(e)?
+            total_ns += gr.last_gpu_ns
+            l0 = l1
+        }
+        gr.last_gpu_ns = total_ns
         gr.prefix_len += n
         i = end
     }
@@ -484,6 +524,10 @@ priv fn Graph.enc_decode(gr: Graph, e: Enc, from: u64, to: u64, head: bool) need
     if from == 0 {
         gr.ops.enc_embed(e, gr.w, gr.token_embd, at(gr.tokens, 0), at(gr.x, 0), n)?
         e.barrier()?
+        if c.embd_rms_norm {
+            gr.ops.enc_rms_norm_no_weight(e, at(gr.x, 0), at(gr.x, 0), n, c.n_embd, c.norm_eps)?
+            e.barrier()?
+        }
     }
     if from < to {
         gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.layers[from].attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
@@ -493,20 +537,39 @@ priv fn Graph.enc_decode(gr: Graph, e: Enc, from: u64, to: u64, head: bool) need
         let ly = gr.layers[li]
         let sh = li * shared_layer
         let tl = li * tail_layer
+        let al = a
+        al.swa_window = if ly.is_swa { c.swa_window } else { 0u32 }
         gr.mat(e, ly.attn_q, gr.xn, gr.q, n, false)?
         gr.mat(e, ly.attn_k, gr.xn, gr.k, n, false)?
         gr.mat(e, ly.attn_v, gr.xn, gr.v, n, false)?
         e.barrier()?
         gr.enc_qk_norm(e, ly, n)?
-        gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), at(gr.inv_freq, 0), at(gr.pos, 0), n)?
-        gr.ops.enc_kv_store(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.tail_k, tl), at(gr.tail_v, tl),
-            at(gr.inv_freq, 0), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_t * c.head_dim)?
+        let q_attn = if ly.has_rope {
+            gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), at(gr.inv_freq, 0), at(gr.pos, 0), n)?
+            gr.ops.enc_kv_store(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.tail_k, tl), at(gr.tail_v, tl),
+                at(gr.inv_freq, 0), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_t * c.head_dim)?
+            gr.qr
+        } else {
+            gr.ops.enc_kv_store_nope(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.tail_k, tl), at(gr.tail_v, tl),
+                at(gr.inv_freq, 0), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_t * c.head_dim)?
+            gr.q
+        }
         e.barrier()?
-        gr.attn.enc_prefix(e, s, a, at(gr.qr, 0), at(gr.shared_k, sh), at(gr.shared_v, sh), at(gr.part_o, 0), at(gr.part_ms, 0))?
-        gr.tail.enc_tail(e, s, a, at(gr.qr, 0), at(gr.tail_k, tl), at(gr.tail_v, tl), at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.tail_len, 0))?
+        if al.swa_window > 0 {
+            gr.attn.enc_prefix_swa(e, s, al, at(q_attn, 0), at(gr.shared_k, sh), at(gr.shared_v, sh), at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.pos, 0))?
+        } else {
+            gr.attn.enc_prefix(e, s, al, at(q_attn, 0), at(gr.shared_k, sh), at(gr.shared_v, sh), at(gr.part_o, 0), at(gr.part_ms, 0))?
+        }
+        gr.tail.enc_tail(e, s, al, at(q_attn, 0), at(gr.tail_k, tl), at(gr.tail_v, tl), at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.tail_len, 0))?
         e.barrier()?
-        gr.attn.enc_merge(e, s, a, at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.att, 0))?
+        gr.attn.enc_merge(e, s, al, at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.att, 0))?
         e.barrier()?
+        if ly.attn_gate.n_in != 0 {
+            gr.mat(e, ly.attn_gate, gr.xn, gr.q, n, false)?
+            e.barrier()?
+            gr.ops.enc_sigmoid_mul(e, at(gr.att, 0), at(gr.q, 0), at(gr.att, 0), n * c.heads * c.head_dim)?
+            e.barrier()?
+        }
         gr.mat(e, ly.attn_output, gr.att, gr.o, n, false)?
         e.barrier()?
         let next_norm = if li + 1 < to {
@@ -525,6 +588,10 @@ priv fn Graph.enc_decode(gr: Graph, e: Enc, from: u64, to: u64, head: bool) need
         }
         gr.mat(e, gr.output, gr.xn, gr.logits, n, false)?
         e.barrier()?
+        if c.logit_scale != 1.0f32 || c.final_logit_softcapping > 0.0f32 {
+            gr.ops.enc_logit_softcap(e, at(gr.logits, 0), n * c.n_vocab, c.logit_scale, c.final_logit_softcapping)?
+            e.barrier()?
+        }
         gr.ops.enc_argmax(e, at(gr.logits, 0), at(gr.argmax, 0), n, c.n_vocab)?
     }
 }

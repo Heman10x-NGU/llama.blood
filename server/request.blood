@@ -14,6 +14,8 @@ pub struct Host {
     pub style: bcpp.ChatStyle
     pub model: str
     pub no_think: bool
+    /// Default reasoning effort for Glimmer models (`low`, `medium`, `high`, `xhigh`).
+    pub reasoning_effort: str = "high"
     /// Most tokens a prompt may have.
     pub ctx: u32
     /// Longest token in bytes, to refuse a hopeless prompt before it is tokenized.
@@ -146,8 +148,9 @@ pub fn old_reply(style: bcpp.ChatStyle, text: str) -> str {
     text[i + 8..text.len()].trim_start()
 }
 
-/// The tool style of the loaded model, `Off` when there are no tools.
+/// The tool style of the loaded model, `Off` when there are no tools (except Glimmer, which always routes recipients).
 pub fn tool_style(style: bcpp.ChatStyle, n_tools: u64) -> ToolStyle {
+    if style == bcpp.ChatStyle.Glimmer { return ToolStyle.Glimmer }
     if n_tools == 0 { return ToolStyle.Off }
     if style == bcpp.ChatStyle.Llama3 { ToolStyle.Bare } else { ToolStyle.Tagged }
 }
@@ -169,13 +172,17 @@ priv fn longest_run(s: str) -> u64 {
 
 /// Prompt tokens for a conversation. `tools` are OpenAI-style tool objects.
 pub fn build_prompt(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_think: bool) -> Vec<u32> fails { Refused } {
+    build_prompt_ex(h, msgs, tools, no_think, h.reasoning_effort)?
+}
+
+pub fn build_prompt_ex(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_think: bool, effort: str) -> Vec<u32> fails { Refused } {
     if msgs.len() == 0 { fail bad("messages must not be empty") }
     let indent: u64 = if h.style == bcpp.ChatStyle.Llama3 { 4 } else { 0 }
     let texts: Vec<str> = [json_text(t, indent) for t in tools]
     let bytes: u64 = 0
     let run: u64 = 0
     for m in msgs {
-        bytes += m.text.len()
+        bytes += m.text.len() + m.reasoning.len()
         run = std.num.max(run, longest_run(m.text))
         for c in m.calls {
             bytes += c.args.len()
@@ -189,7 +196,7 @@ pub fn build_prompt(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_t
     let least = bytes / h.widest
     if least > h.ctx.to_u64() { fail bad("the prompt has at least $least tokens, more than the context size of ${h.ctx}") }
     if run > MAX_RUN { fail bad("the prompt has $run bytes in a row without a space, more than the limit of $MAX_RUN") }
-    let ids = bcpp.chat_encode_tools(h.tok, h.style, msgs, texts) catch { bcpp.GpuError { message } => fail bad(message) }
+    let ids = bcpp.chat_encode_ex(h.tok, h.style, msgs, texts, effort) catch { bcpp.GpuError { message } => fail bad(message) }
     if no_think && h.style == bcpp.ChatStyle.ChatMl {
         bcpp.chat_no_think(h.tok, h.style, mut ids) catch { bcpp.GpuError { message } => fail bad(message) }
     }

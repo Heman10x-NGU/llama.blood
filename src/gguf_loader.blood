@@ -136,7 +136,10 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let .Some(arch) = gguf.get_str(head, "general.architecture") else {
         fail GpuError { message: "missing GGUF key general.architecture" }
     }
-    if arch != "llama" && arch != "qwen3" { fail GpuError { message: "unsupported architecture $arch, want llama or qwen3" } }
+    if arch != "llama" && arch != "qwen3" && arch != "muse-glimmer" {
+        fail GpuError { message: "unsupported architecture $arch, want llama, qwen3, or muse-glimmer" }
+    }
+    let is_glimmer = arch == "muse-glimmer"
 
     let names: Vec<str> = []
     // Tensor name to its place in `refs`.
@@ -206,21 +209,44 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let output_norm = need_vector(index, refs, "output_norm.weight", n_embd)?
     let output = if index.contains("output.weight") { need_weight(index, refs, "output.weight", n_embd, n_vocab)? } else { token_embd }
 
+    let swa_window = if is_glimmer { gguf.get_u32(head, "$arch.attention.sliding_window") ?? 0 } else { 0u32 }
+    let swa_pattern: Vec<bool> = []
+    if is_glimmer {
+        if gguf.get_array_info(head, "$arch.attention.sliding_window_pattern") is .Some(pat) {
+            if pat.count == n_layers.to_u64() && pat.data_offset + pat.count <= head.len() {
+                for l in 0u64..pat.count { swa_pattern.push(head[pat.data_offset + l] != 0) }
+            }
+        }
+        if swa_pattern.len() != n_layers.to_u64() {
+            // Default 3 SWA + 1 full pattern (load_swa_pattern(ml, 4)).
+            swa_pattern.clear()
+            for l in 0u32..n_layers { swa_pattern.push((l % 4) < 3) }
+        }
+    }
+
     let layers: Vec<Layer> = []
     for l in 0u32..n_layers {
         let p = "blk.$l."
+        let has_qk = arch == "qwen3" || is_glimmer
+        let layer_swa = if is_glimmer { swa_pattern[l.to_u64()] } else { false }
         layers.push(Layer {
             attn_norm: need_vector(index, refs, "${p}attn_norm.weight", n_embd)?,
-            attn_q_norm: if arch == "qwen3" { need_vector(index, refs, "${p}attn_q_norm.weight", head_dim)? } else { none },
-            attn_k_norm: if arch == "qwen3" { need_vector(index, refs, "${p}attn_k_norm.weight", head_dim)? } else { none },
+            attn_q_norm: if has_qk { need_vector(index, refs, "${p}attn_q_norm.weight", head_dim)? } else { none },
+            attn_k_norm: if has_qk { need_vector(index, refs, "${p}attn_k_norm.weight", head_dim)? } else { none },
             attn_q: need_weight(index, refs, "${p}attn_q.weight", n_embd, q_dim)?,
             attn_k: need_weight(index, refs, "${p}attn_k.weight", n_embd, kv_dim)?,
             attn_v: need_weight(index, refs, "${p}attn_v.weight", n_embd, kv_dim)?,
+            attn_gate: if is_glimmer { need_weight(index, refs, "${p}attn_gate.weight", n_embd, q_dim)? } else { none },
             attn_output: need_weight(index, refs, "${p}attn_output.weight", q_dim, n_embd)?,
+            attn_post_norm: if is_glimmer { need_vector(index, refs, "${p}post_attention_norm.weight", n_embd)? } else { none },
             ffn_norm: need_vector(index, refs, "${p}ffn_norm.weight", n_embd)?,
             ffn_gate: need_weight(index, refs, "${p}ffn_gate.weight", n_embd, n_ff)?,
             ffn_up: need_weight(index, refs, "${p}ffn_up.weight", n_embd, n_ff)?,
             ffn_down: need_weight(index, refs, "${p}ffn_down.weight", n_ff, n_embd)?,
+            ffn_post_norm: if is_glimmer { need_vector(index, refs, "${p}post_ffw_norm.weight", n_embd)? } else { none },
+            is_swa: layer_swa,
+            // In Muse Glimmer, rope_pattern == is_swa_impl: global layers are NoPE.
+            has_rope: if is_glimmer { layer_swa } else { true },
         })
     }
 
@@ -243,6 +269,11 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
         norm_eps: need_f32(head, "$arch.attention.layer_norm_rms_epsilon")?,
         data_offset: info.data_offset,
         context_length: gguf.get_u32(head, "$arch.context_length") ?? 0,
+        embd_rms_norm: is_glimmer,
+        post_norm_eps: if is_glimmer { 1.0e-8f32 } else { 0.0f32 },
+        swa_window: swa_window,
+        logit_scale: if is_glimmer { gguf.get_f32(head, "$arch.logit_scale") ?? 1.0f32 } else { 1.0f32 },
+        final_logit_softcapping: if is_glimmer { gguf.get_f32(head, "$arch.final_logit_softcapping") ?? 0.0f32 } else { 0.0f32 },
     }
     Meta {
         config: config,

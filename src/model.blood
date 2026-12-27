@@ -19,6 +19,16 @@ pub struct Config {
     pub data_offset: u64
     /// Most tokens the model was trained for, or 0 when the file does not say.
     pub context_length: u32
+    /// Muse Glimmer: weightless RMS norm right after token embedding lookup.
+    pub embd_rms_norm: bool = false
+    /// Muse Glimmer: eps for post-attention and post-FFN RMS norms (1e-8).
+    pub post_norm_eps: f32 = 0.0f32
+    /// Sliding window size on SWA layers (0 when unused).
+    pub swa_window: u32 = 0
+    /// Final logit multiplier (1.0 when unused).
+    pub logit_scale: f32 = 1.0f32
+    /// Final logit tanh softcap (0.0 when unused).
+    pub final_logit_softcapping: f32 = 0.0f32
 }
 
 /// Fails when `prompt` tokens plus `n` new ones do not fit the model's context. A file without a
@@ -41,11 +51,16 @@ pub struct Layer {
     pub attn_q: TensorRef
     pub attn_k: TensorRef
     pub attn_v: TensorRef
+    pub attn_gate: TensorRef
     pub attn_output: TensorRef
+    pub attn_post_norm: TensorRef
     pub ffn_norm: TensorRef
     pub ffn_gate: TensorRef
     pub ffn_up: TensorRef
     pub ffn_down: TensorRef
+    pub ffn_post_norm: TensorRef
+    pub is_swa: bool
+    pub has_rope: bool
 }
 
 /// `output` is `token_embd` when the file has no `output.weight`. `rope_freqs` is absent (`n_in == 0`)

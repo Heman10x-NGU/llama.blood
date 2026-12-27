@@ -21,15 +21,17 @@ pub struct Tokenizer {
     pub eos: u32
     /// Whether a prompt starts with BOS.
     pub add_bos: bool
-    /// Most digits in one pre-token: 3 for Llama 3, 1 for Qwen.
+    /// Most digits in one pre-token: 3 for Llama 3 / inkling2, 1 for Qwen.
     pub max_digits: u64
+    /// True for o200k / inkling2 pre-tokenization (case-splitting words, trailing contractions).
+    pub o200k: bool = false
     /// End-of-generation tokens: `eos` plus the turn and text end markers the vocabulary has.
     pub eog: Vec<u32>
 }
 
 /// Special tokens that end a turn or the text, in the models we know.
 priv fn eog_names() -> Vec<str> {
-    ["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<end_of_turn>", "<eos>"]
+    ["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|eot|>", "<|im_end|>", "<|endoftext|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<end_of_turn>", "<eos>"]
 }
 
 /// Holds back an incomplete UTF-8 sequence at the end of one token until the next token completes it.
@@ -165,10 +167,11 @@ pub fn Tokenizer.from_head(head: [u8]) -> Tokenizer fails { GpuError } {
     let .Some(pre) = gguf.get_str(head, "tokenizer.ggml.pre") else {
         fail GpuError { message: "missing GGUF key tokenizer.ggml.pre" }
     }
-    let max_digits: u64 = match pre {
-        "llama-bpe" => 3
-        "qwen2" => 1
-        _ => fail GpuError { message: "unsupported pre-tokenizer $pre, want llama-bpe or qwen2" }
+    let (max_digits, o200k): (u64, bool) = match pre {
+        "llama-bpe" => (3u64, false)
+        "qwen2" => (1u64, false)
+        "inkling2" | "gpt-4o" => (3u64, true)
+        _ => fail GpuError { message: "unsupported pre-tokenizer $pre, want llama-bpe, qwen2, or inkling2" }
     }
     let .Some(toks) = gguf.get_array_info(head, "tokenizer.ggml.tokens") else {
         fail GpuError { message: "missing GGUF key tokenizer.ggml.tokens" }
@@ -215,6 +218,7 @@ pub fn Tokenizer.from_head(head: [u8]) -> Tokenizer fails { GpuError } {
         eos: eos,
         add_bos: adds_bos(head),
         max_digits: max_digits,
+        o200k: o200k,
         eog: [],
     }
     let nv = tok.vocab.len()
@@ -388,6 +392,69 @@ priv fn split_end(s: [u32], i: u64, max_digits: u64) -> u64 {
     if j < n && j - i > 1 { j - 1 } else { j }
 }
 
+/// o200k word match at `start` (without optional prefix): `upper* lower+ | upper+ lower*`, then optional contraction.
+/// Returns 0 if neither branch matches at `start`.
+priv fn o200k_word_end(s: [u32], start: u64) -> u64 {
+    let n = s.len()
+    if start >= n { return 0 }
+    // Branch 1: upper* lower+
+    let k = start
+    while k < n && is_o200k_upper(s[k]) { k += 1 }
+    let matched = false
+    if k < n && is_o200k_lower(s[k]) {
+        while k < n && is_o200k_lower(s[k]) { k += 1 }
+        matched = true
+    } else if k > start && is_o200k_lower(s[k - 1]) {
+        matched = true
+    }
+    if !matched {
+        // Branch 2: upper+ lower*
+        if is_o200k_upper(s[start]) {
+            k = start
+            while k < n && is_o200k_upper(s[k]) { k += 1 }
+            while k < n && is_o200k_lower(s[k]) { k += 1 }
+            matched = true
+        }
+    }
+    if !matched { return 0 }
+    if k < n && s[k] == '\'' {
+        let cs = contraction(s, k)
+        if cs > 0 { k += 1 + cs }
+    }
+    k
+}
+
+/// End of the pre-token at `i` for o200k / inkling2.
+priv fn split_end_o200k(s: [u32], i: u64) -> u64 {
+    let n = s.len()
+    let c = s[i]
+    let has_prefix = !is_nl(c) && !is_unicode_letter(c) && !is_unicode_number(c)
+    if has_prefix {
+        let end = o200k_word_end(s, i + 1)
+        if end > 0 { return end }
+    }
+    let end0 = o200k_word_end(s, i)
+    if end0 > 0 { return end0 }
+    if is_unicode_number(c) {
+        let k = i
+        while k < n && k - i < 3 && is_unicode_number(s[k]) { k += 1 }
+        return k
+    }
+    let j = if c == ' ' { i + 1 } else { i }
+    if j < n && is_other(s[j]) {
+        while j < n && is_other(s[j]) { j += 1 }
+        while j < n && (is_nl(s[j]) || s[j] == '/') { j += 1 }
+        return j
+    }
+    while j < n && is_space(s[j]) { j += 1 }
+    let k = j
+    while k > i {
+        if is_nl(s[k - 1]) { return k }
+        k -= 1
+    }
+    if j < n && j - i > 1 { j - 1 } else { j }
+}
+
 /// Splits plain text bytes `b[from..to]` (valid UTF-8, no special tokens) and BPE-encodes each piece.
 priv fn encode_plain(tok: Tokenizer, b: [u8], from: u64, to: u64, mut out: Vec<u32>) {
     let cps: Vec<u32> = []
@@ -403,7 +470,7 @@ priv fn encode_plain(tok: Tokenizer, b: [u8], from: u64, to: u64, mut out: Vec<u
     let s = cps.view_of()
     let st: u64 = 0
     while st < cps.len() {
-        let end = split_end(s, st, tok.max_digits)
+        let end = if tok.o200k { split_end_o200k(s, st) } else { split_end(s, st, tok.max_digits) }
         bpe(tok, b[offs[st]..offs[end]], mut out)
         st = end
     }

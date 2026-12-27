@@ -15,6 +15,8 @@ pub struct Access {
     pub port: u16
     /// Values of `--allow-origin`.
     pub origins: Vec<str>
+    /// Extra allowed `Host` header values (e.g. for `systemd-socket-proxyd`).
+    pub hosts: Vec<str> = []
 }
 
 /// The status and message for a request that must not be served, judged by its headers. A page in
@@ -23,6 +25,11 @@ pub struct Access {
 pub fn refuse(a: Access, host: Option<str>, origin: Option<str>, post: bool, content_type: Option<str>) -> Option<Refused> {
     let name = host ?? ""
     let ok = name.eq_ignore_ascii_case("127.0.0.1:${a.port}") || name.eq_ignore_ascii_case("localhost:${a.port}")
+    if !ok {
+        for h in a.hosts {
+            if name.eq_ignore_ascii_case(h) { ok = true; break }
+        }
+    }
     if !ok { return .Some(Refused { status: 403, message: "the Host header must be 127.0.0.1:${a.port} or localhost:${a.port}" }) }
     if origin is .Some(o) {
         if !a.origins.contains(o) { return .Some(Refused { status: 403, message: "this Origin is not allowed, start the server with --allow-origin to allow it" }) }

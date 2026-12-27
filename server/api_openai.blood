@@ -19,10 +19,11 @@ pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused
     }
     let .Some(list) = field(v, "messages") else { fail bad("messages is missing") }
     if !list.is_array() { fail bad("messages must be a list") }
+    let call_names: Map<str, str> = Map.new()
     let msgs: Vec<bcpp.ChatMsg> = []
     for i in 0u64..list.len() {
         let .Some(m) = list.at_view(i) else { break }
-        msgs.push(openai_message(h, m)?)
+        msgs.push(openai_message(h, m, mut call_names)?)
     }
     if opt_count(v, "n")? > 1 { fail bad("n above 1 is not supported") }
     let max = opt_count(v, "max_completion_tokens")?
@@ -33,8 +34,13 @@ pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused
     if field(v, "chat_template_kwargs") is .Some(k) {
         if field(k, "enable_thinking") is .Some(_) { quick = !opt_bool(k, "enable_thinking")? }
     }
+    let effort = h.reasoning_effort.clone()
+    if field(v, "reasoning_effort") is .Some(re) {
+        let .Some(es) = re.as_str() else { fail bad("reasoning_effort must be a string") }
+        effort = es
+    }
     Ask {
-        prompt: build_prompt(h, msgs, tools, quick)?,
+        prompt: build_prompt_ex(h, msgs, tools, quick, effort)?,
         max_tokens: max,
         sp: sampling(v, clock)?,
         stops: stop_list(v, "stop")?,
@@ -45,29 +51,50 @@ pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused
     }
 }
 
-priv fn openai_message(h: Host, m: std.json.Value) -> bcpp.ChatMsg fails { Refused } {
+priv fn openai_message(h: Host, m: std.json.Value, mut call_names: Map<str, str>) -> bcpp.ChatMsg fails { Refused } {
     let role = need_str(m, "role")?
     let text: str = ""
     if field(m, "content") is .Some(c) { text = text_of(c)? }
     match role {
         "system" | "developer" => bcpp.ChatMsg { role: bcpp.ChatRole.System, text: text }
         "user" => bcpp.ChatMsg { role: bcpp.ChatRole.User, text: text }
-        "tool" => bcpp.ChatMsg { role: bcpp.ChatRole.Tool, text: text }
+        "tool" => {
+            let tname: str = ""
+            if field(m, "name") is .Some(nv) { tname = nv.as_str() ?? "" }
+            if tname.is_empty() {
+                if field(m, "tool_call_id") is .Some(cid) {
+                    if cid.as_str() is .Some(id_s) {
+                        tname = call_names.lookup(id_s) ?? id_s
+                    }
+                }
+            }
+            bcpp.ChatMsg { role: bcpp.ChatRole.Tool, text: text, tool_name: tname }
+        }
         "assistant" => {
+            let reasoning: str = ""
+            if field(m, "reasoning_content") is .Some(rc) {
+                reasoning = rc.as_str() ?? ""
+            } else if field(m, "reasoning") is .Some(rc) {
+                reasoning = rc.as_str() ?? ""
+            }
             let calls: Vec<bcpp.ChatCall> = []
             if field(m, "tool_calls") is .Some(list) {
                 if !list.is_array() { fail bad("tool_calls must be a list") }
                 for i in 0u64..list.len() {
                     let .Some(t) = list.at_view(i) else { break }
                     let .Some(f) = field(t, "function") else { fail bad("tool_calls must hold function calls") }
+                    let cname = need_str(f, "name")?
+                    if field(t, "id") is .Some(cid) {
+                        if cid.as_str() is .Some(id_s) { call_names.insert(id_s, cname.clone()) }
+                    }
                     let raw = need_str(f, "arguments")?
                     let args = std.json.Value.parse(if raw.trim().is_empty() { "{}" } else { raw }) catch {
                         std.json.Bad { .. } => fail bad("tool call arguments must be JSON text")
                     }
-                    calls.push(bcpp.ChatCall { name: need_str(f, "name")?, args: json_text(args, 0) })
+                    calls.push(bcpp.ChatCall { name: cname, args: json_text(args, 0) })
                 }
             }
-            bcpp.ChatMsg { role: bcpp.ChatRole.Assistant, text: old_reply(h.style, text), calls: calls }
+            bcpp.ChatMsg { role: bcpp.ChatRole.Assistant, text: old_reply(h.style, text), calls: calls, reasoning: reasoning }
         }
         _ => fail bad("unknown message role $role")
     }
@@ -84,6 +111,8 @@ priv fn openai_delta(mut r: Reply, delta: str) {
 priv fn openai_begin(mut r: Reply) { openai_delta(mut r, "{\"role\":\"assistant\",\"content\":\"\"}") }
 
 priv fn openai_text(mut r: Reply, s: str) { openai_delta(mut r, "{\"content\":${quote(s)}}") }
+
+priv fn openai_reasoning(mut r: Reply, s: str) { openai_delta(mut r, "{\"reasoning_content\":${quote(s)}}") }
 
 priv fn openai_call_json(c: Call) -> str {
     "\"id\":\"${c.id}\",\"type\":\"function\",\"function\":{\"name\":${quote(c.name)},\"arguments\":${quote(c.args)}}"
@@ -118,5 +147,6 @@ priv fn openai_end(mut r: Reply, why: Finish) {
     }
     if !calls.is_empty() { calls.push("]") }
     let content: str = if r.text.is_empty() && r.n_calls > 0 { "null" } else { quote(r.text) }
-    r.out.push_str("{\"id\":\"chatcmpl-${r.tag}\",\"object\":\"chat.completion\",\"created\":${r.created},\"model\":${quote(r.model)},\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$content$calls},\"logprobs\":null,\"finish_reason\":\"$reason\"}],\"usage\":$usage}")
+    let reas: str = if r.reasoning.is_empty() { "" } else { ",\"reasoning_content\":${quote(r.reasoning)}" }
+    r.out.push_str("{\"id\":\"chatcmpl-${r.tag}\",\"object\":\"chat.completion\",\"created\":${r.created},\"model\":${quote(r.model)},\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$content$reas$calls},\"logprobs\":null,\"finish_reason\":\"$reason\"}],\"usage\":$usage}")
 }

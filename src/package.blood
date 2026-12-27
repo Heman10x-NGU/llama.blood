@@ -14,10 +14,10 @@ Package {
             frameworks: ["Metal", "Foundation"]
         }
         linux: Link {
-            c_sources: ["cuda_bridge.c"]
-            include_dirs: ["."]
+            c_sources: ["vulkan_bridge.c"]
+            include_dirs: [".", "vk_inc"]
             c_flags: ["-std=gnu23", "-O2", "-Wall", "-Wextra", "-Werror"]
-            libs: ["dl"]
+            libs: ["dl", "pthread"]
         }
     }
     batches: [

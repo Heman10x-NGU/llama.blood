@@ -1,0 +1,48 @@
+#version 450
+#include "common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t x;
+    uint64_t w; // 0 means weightless RMSNorm (weight = 1.0)
+    uint64_t out_buf;
+    uint n_rows;
+    uint n_embd;
+    uint eps_bits;
+} pc;
+
+shared float sm_sum[32];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.n_rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint n4 = pc.n_embd >> 2;
+    Vec4Buf xb = Vec4Buf(pc.x + uint64_t(row) * uint64_t(pc.n_embd) * 4ul);
+    Vec4BufRW ob = Vec4BufRW(pc.out_buf + uint64_t(row) * uint64_t(pc.n_embd) * 4ul);
+
+    float s = 0.0;
+    for (uint i = tid; i < n4; i += 256u) {
+        vec4 v = xb.d[i];
+        s += dot(v, v);
+    }
+    s = subgroupAdd(s);
+    if (subgroupElect()) sm_sum[gl_SubgroupID] = s;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) tot += sm_sum[i];
+
+    float eps = uintBitsToFloat(pc.eps_bits);
+    float inv = 1.0 / sqrt(tot / float(pc.n_embd) + eps);
+    if (pc.w != 0ul) {
+        Vec4Buf wb = Vec4Buf(pc.w);
+        for (uint i = tid; i < n4; i += 256u) {
+            ob.d[i] = xb.d[i] * inv * wb.d[i];
+        }
+    } else {
+        for (uint i = tid; i < n4; i += 256u) {
+            ob.d[i] = xb.d[i] * inv;
+        }
+    }
+}

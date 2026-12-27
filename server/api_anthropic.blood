@@ -124,11 +124,22 @@ priv fn anthropic_close(mut r: Reply) {
     let i = r.blocks - 1
     anthropic_event(mut r, "content_block_stop", ",\"index\":$i")
     r.open = false
+    r.open_thinking = false
 }
 
 priv fn anthropic_text(mut r: Reply, s: str) {
+    if r.open && r.open_thinking { anthropic_close(mut r) }
     if !r.open { anthropic_open(mut r, "{\"type\":\"text\",\"text\":\"\"}") }
     anthropic_delta(mut r, "{\"type\":\"text_delta\",\"text\":${quote(s)}}")
+}
+
+priv fn anthropic_reasoning(mut r: Reply, s: str) {
+    if r.open && !r.open_thinking { anthropic_close(mut r) }
+    if !r.open {
+        anthropic_open(mut r, "{\"type\":\"thinking\",\"thinking\":\"\"}")
+        r.open_thinking = true
+    }
+    anthropic_delta(mut r, "{\"type\":\"thinking_delta\",\"thinking\":${quote(s)}}")
 }
 
 priv fn anthropic_call(mut r: Reply, c: Call) {
@@ -161,7 +172,11 @@ priv fn anthropic_end(mut r: Reply, why: Finish) {
         return
     }
     let blocks: str = ""
-    if !r.text.is_empty() { blocks.push("{\"type\":\"text\",\"text\":${quote(r.text)}}") }
+    if !r.reasoning.is_empty() { blocks.push("{\"type\":\"thinking\",\"thinking\":${quote(r.reasoning)}}") }
+    if !r.text.is_empty() {
+        if !blocks.is_empty() { blocks.push(",") }
+        blocks.push("{\"type\":\"text\",\"text\":${quote(r.text)}}")
+    }
     for c in r.calls {
         if !blocks.is_empty() { blocks.push(",") }
         blocks.push("{\"type\":\"tool_use\",\"id\":\"${c.id}\",\"name\":${quote(c.name)},\"input\":${c.args}}")

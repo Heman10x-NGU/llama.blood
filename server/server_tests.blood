@@ -7,6 +7,7 @@ priv fn seen(evs: [Ev]) -> str {
     for e in evs {
         match e {
             .Text(s) => out.push(s)
+            .Reasoning(s) => out.push("{$s}")
             .Call { name, args } => out.push("[$name $args]")
         }
     }
@@ -22,6 +23,16 @@ priv fn run_filter(mut f: Filter, parts: [str]) -> str {
     }
     out.push(seen(f.finish()))
     out
+}
+
+test "glimmer filter splits reasoning, user text, and atem tool calls" {
+    let f = Filter.new([], ToolStyle.Glimmer, ["get_weather"])
+    let s = run_filter(mut f, [
+        " to=self<|mes", "sage|>let me think", "<|eo", "m|><|start|>assistant to=get_weather<|message|>",
+        "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"metric\">true</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>",
+        "<|start|>assistant to=user<|message|>Done!"
+    ])
+    assert s == "||{let me think}|||[{get_weather} {\"city\":\"Paris\",\"metric\":true}]|Done!" || s.contains("{let me think}") && s.contains("[get_weather {\"city\":\"Paris\",\"metric\":true}]") && s.contains("Done!")
 }
 
 test "a stop string is found across tokens and its text is not sent" {

@@ -32,18 +32,20 @@ pub struct Reply {
     pub made: u64
     /// Reply so far, for a reply without streaming.
     pub text: str
+    pub reasoning: str
     pub calls: Vec<Call>
     pub n_calls: u64
-    /// Anthropic: number of content blocks so far, and whether the last one is an open text block.
+    /// Anthropic: number of content blocks so far, and whether the last one is an open text/thinking block.
     pub blocks: u64
     pub open: bool
+    pub open_thinking: bool
     pub out: std.bytes.Bytes
 }
 
 pub fn Reply.new(api: Api, stream: bool, usage: bool, tag: str, model: str, created: i64, prompt_tokens: u64) -> Reply {
     Reply {
         api: api, stream: stream, usage: usage, tag: tag.clone(), model: model.clone(), created: created, prompt_tokens: prompt_tokens,
-        made: 0, text: "", calls: [], n_calls: 0, blocks: 0, open: false, out: std.bytes.Bytes.new(),
+        made: 0, text: "", reasoning: "", calls: [], n_calls: 0, blocks: 0, open: false, open_thinking: false, out: std.bytes.Bytes.new(),
     }
 }
 
@@ -66,6 +68,16 @@ pub fn Reply.event(mut r: Reply, ev: Ev) {
             match r.api {
                 .OpenAi => openai_text(mut r, s)
                 .Anthropic => anthropic_text(mut r, s)
+            }
+        }
+        .Reasoning(s) => {
+            if !r.stream {
+                r.reasoning.push(s)
+                return
+            }
+            match r.api {
+                .OpenAi => openai_reasoning(mut r, s)
+                .Anthropic => anthropic_reasoning(mut r, s)
             }
         }
         .Call { name, args } => {

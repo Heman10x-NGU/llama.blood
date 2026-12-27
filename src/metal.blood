@@ -135,6 +135,10 @@ pub fn Enc.buf(e: Enc, index: u32, b: Buf, off: u64) needs { GpuSys } fails { Gp
     check(GpuSys.bc_enc_buffer(e.enc, index, b.raw, off))?
 }
 
+pub fn Enc.null_buf(e: Enc, index: u32) needs { GpuSys } fails { GpuError } {
+    check(GpuSys.bc_enc_buffer(e.enc, index, 0u64, 0u64))?
+}
+
 pub fn Enc.params(e: Enc, index: u32, words: [u32]) needs { GpuSys } fails { GpuError } {
     check(GpuSys.bc_enc_u32s(e.enc, index, words))?
 }
