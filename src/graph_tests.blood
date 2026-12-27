@@ -182,3 +182,124 @@ test "Graph.open rejects tail KV caches that exceed u32 element indexing" {
         assert e.contains("u32 element index limit")
     }
 }
+
+test "packed inference reuses the model across graphs and matches raw greedy tokens" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        if g.cuda_fast {
+            let raw = Model.inference(g, GM1, false)?
+            let packed = Model.inference(g, GM1, true)?
+            assert !raw.packed_layers && packed.packed_layers
+            let ids = france()
+            let expected = greedy(g, raw, ids, 16)?
+            assert greedy(g, packed, ids, 16)? == expected
+            assert greedy(g, packed, ids, 16)? == expected
+        }
+    }
+}
+
+/// Logits after the last token of each prompt. `how`: 0 reads the private parts one token per step,
+/// 1 reads them as one chunk, 2 gives each prompt its own full prefill.
+priv fn rest_logits(mut gr: Graph, shared: [u32], parts: [Vec<u32>], how: u32) -> Vec<Vec<f32>> needs { GpuSys } fails { GpuError } {
+    let out: Vec<Vec<f32>> = []
+    let base = shared.len().to_u32()
+    gr.reset()
+    if how == 2 {
+        for p in parts {
+            gr.reset()
+            let n = p.len() - 1
+            gr.prefill(shared)?
+            gr.prefill(p[0..n])?
+            gr.set_rows(1)?
+            let _t = gr.decode_step([p[n]], [base + n.to_u32()], [1u32], 1)?
+            out.push(gr.logits_row(0)?)
+        }
+        return out
+    }
+    gr.prefill(shared)?
+    let rows = parts.len().to_u32()
+    gr.set_rows(rows)?
+    let n = parts[0].len() - 1
+    if how == 1 {
+        // The second chunk goes on where the first stopped.
+        for cut in [(0u64, 13u64), (13u64, n)] {
+            let heads: Vec<Rest> = []
+            for i in 0u64..parts.len() { heads.push(Rest { row: i.to_u32(), start: cut.0.to_u32(), toks: parts[i][cut.0..cut.1].to_vec() }) }
+            gr.prefill_tails(heads)?
+        }
+    } else {
+        for j in 0u64..n {
+            let toks: Vec<u32> = []
+            for p in parts { toks.push(p[j]) }
+            gr.feed_prompt(toks, Vec.filled(parts.len(), base + j.to_u32()), Vec.filled(parts.len(), j.to_u32() + 1), rows)?
+        }
+    }
+    let toks: Vec<u32> = []
+    for p in parts { toks.push(p[n]) }
+    let _t = gr.decode_step(toks, Vec.filled(parts.len(), base + n.to_u32()), Vec.filled(parts.len(), n.to_u32() + 1), rows)?
+    for i in 0u32..rows { out.push(gr.logits_row(i)?) }
+    out
+}
+
+priv fn worst(a: [Vec<f32>], b: [Vec<f32>]) -> f32 {
+    let top = 0.0f32
+    for i in 0u64..a.len() {
+        for j in 0u64..a[i].len() {
+            if !std.f32.is_finite(a[i][j]) || !std.f32.is_finite(b[i][j]) { return 1000.0f32 }
+            let d = a[i][j] - b[i][j]
+            let m = if d < 0.0f32 { -d } else { d }
+            if !(m <= top) { top = m }
+        }
+    }
+    top
+}
+
+test "private prompts read as a chunk give the logits of a full prefill" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        if !g.cuda_fast { return }
+        let m = Model.inference(g, GM1, true)?
+        let gr = Graph.open(g, m, 1024, 64, 16)?
+        gr.open_row_sizes()?
+        let shared: Vec<u32> = [128000u32]
+        for i in 0u32..600 { shared.push(1000 + (i * 7919) % 20000) }
+        let parts: Vec<Vec<u32>> = []
+        for a in 0u32..12 {
+            let p: Vec<u32> = []
+            for i in 0u32..34 { p.push(500 + (a * 104729 + i * 1299709) % 20000) }
+            parts.push(move p)
+        }
+        let step = rest_logits(mut gr, shared, parts, 0)?
+        let chunk = rest_logits(mut gr, shared, parts, 1)?
+        let full = rest_logits(mut gr, shared, parts, 2)?
+        let other = rest_logits(mut gr, shared, [parts[3].clone()], 1)?
+        assert worst(step, full) < 0.02f32
+        assert worst(chunk, full) < 0.02f32
+        // An agent gets the same bits whoever it shares the chunk with.
+        assert worst(other, [chunk[3].clone()]) == 0.0f32
+        let bad = try { gr.prefill_tails([Rest { row: 0, start: 0, toks: Vec.filled(65, 13u32) }])?; "none" } catch { GpuError { message } => message }
+        assert bad != "none"
+    }
+}
+
+test "fork copies an odd prefix across every KV head and keeps its source" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        if !g.cuda_fast { return }
+        let m = Model.inference(g, GM1, true)?
+        let gr = Graph.open(g, m, 1024, 64, 1)?
+        gr.reserve_prefixes(1)?
+        let ids = Vec.filled(517, 1234u32)
+        gr.prefill(ids)?
+        let original = gr.decode_step([374u32], [517u32], [1u32], 1)?
+        let logits = gr.logits_row(0)?
+        gr.switch_prefix(0, 0)
+        gr.fork_prefix(0, 517)?
+        let copy = gr.decode_step([374u32], [517u32], [1u32], 1)?
+        assert original == copy && gr.logits_row(0)? == logits
+        gr.prefill([555u32])?
+        gr.switch_prefix(0, 517)
+        let _again = gr.decode_step([374u32], [517u32], [1u32], 1)?
+        assert gr.logits_row(0)? == logits
+    }
+}

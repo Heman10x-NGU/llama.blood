@@ -67,6 +67,7 @@ pub struct Meta {
 }
 
 pub struct Model {
+    pub packed_layers: bool
     pub config: Config
     pub buf: Buf
     pub file_len: u64
@@ -85,6 +86,7 @@ pub fn Model.open(g: Gpu, path: str) -> Model needs { GpuSys } fails { GpuError 
     let meta = parse_meta(head, file_len)?
     let head_bytes = head.len()
     Model {
+        packed_layers: false,
         config: meta.config,
         buf: buf,
         file_len: file_len,
@@ -114,4 +116,36 @@ pub fn Model.info_text(m: Model) -> str {
         s.push("tensor ${m.names[i]} ${r.ggml_type} ${r.n_in} ${r.n_out} ${r.row_bytes} ${r.off}\n")
     }
     s
+}
+
+/// Only layer projections are transformed. The output may alias the embedding.
+pub fn packable_q4(t: TensorRef) -> bool {
+    t.ggml_type == 2 && t.n_in > 0 && t.n_in <= 8192 && t.n_in % 256 == 0 &&
+        t.n_out > 0 && t.n_out % 16 == 0 && t.off % 16 == 0 && t.row_bytes == t.n_in / 32 * 18
+}
+
+/// Transform a freshly loaded private CUDA copy exactly once, before sharing it
+/// with any graph. Model.open remains byte-for-byte GGUF for raw consumers.
+pub fn Model.inference(g: Gpu, path: str, enable: bool) -> Model needs { GpuSys } fails { GpuError } {
+    let m = Model.open(g, path)?
+    if !enable || !g.cuda_fast { return m }
+    let work: Vec<TensorRef> = []
+    for ly in m.weights.layers {
+        for t in [ly.attn_q, ly.attn_k, ly.attn_v, ly.attn_output, ly.ffn_gate, ly.ffn_up, ly.ffn_down] {
+            if packable_q4(t) { work.push(t) }
+        }
+    }
+    if work.is_empty() { return m }
+    let pipe = g.pipeline("pack_q4", [])?
+    let e = g.begin()?
+    for t in work {
+        e.pipe(pipe)?
+        e.buf(0, m.buf, t.off)?
+        e.params(1, [t.n_in, t.n_out, 0u32, t.row_bytes])?
+        e.dispatch([t.n_out / 8, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    }
+    e.submit()?
+    let _span = e.wait()?
+    m.packed_layers = true
+    m
 }

@@ -37,6 +37,7 @@ pub struct Pipe { priv raw: u64 }
 
 @derive(Copy)
 pub struct Gpu {
+    pub cuda_fast: bool
     priv dev: u64
     priv queue: u64
     priv lib: u64
@@ -69,7 +70,7 @@ pub fn Gpu.open() -> Gpu needs { GpuSys } fails { GpuError } {
     check(GpuSys.bc_device_open(mut dev, mut queue))?
     let lib: u64 = 0
     check(GpuSys.bc_library_new(dev, mut lib))?
-    Gpu { dev: dev, queue: queue, lib: lib }
+    Gpu { cuda_fast: GpuSys.bc_device_info(dev, 6) == 1, dev: dev, queue: queue, lib: lib }
 }
 
 pub fn Gpu.info(g: Gpu, what: u32) -> u64 needs { GpuSys } { GpuSys.bc_device_info(g.dev, what) }

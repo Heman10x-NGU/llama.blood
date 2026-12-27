@@ -2,16 +2,19 @@
 namespace bcpp
 
 @derive(Copy)
-pub struct AttnTailPipes { priv tail: Pipe, priv prefill: Pipe }
+pub struct AttnTailPipes { priv tail: Pipe, priv prefill: Pipe, priv rest: Pipe }
 
 /// Threads per threadgroup: 4 simdgroups of 32. Matches `ATTN_TAIL_SG` in `attn_tail.metal`.
 priv const ATTN_TAIL_THREADS: u32 = 128
 
 pub fn AttnTailPipes.open(g: Gpu, s: Shape) -> AttnTailPipes needs { GpuSys } fails { GpuError } {
     let r = s.heads / s.kv_heads
+    let prefill = g.pipeline("attn_prefill_r${r}_d${s.head_dim}", s.consts())?
     AttnTailPipes {
+        // Only CUDA has this kernel. `Graph.reads_rests` keeps the others away from it.
+        rest: if g.cuda_fast { g.pipeline("attn_rest_r${r}_d${s.head_dim}", s.consts())? } else { prefill },
         tail: g.pipeline("attn_tail_b${s.rows}_r${r}_d${s.head_dim}", s.consts())?,
-        prefill: g.pipeline("attn_prefill_r${r}_d${s.head_dim}", s.consts())?,
+        prefill: prefill,
     }
 }
 
@@ -39,5 +42,21 @@ pub fn AttnTailPipes.enc_prefill(p: AttnTailPipes, e: Enc, s: Shape, a: AttnPara
     e.buf(3, out.buf, out.off)?
     e.params(4, a.words())?
     e.params(5, [n])?
+    e.dispatch([s.kv_heads, (n + 7) / 8, 1u32], [s.head_dim, 1u32, 1u32])?
+}
+
+/// `enc_prefill` for `n` private prompt tokens of one agent. Query row `i` attends to the shared
+/// tokens 0 to `a.prefix_len - 1` in k and v, then to the agent's own tokens up to position
+/// `a.pos0 + i` in kt and vt, which are bound at the agent and layer.
+pub fn AttnTailPipes.enc_rest(p: AttnTailPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, kt: At, vt: At, out: At, n: u32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.rest)?
+    e.buf(0, q.buf, q.off)?
+    e.buf(1, k.buf, k.off)?
+    e.buf(2, v.buf, v.off)?
+    e.buf(3, kt.buf, kt.off)?
+    e.buf(4, vt.buf, vt.off)?
+    e.buf(5, out.buf, out.off)?
+    e.params(6, a.words())?
+    e.params(7, [n])?
     e.dispatch([s.kv_heads, (n + 7) / 8, 1u32], [s.head_dim, 1u32, 1u32])?
 }

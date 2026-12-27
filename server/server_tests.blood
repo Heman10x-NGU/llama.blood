@@ -254,3 +254,25 @@ test "context_room caps replies at trained context and rejects full prompts" {
     let over = try { let _n = context_room(40961, 1024, 40960)?; "none" } catch { Refused { status, message } => "$status:$message" }
     assert over.starts_with("400:")
 }
+
+test "prefix branches retain long siblings and ignore tiny match advantages" {
+    let (a, b) = prefix_plan([0u64, 3100, 3100], [0u64, 510, 512], [0u64, 1, 2], 3)
+    assert a == 2 && b == 0
+    let (c, d) = prefix_plan([3100u64, 0, 3100], [11u64, 0, 10], [1u64, 0, 2], 3)
+    assert c == 0 && d == 1
+    let (e, f) = prefix_plan([3100u64, 3100, 43], [3100u64, 510, 10], [1u64, 2, 3], 4)
+    assert e == 0 && f == 0
+}
+
+test "a recently used branch displaces an old unrelated history" {
+    let (source, dest) = prefix_plan([3100u64, 3100, 2900], [12u64, 12, 2550], [1u64, 2, 3], 4)
+    assert source == 2 && dest == 0
+}
+
+test "long private admission stays within the configured limit" {
+    let a = Vec.filled(600, 1u32)
+    let b = Vec.filled(600, 2u32)
+    let (short, _x) = plan_group([a.clone(), b.clone()], 2, 256)
+    let (long, share) = plan_group([a, b], 2, 600)
+    assert short.len() == 1 && long.len() == 2 && share == 0
+}

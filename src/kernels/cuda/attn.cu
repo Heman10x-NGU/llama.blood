@@ -43,11 +43,22 @@ static __device__ __forceinline__ float group_sum(float v) {
     return v;
 }
 
+// Where the K or V row of a token is. Most callers have all tokens in one run. A private prompt has the
+// shared prefix first and goes on in the agent's tail.
+struct OneRun {
+    const __half *p; uint32_t d;
+    __device__ __forceinline__ const __half *operator()(uint32_t i) const { return p + (size_t)i * d; }
+};
+struct TwoRuns {
+    const __half *p, *tail; uint32_t split, d;
+    __device__ __forceinline__ const __half *operator()(uint32_t i) const { return i < split ? p + (size_t)i * d : tail + (size_t)(i - split) * d; }
+};
+
 // B * R rows of D columns, T threads. Row r sees tokens 0 to seen(r % B) - 1, all below `total`. When it
 // sees none, its q is not read, because it can lie past the last query. store(r, c, o, m, z) gets the sum
 // o = Σ w * v of column c, with w = exp(score - m) and z = Σ w.
-template <uint32_t B, uint32_t R, uint32_t D, uint32_t T, class Seen, class Store>
-static __device__ __forceinline__ void attend(const float *q, const __half *k, const __half *v, uint32_t heads, uint32_t total,
+template <uint32_t B, uint32_t R, uint32_t D, uint32_t T, class Rows, class Seen, class Store>
+static __device__ __forceinline__ void attend(const float *q, const Rows &k, const Rows &v, uint32_t heads, uint32_t total,
                                               float scale, const Seen &seen, const Store &store) {
     constexpr uint32_t M = B * R, W = T / 32;
     constexpr uint32_t N = (M + 7) / 8 < ATTN_TILES ? (M + 7) / 8 : ATTN_TILES;
@@ -79,7 +90,7 @@ static __device__ __forceinline__ void attend(const float *q, const __half *k, c
 #pragma unroll
                 for (uint32_t h = 0; h < 2; h++) {
                     tok[u][h] = t0 + 16 * (warp * ATTN_TOK + u) + 8 * h + g;
-                    const uint4 *p = (const uint4 *)(k + (size_t)(tok[u][h] < total ? tok[u][h] : t0) * D + D / 4 * t);
+                    const uint4 *p = (const uint4 *)(k(tok[u][h] < total ? tok[u][h] : t0) + D / 4 * t);
 #pragma unroll
                     for (uint32_t i = 0; i < D / 32; i++) kw[u][h][i] = p[i];
                 }
@@ -91,7 +102,7 @@ static __device__ __forceinline__ void attend(const float *q, const __half *k, c
 #pragma unroll
                 for (uint32_t j = 0; j < 4; j++) {
                     const uint32_t at = t0 + 16 * i + 4 * t + j;
-                    const __half *p = v + (size_t)(at < total ? at : t0) * D + warp * DW + 2 * DT * g;
+                    const __half *p = v(at < total ? at : t0) + warp * DW + 2 * DT * g;
                     if (DT == 2) {
                         const uint2 e = *(const uint2 *)p;
                         vw[i][j][0] = e.x;
@@ -228,7 +239,7 @@ static __device__ __forceinline__ void attn_prefix(const float *q, const __half 
     const uint32_t n = start < p.prefix_len ? min(c.chunk, p.prefix_len - start) : 0;
     const size_t row = (size_t)blockIdx.x * B * c.heads + g * R, out = (size_t)blockIdx.z * c.rows * c.heads + row;
     const size_t kv = ((size_t)g * p.prefix_cap + start) * D;
-    attend<B, R, D, D>(q + row * D, k + kv, v + kv, c.heads, n, p.scale, SeenAll{n},
+    attend<B, R, D, D>(q + row * D, OneRun{k + kv, D}, OneRun{v + kv, D}, c.heads, n, p.scale, SeenAll{n},
                        StorePart{part_o + out * D, part_ms + out, B, c.heads, D});
 }
 
@@ -240,7 +251,7 @@ static __device__ __forceinline__ void attn_tail(const float *q, const __half *k
     const uint32_t g = blockIdx.x, a = blockIdx.y, n = tail_len[a];
     const size_t row = (size_t)a * c.heads + g * R, out = (size_t)p.n_prefix_parts * c.rows * c.heads + row;
     const size_t kv = (size_t)a * p.agent_stride + (size_t)g * p.tail_cap * D;
-    attend<1, R, D, TAIL_THREADS>(q + row * D, k + kv, v + kv, c.heads, n, p.scale, SeenAll{n},
+    attend<1, R, D, TAIL_THREADS>(q + row * D, OneRun{k + kv, D}, OneRun{v + kv, D}, c.heads, n, p.scale, SeenAll{n},
                                   StorePart{part_o + out * D, part_ms + out, 1, c.heads, D});
 }
 
@@ -264,8 +275,21 @@ static __device__ __forceinline__ void attn_prefill(const float *q, const __half
     if (q0 >= n) return;
     const uint32_t count = min(8u, n - q0);
     const size_t row = ((size_t)q0 * c.heads + g * R) * D, kv = (size_t)g * p.prefix_cap * D;
-    attend<8, R, D, D>(q + row, k + kv, v + kv, c.heads, p.pos0 + q0 + count, p.scale, SeenCausal{p.pos0 + q0, count},
+    attend<8, R, D, D>(q + row, OneRun{k + kv, D}, OneRun{v + kv, D}, c.heads, p.pos0 + q0 + count, p.scale, SeenCausal{p.pos0 + q0, count},
                        StoreOut{out + row, count, c.heads, D});
+}
+
+// attn_prefill for one agent's private prompt: tokens from p.prefix_len on are in the agent's tail, at kt and vt.
+// Grid: (KV heads, ceil(n / 8)). Threads: D.
+template <uint32_t R, uint32_t D>
+static __device__ __forceinline__ void attn_rest(const float *q, const __half *k, const __half *v, const __half *kt, const __half *vt,
+                                                 float *out, const AttnParams &p, uint32_t n, const Consts &c) {
+    const uint32_t g = blockIdx.x, q0 = blockIdx.y * 8;
+    if (q0 >= n) return;
+    const uint32_t count = min(8u, n - q0);
+    const size_t row = ((size_t)q0 * c.heads + g * R) * D, kv = (size_t)g * p.prefix_cap * D, tl = (size_t)g * p.tail_cap * D;
+    attend<8, R, D, D>(q + row, TwoRuns{k + kv, kt + tl, p.prefix_len, D}, TwoRuns{v + kv, vt + tl, p.prefix_len, D}, c.heads,
+                       p.pos0 + q0 + count, p.scale, SeenCausal{p.pos0 + q0, count}, StoreOut{out + row, count, c.heads, D});
 }
 
 #define ATTN_ARGS const float *q, const __half *k, const __half *v
@@ -282,7 +306,9 @@ static __device__ __forceinline__ void attn_prefill(const float *q, const __half
     ATTN_TAIL(8, R, D)                                                                                       \
     ATTN_TAIL(16, R, D)                                                                                      \
     extern "C" __global__ __launch_bounds__(D) void attn_prefill_r##R##_d##D(ATTN_ARGS, float *out,          \
-        AttnParams p, uint32_t n, Consts c) { attn_prefill<R, D>(q, k, v, out, p, n, c); }
+        AttnParams p, uint32_t n, Consts c) { attn_prefill<R, D>(q, k, v, out, p, n, c); }                   \
+    extern "C" __global__ __launch_bounds__(D) void attn_rest_r##R##_d##D(ATTN_ARGS, const __half *kt,       \
+        const __half *vt, float *out, AttnParams p, uint32_t n, Consts c) { attn_rest<R, D>(q, k, v, kt, vt, out, p, n, c); }
 ATTN_KERNELS(2, 64)
 ATTN_KERNELS(2, 128)
 ATTN_KERNELS(3, 64)
@@ -312,4 +338,13 @@ extern "C" __global__ void attn_merge(const float4 *part_o, const float2 *part_m
     }
     const float inv = z > 0.0f ? 1.0f / z : 0.0f;
     out[(size_t)row * width + col] = make_float4(o.x * inv, o.y * inv, o.z * inv, o.w * inv);
+}
+// Copy just the valid part of each (layer, KV head) without host synchronizations.
+struct ForkShape { uint32_t width, stride; };
+extern "C" __global__ void fork_kv(const uint4 *sk, const uint4 *sv, uint4 *dk, uint4 *dv, ForkShape p, Consts) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= p.width) return;
+    const size_t at = (size_t)blockIdx.y * p.stride + i;
+    dk[at] = sk[at];
+    dv[at] = sv[at];
 }

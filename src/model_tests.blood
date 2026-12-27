@@ -216,3 +216,18 @@ test "rejects a truncated file and a bad magic number on disk" {
         assert e_bad.contains("bad magic")
     }
 }
+
+test "CUDA packing declines wrong layout, oversized groups and other types" {
+    let t = TensorRef { ggml_type: 2, off: 16, n_in: 8192, n_out: 32, row_bytes: 4608 }
+    assert packable_q4(t)
+    t.off = 18
+    assert !packable_q4(t)
+    t.off = 16
+    t.n_in = 16384
+    t.row_bytes = 9216
+    assert !packable_q4(t)
+    t.n_in = 8192
+    t.row_bytes = 4608
+    t.ggml_type = 12
+    assert !packable_q4(t)
+}

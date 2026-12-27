@@ -8,12 +8,14 @@ priv const MM_OUT: u32 = 16
 priv const MM_IN: u32 = 256
 
 @derive(Copy)
-pub struct MatmulPipes { priv q4_0: Pipe, priv q4_1: Pipe, priv q6_k: Pipe, priv q4_k: Pipe, priv q8_0: Pipe, priv f16: Pipe, priv bf16: Pipe, priv rows: u32 }
+pub struct MatmulPipes { priv q4_0: Pipe, priv packed: Pipe, priv q4_1: Pipe, priv q6_k: Pipe, priv q4_k: Pipe, priv q8_0: Pipe, priv f16: Pipe, priv bf16: Pipe, priv rows: u32 }
 
 pub fn MatmulPipes.open(g: Gpu, s: Shape) -> MatmulPipes needs { GpuSys } fails { GpuError } {
     let r = s.rows
+    let raw = g.pipeline("mul_mm_dec_q4_0_r$r", s.consts())?
     MatmulPipes {
-        q4_0: g.pipeline("mul_mm_dec_q4_0_r$r", s.consts())?,
+        q4_0: raw,
+        packed: if g.cuda_fast { g.pipeline("mul_mm_dec_q4_0_pack_r$r", s.consts())? } else { raw },
         q4_1: g.pipeline("mul_mm_dec_q4_1_r$r", s.consts())?,
         q6_k: g.pipeline("mul_mm_dec_q6_K_r$r", s.consts())?,
         q4_k: g.pipeline("mul_mm_dec_q4_K_r$r", s.consts())?,
@@ -49,4 +51,10 @@ pub fn MatmulPipes.enc(p: MatmulPipes, e: Enc, w: Buf, t: TensorRef, x: At, y: A
     e.buf(2, y.buf, y.off)?
     e.params(3, [t.n_in, t.n_out, n_rows, t.row_bytes])?
     e.dispatch([gx, 1u32, 1u32], [threads, 1u32, 1u32])?
+}
+
+pub fn MatmulPipes.layout(p: MatmulPipes, packed: bool) -> MatmulPipes {
+    let selected = p
+    if packed { selected.q4_0 = p.packed }
+    selected
 }

@@ -2,6 +2,38 @@
 // stay float. See tensor.cuh for who holds what.
 #include "tensor.cuh"
 
+// An entire eight-row group fits in 36 KiB for up to 8192 inputs.
+// Stage every byte before overwriting any of it. Blocks own disjoint groups.
+extern "C" __global__ void pack_q4(uint8_t *w, MmParams p, Consts) {
+    __shared__ uint4 raw[2304];
+    uint8_t *group = w + (size_t)blockIdx.x * 8 * p.row_bytes;
+    for (unsigned i = threadIdx.x; i < p.row_bytes / 2; i += blockDim.x)
+        raw[i] = ((const uint4*)group)[i];
+    __syncthreads();
+    const unsigned lane = threadIdx.x % 32;
+    for (unsigned c = threadIdx.x / 32; c < p.n_in / 128; c += blockDim.x / 32) {
+        uint32_t v[4];
+        unsigned scale = load_block<4>((const uint8_t*)raw + (lane/4)*p.row_bytes + c*72 + (lane%4)*18, v);
+        uint8_t *tile = group + c*576;
+        ((uint4*)tile)[lane] = make_uint4(v[0],v[1],v[2],v[3]);
+        ((uint16_t*)(tile + 512))[lane] = scale;
+    }
+}
+struct PackedQ4 {};
+template <> struct Weights<PackedQ4> : Weights<Q4_0> {};
+
+template<class Q>
+static __device__ __forceinline__ void fetch_w(Weights<Q>& f, const uint8_t *w, unsigned row, unsigned stride, unsigned c, unsigned t) {
+    f.load(w + (size_t)row * stride, c, t);
+}
+static __device__ __forceinline__ void fetch_w(Weights<PackedQ4>& f, const uint8_t *w, unsigned row, unsigned stride, unsigned c, unsigned t) {
+    const unsigned lane = (row%8)*4 + t;
+    const uint8_t *tile = w + (size_t)(row/8)*8*stride + c*576;
+    const uint4 v = ((const uint4*)tile)[lane];
+    f.w[0]=v.x; f.w[1]=v.y; f.w[2]=v.z; f.w[3]=v.w;
+    f.d = twice(as_half(((const uint16_t*)(tile+512))[lane]));
+}
+
 // What a warp needs for one run of CHUNK inputs: the weights of 16 * T outputs, and 8 * N rows of X.
 template <class Q, uint32_t T, uint32_t N>
 struct Run {
@@ -23,7 +55,7 @@ static __device__ __forceinline__ void mul_mm_dec(const uint8_t *w, const float 
 
     const auto load = [&](Run<Q, T, N> &run, uint32_t c) {
 #pragma unroll
-        for (uint32_t i = 0; i < 2 * T; i++) run.w[i / 2][i % 2].load(w + (size_t)(o0 + 8 * i + g) * p.row_bytes, c, t);
+        for (uint32_t i = 0; i < 2 * T; i++) fetch_w(run.w[i / 2][i % 2], w, o0 + 8 * i + g, p.row_bytes, c, t);
 #pragma unroll
         for (uint32_t i = 0; i < 8 * N; i++) {
             // With one row of X, 7 of the 8 columns repeat it, and nobody reads their sums.
@@ -94,7 +126,7 @@ static __device__ __forceinline__ void mul_mm_pre(const uint8_t *w, const float 
         const bool in_ok = c * CHUNK + 32 * t < p.n_in;
         const uint32_t at = in_ok ? c : 0, lt = in_ok ? t : 0;
 #pragma unroll
-        for (uint32_t i = 0; i < 2; i++) f[i].load(w + (size_t)min(o0 + 8 * i + g, p.n_out - 1) * p.row_bytes, at, lt);
+        for (uint32_t i = 0; i < 2; i++) fetch_w(f[i], w, min(o0 + 8 * i + g, p.n_out - 1), p.row_bytes, at, lt);
 #pragma unroll
         for (uint32_t e = tid; e < PRE_R * CHUNK / 4; e += PRE_THREADS) {
             const uint32_t r = e / (CHUNK / 4), i = e % (CHUNK / 4), k = c * CHUNK + 4 * i;
@@ -135,6 +167,7 @@ static __device__ __forceinline__ void mul_mm_pre(const uint8_t *w, const float 
     MM_KERNEL(mul_mm_dec_##NAME##_r8, R8, (mul_mm_dec<Q, 8, 1, R8>)) \
     MM_KERNEL(mul_mm_dec_##NAME##_r16, 256, (mul_mm_dec<Q, 16, 2, 256>)) \
     MM_KERNEL(mul_mm_pre_##NAME, PRE_THREADS, (mul_mm_pre<Q>))
+MM_KERNELS(q4_0_pack, PackedQ4, 512)
 MM_KERNELS(q4_0, Q4_0, 512)
 MM_KERNELS(q4_1, Q4_1, 512)
 MM_KERNELS(q4_K, Q4_K, 256)

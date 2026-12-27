@@ -390,10 +390,19 @@ Any API key works. [Use it from your tools](#use-it-from-your-tools) has the set
 
 Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request), `--agents 16` (requests that run at once), `--chat-template`, `--no-think`, `--allow-origin URL`, and `--kv-cache-dir DIR` with `--kv-cache-size GB` (below).
 
-**How requests share the GPU.** Requests that arrive within 5 ms of each other and start with the same tokens run together, and read the shared part together, up to 8 requests per read. A later request joins them when it starts with the same shared part and has at most 256 tokens after it. Every other request waits for the running group to end. Two cases to know:
+**How requests share the GPU.** Requests that arrive within 5 ms of each other and start with the same tokens run together, and read the shared part together, up to 8 requests per read. A later request joins them when it starts with the same shared part and has at most 256 tokens after it by default. Every other request waits for the running group to end. Two cases to know:
 
 - A request that starts alone shares nearly its whole prompt with nobody, so a request with a different question waits for it, even when both have the same system prompt.
-- Agents with long private histories take turns.
+- Agents whose private histories exceed the limit take turns.
+
+**CUDA server options**
+
+The server reads up to 512 private prompt tokens together. Once an agent is streaming, each step reads up to 96 of those tokens before decoding again. New arrivals can still slow an active stream.
+
+- Use `--exact` to read private prompts one token at a time with the original weights and arithmetic. Batched prefill can change which token wins a close score. Timing can still change which requests run together. This mode requires one prefix and the default private limit.
+- Use `--prefix-slots 3` to retain up to three shared prompts in GPU memory when switching between tasks. The default is one, the maximum is eight. Each extra slot reserves a full context of keys and values (448 MiB on Llama 3.2 3B at `--ctx 4096`). Extra slots cannot be combined with the SSD cache.
+- Use `--private-max 1024 --tail 1280` to batch longer questions. Above 256, reserve at least 256 additional tail tokens for replies. The maximum private limit is 2048. Longer batches can delay requests already running.
+- Use `--raw-q4` to disable in-place packing of eligible Q4_0 layer weights while retaining batched prefill. Packing affects the GPU copy only. The server also leaves the weights unpacked when using the SSD cache.
 
 **Limits**
 

@@ -218,6 +218,7 @@ uint64_t bc_device_info(uint64_t dev, uint32_t what) {
     bc_dev *d = bc_get(dev, BC_DEV);
     if (!d) return 0;
     switch (what) {
+        case 6: return 1; // CUDA fast paths in this module
         case 0: case 1: return d->total;
         case 2: return atomic_load(&d->allocated);
         case 5: return (uint64_t)getpagesize();
@@ -354,6 +355,8 @@ int32_t bc_library_new(uint64_t dev, uint64_t *out_lib) {
 static int bc_kernel_contract(const char *s, const uint32_t consts[5], uint32_t *words_mask,
                               uint32_t *req_tx, uint32_t *req_ty, uint32_t *req_tz) {
     *req_ty = 1; *req_tz = 1;
+    if (strcmp(s, "fork_kv") == 0) { *words_mask = 1u << 4; *req_tx = 256; return 1; }
+    if (strcmp(s, "pack_q4") == 0) { *words_mask = 1u << 1; *req_tx = 256; return 1; }
     if (strncmp(s, "mul_mm_pre_", 11) == 0) { *words_mask = 1u << 3; *req_tx = 256; return 1; }
     if (strncmp(s, "mul_mm_dec_", 11) == 0) {
         *words_mask = 1u << 3;
@@ -375,6 +378,7 @@ static int bc_kernel_contract(const char *s, const uint32_t consts[5], uint32_t 
     if (strncmp(s, "attn_prefix_", 12) == 0) { *words_mask = 1u << 5; *req_tx = consts[3]; return consts[3] > 0; }
     if (strcmp(s, "attn_merge") == 0) { *words_mask = 1u << 3; *req_tx = consts[3] / 4; return consts[3] >= 4; }
     if (strncmp(s, "attn_tail_", 10) == 0) { *words_mask = 1u << 5; *req_tx = 128; return 1; }
+    if (strncmp(s, "attn_rest_", 10) == 0) { *words_mask = (1u << 6) | (1u << 7); *req_tx = consts[3]; return consts[3] > 0; }
     if (strncmp(s, "attn_prefill_", 13) == 0) { *words_mask = (1u << 4) | (1u << 5); *req_tx = consts[3]; return consts[3] > 0; }
     return 0;
 }
