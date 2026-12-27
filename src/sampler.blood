@@ -81,8 +81,14 @@ priv fn sift(mut h: Vec<Cand>, at: u64) {
     }
 }
 
-/// The `k` best candidates, best first.
+/// The `k` best candidates, best first: larger logit, then smaller ID.
 priv fn top(logits: [f32], k: u64) -> Vec<Cand> {
+    // Past a quarter of the vocabulary, sorting everything beats the heap.
+    if 4 * k >= logits.len() { top_sorted(logits, k) } else { top_heap(logits, k) }
+}
+
+/// `top` with a heap of the `k` best seen so far.
+priv fn top_heap(logits: [f32], k: u64) -> Vec<Cand> {
     let h: Vec<Cand> = []
     for i in 0u64..k { h.push(Cand { id: i.to_u32(), logit: logits[i], p: 0.0f32 }) }
     let i = k / 2
@@ -98,6 +104,28 @@ priv fn top(logits: [f32], k: u64) -> Vec<Cand> {
     }
     h.sort_by(|a, b| if below(b, a) { .Less } else { .Greater })
     h
+}
+
+/// `top` by one sort of every token, on keys that order the way `below` does. With
+/// `top_k` 0 this is the whole vocabulary on every draw, and a closure sort is ~8x slower.
+priv fn top_sorted(logits: [f32], k: u64) -> Vec<Cand> {
+    let keys: Vec<u64> = []
+    for t in 0u64..logits.len() { keys.push((worse(logits[t]).to_u64() << 32) | t) }
+    keys.sort()
+    let c: Vec<Cand> = []
+    for i in 0u64..k {
+        let id = keys[i] & 0xFFFFFFFFu64
+        c.push(Cand { id: id.to_u32(), logit: logits[id], p: 0.0f32 })
+    }
+    c
+}
+
+/// A key that grows as `x` shrinks. `x` is not NaN, and -0 counts as 0, as `<` sees them.
+priv fn worse(x: f32) -> u32 {
+    let b = if x == 0.0f32 { 0u32 } else { x.to_bits() }
+    // Negative floats sort backwards as bits; flipping maps every float to an increasing u32.
+    let up = if (b >> 31) != 0 { b ^ 0xFFFFFFFFu32 } else { b | 0x80000000u32 }
+    up ^ 0xFFFFFFFFu32
 }
 
 /// Probabilities at `temperature`, normalized in f64. `c` is best first, and `c[0]` is not banned.
