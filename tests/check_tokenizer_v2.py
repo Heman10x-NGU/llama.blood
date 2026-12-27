@@ -26,6 +26,9 @@ EXTRA = [
     "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n", "<think", "<|im_start|", "[PAD151669] <|endoftext|>",
     "Hello नमस्ते 日本語 العربية Привет 한국어 🙂👩‍💻 done", "é e\u0301 ﬁ ǅ ſ's It'S they'LL we'Re I'M",
     "aaaaaaaaaaaaaaaaaaaaa abababababab ==========-----", " lead", "trail   ", "\n\n\n", " \n \t\r\n  x", "a\u00a0b\u3000c\u200bd",
+    # Long single pieces: overlapping ties, multibyte letters and the 20,000-byte round-trip case.
+    "a" * 257, "漢字" * 33,
+    "".join("q" if i % 7 == 0 else "x" for i in range(20_000)),
 ]
 PIECES = ["2026", "7", "42", " ", "  ", "\n", "\t", "the", " cat", "Über", "नमस्ते", "日本", "字", "مرحبا", "Привет", "🙂", "é", "'s", "'RE",
           "<think>", "</think>", "<|im_end|>", "<|eot_id|>", "<tool_call>", "...", "!?", "_x", "=", "½", "\u00a0", "aa", "<", "|>"]

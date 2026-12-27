@@ -5,6 +5,8 @@ namespace bcpp
 
 priv const HEAD_CHUNK: u64 = 16_777_216
 priv const NO_RANK: u32 = 4_294_967_295
+/// Below this many bytes, keep the cached scan to avoid tree setup.
+priv const BPE_TREE_MIN_BYTES: u64 = 64
 priv const TYPE_NORMAL: u32 = 1
 priv const TYPE_CONTROL: u32 = 3
 /// Such as `<think>` in Qwen3.
@@ -278,25 +280,29 @@ pub fn Tokenizer.decode(tok: Tokenizer, ids: [u32]) -> Vec<u8> {
     out
 }
 
-priv fn rank_of(tok: Tokenizer, key: Vec<u8>) -> u32 {
-    tok.rank.lookup(key) ?? NO_RANK
+/// Probe the byte slice directly, including for pairs that are absent from the vocabulary.
+priv fn rank_of(tok: Tokenizer, bytes: [u8]) -> u32 {
+    let i = tok.rank.index_of_slice(bytes) catch { std.NotFound { .. } => return NO_RANK }
+    tok.rank.values_view()[i]
 }
 
-/// The rank of parts `k` and `k + 1` of `word` joined. `key` is scratch space.
-priv fn pair_rank(tok: Tokenizer, word: [u8], ends: [u64], k: u64, mut key: Vec<u8>) -> u32 {
+/// The rank of parts `k` and `k + 1` of `word` joined.
+priv fn pair_rank(tok: Tokenizer, word: [u8], ends: [u64], k: u64) -> u32 {
     let st = if k == 0 { 0u64 } else { ends[k - 1] }
-    key.clear()
-    for i in st..ends[k + 1] { key.push(word[i]) }
-    rank_of(tok, key)
+    rank_of(tok, word[st..ends[k + 1]])
 }
 
 /// BPE on one pre-token: merge the adjacent pair with the lowest ID until none merges.
 priv fn bpe(tok: Tokenizer, word: [u8], mut out: Vec<u32>) {
-    let key: Vec<u8> = []
-    for b in word { key.push(b) }
-    let whole = rank_of(tok, key)
+    if word.len() == 0 { return }
+    let whole = rank_of(tok, word)
     if whole != NO_RANK {
         out.push(whole)
+        return
+    }
+    // The padded tree has fewer than 4 * n u32 entries. Bound its byte size before doubling.
+    if word.len() >= BPE_TREE_MIN_BYTES && word.len() <= std.u64.MAX / 16 {
+        bpe_tree(tok, word, mut out)
         return
     }
     // ends[k] is where part k stops; part k starts at ends[k - 1] (or 0).
@@ -304,7 +310,7 @@ priv fn bpe(tok: Tokenizer, word: [u8], mut out: Vec<u32>) {
     for i in 1u64..=word.len() { ends.push(i) }
     // ranks[k] is the rank of parts k and k + 1 joined. A merge changes at most two of them.
     let ranks: Vec<u32> = []
-    for k in 0u64..ends.len() - 1 { ranks.push(pair_rank(tok, word, ends, k, mut key)) }
+    for k in 0u64..ends.len() - 1 { ranks.push(pair_rank(tok, word, ends, k)) }
     while ends.len() > 1 {
         let best = NO_RANK
         let at: u64 = 0
@@ -317,14 +323,73 @@ priv fn bpe(tok: Tokenizer, word: [u8], mut out: Vec<u32>) {
         if best == NO_RANK { break }
         let _ = try ends.remove(at)
         let _ = try ranks.remove(at)
-        if at < ranks.len() { ranks[at] = pair_rank(tok, word, ends, at, mut key) }
-        if at > 0 { ranks[at - 1] = pair_rank(tok, word, ends, at - 1, mut key) }
+        if at < ranks.len() { ranks[at] = pair_rank(tok, word, ends, at) }
+        if at > 0 { ranks[at - 1] = pair_rank(tok, word, ends, at - 1) }
     }
     for k in 0u64..ends.len() {
         let st = if k == 0 { 0u64 } else { ends[k - 1] }
-        key.clear()
-        for i in st..ends[k] { key.push(word[i]) }
-        out.push(rank_of(tok, key))
+        out.push(rank_of(tok, word[st..ends[k]]))
+    }
+}
+
+/// The ancestors above an unchanged minimum are already correct.
+priv fn set_pair_rank(mut tree: Vec<u32>, leaf: u64, rank: u32) {
+    let i = leaf
+    let r = rank
+    while tree[i] != r {
+        tree[i] = r
+        if i == 1 { break }
+        i /= 2
+        r = std.num.min(tree[2 * i], tree[2 * i + 1])
+    }
+}
+
+/// Live part i spans word[i..next[i]]. Leaf base+i ranks it with its right neighbor.
+/// The last part, retired starts and padding have NO_RANK. Build once in linear time,
+/// then select and update in O(log n) per merge, plus the cost of hashing the spans.
+priv fn bpe_tree(tok: Tokenizer, word: [u8], mut out: Vec<u32>) {
+    let n = word.len()
+    let base: u64 = 1
+    while base < n { base *= 2 }
+    let tree: Vec<u32> = Vec.filled(2 * base, NO_RANK)
+    let prev: Vec<u64> = Vec.filled(n, n)
+    let next: Vec<u64> = Vec.filled(n, n)
+    for i in 0u64..n - 1 {
+        next[i] = i + 1
+        prev[i + 1] = i
+        tree[base + i] = rank_of(tok, word[i..i + 2])
+    }
+    let k = base
+    while k > 1 {
+        k -= 1
+        tree[k] = std.num.min(tree[2 * k], tree[2 * k + 1])
+    }
+    while tree[1] != NO_RANK {
+        // Power-of-two padding puts earlier starts on the left. Match the scan's leftmost tie.
+        let i = 1u64
+        while i < base {
+            i *= 2
+            if tree[i] != tree[1] { i += 1 }
+        }
+        i -= base
+        let j = next[i]
+        let end = next[j]
+        next[i] = end
+        if end < n { prev[end] = i }
+
+        // Retire j, then refresh only the pairs touching the merged part.
+        set_pair_rank(mut tree, base + j, NO_RANK)
+        let right = if end < n { rank_of(tok, word[i..next[end]]) } else { NO_RANK }
+        set_pair_rank(mut tree, base + i, right)
+        let left = prev[i]
+        if left < n {
+            set_pair_rank(mut tree, base + left, rank_of(tok, word[left..end]))
+        }
+    }
+    let i = 0u64
+    while i < n {
+        out.push(rank_of(tok, word[i..next[i]]))
+        i = next[i]
     }
 }
 

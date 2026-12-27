@@ -111,3 +111,141 @@ test "a very long word is encoded in reasonable time" {
         assert tok.decode(ids) == std.bytes.of_str(w)
     }
 }
+
+/// Encode-only vocabulary. The byte fallback is the identity and no merge contains z.
+priv fn bpe_fixture() -> Tokenizer {
+    let rank: Map<Vec<u8>, u32> = Map.new()
+    for b in 0u32..256 { rank.insert([b.to_u8()], b) }
+    let merges: Vec<str> = [
+        "aa", "ab", "bc", "ba", "aab", "aaaa", "baa", // 256..=262
+        "xy", "xyx",                                  // 263..=264
+        "é", "aé", "aé7", "7é",                      // 265..=268
+    ]
+    for i in 0u64..merges.len() {
+        rank.insert(std.bytes.of_str(merges[i]), 256u32 + i.to_u32())
+    }
+    Tokenizer {
+        rank: rank, vocab: [], special: [], bos: 0, eos: 0,
+        add_bos: false, max_digits: 3, eog: [],
+    }
+}
+
+/// Encode once. Splitting the input into separate calls would let aab and baa
+/// hit the whole-token shortcut instead of exercising opposite neighbor updates.
+priv fn bpe_pattern_error(tok: Tokenizer) -> str {
+    let segments = ["aaa", "aabc", "baa", "aab", "aaaaa"]
+    // aaa picks the left aa. In aabc, bc (258) beats the newly formed aab (260).
+    let want: Vec<Vec<u32>> = [
+        [256, 97, 122], [256, 258, 122], [262, 122], [260, 122], [261, 97, 122],
+    ]
+    let repeats = 12u64
+    let text: str = ""
+    for _i in 0u64..repeats {
+        for segment in segments { text.push(segment); text.push("z") }
+    }
+    let got = tok.encode_text(text)
+    let at = 0u64
+    for rep in 0u64..repeats {
+        for k in 0u64..segments.len() {
+            for id in want[k] {
+                if at >= got.len() { return "repeat $rep, ${segments[k]}, ID $at: missing $id" }
+                if got[at] != id { return "repeat $rep, ${segments[k]}, ID $at: expected $id, got ${got[at]}" }
+                at += 1
+            }
+        }
+    }
+    if at != got.len() { return "unexpected trailing ID $at: ${got[at]}" }
+    ""
+}
+
+test "BPE preserves leftmost ties and refreshes both neighbors in one long piece" {
+    assert bpe_pattern_error(bpe_fixture()) == ""
+}
+
+/// Report the first differing ID even when a long prefix matches.
+priv fn bpe_id_error(got: [u32], want: [u32], label: str) -> str {
+    for i in 0u64..want.len() {
+        if i >= got.len() { return "$label, ID $i: missing ${want[i]}" }
+        if got[i] != want[i] { return "$label, ID $i: expected ${want[i]}, got ${got[i]}" }
+    }
+    if got.len() > want.len() { return "$label, unexpected ID at ${want.len()}" }
+    ""
+}
+
+/// Exercise the same suffix alone and at the end of 63-, 64- and 65-byte pieces.
+priv fn bpe_suffix_error(suffix: str, ids: Vec<u32>) -> str {
+    let tok = bpe_fixture()
+    let len = std.bytes.of_str(suffix).len()
+    for n in [len, 63, 64, 65] {
+        if n < len { continue }
+        let pad = n - len
+        let text: str = ""
+        for _i in 0u64..pad { text.push("z") }
+        text.push(suffix)
+        let want = Vec.filled(pad, 122u32)
+        want.append_copy(ids)
+        let err = bpe_id_error(tok.encode_text(text), want, "$suffix at $n bytes")
+        if err != "" { return err }
+    }
+    ""
+}
+
+test "BPE replaces a stale priority even when the pair still merges" {
+    // After aa, the old ba (259) is now baa (262), so aab (260) must go first.
+    assert bpe_suffix_error("baab", [98u32, 260]) == ""
+}
+
+test "BPE discards the pair starting at a removed byte" {
+    // After aa, the ab starting at the second a is gone. The final ab beats aab.
+    assert bpe_suffix_error("aabab", [260u32, 257]) == ""
+}
+
+test "BPE refreshes the predecessor after two consecutive merges" {
+    // The second xy invalidates xyx at the first, still-live start.
+    assert bpe_suffix_error("xyxy", [263u32, 263]) == ""
+}
+
+test "BPE handles run remainders and inert input around power-of-two lengths" {
+    let tok = bpe_fixture()
+    for n in [63u64, 64, 65, 66, 127, 128, 129, 130, 255, 256, 257, 258] {
+        let word: str = ""
+        for _i in 0u64..n { word.push("a") }
+        let want = Vec.filled(n / 4, 261u32)
+        if n % 4 >= 2 { want.push(256) }
+        if n % 2 == 1 { want.push(97) }
+        assert bpe_id_error(tok.encode_text(word), want, "run of $n bytes") == ""
+    }
+    let inert: str = ""
+    for _i in 0u64..257 { inert.push("z") }
+    assert tok.encode_text(inert) == Vec.filled(257, 122u32)
+}
+
+test "BPE uses byte offsets for mixed-width letters next to digits" {
+    let tok = bpe_fixture()
+    // The middle piece ends in aé (three bytes). Neither aé7 nor 7é may cross the split.
+    for n in [63u64, 64, 65] {
+        let text: str = "é7"
+        let want: Vec<u32> = [265, 55]
+        for _i in 0u64..n - 3 { text.push("z"); want.push(122) }
+        text.push("aé7é")
+        want.append_copy([266u32, 55, 265])
+        assert bpe_id_error(tok.encode_text(text), want, "mixed piece of $n bytes") == ""
+    }
+}
+
+test "BPE returns the stored ID of a whole piece before considering pairs" {
+    // There is no qq entry, so pair merges cannot construct either whole token.
+    // The IDs deliberately differ from their positions in the rank map.
+    let tok = bpe_fixture()
+    let word: str = ""
+    for _i in 0u64..64 { word.push("q") }
+    tok.rank.insert(std.bytes.of_str(word), 4096)
+    tok.rank.insert(std.bytes.of_str("qqq"), 4095)
+    assert tok.encode_text(word) == [4096u32]
+    assert tok.encode_text("qqq") == [4095u32]
+
+    word.push("z")
+    let want = Vec.filled(64, 113u32)
+    want.push(122)
+    assert bpe_id_error(tok.encode_text(word), want, "whole piece plus z") == ""
+}
