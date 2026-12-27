@@ -125,15 +125,15 @@ def run(cmd: str, want_code: int = 0, want_text: str = "") -> None:
 
 @app.function(image=src, timeout=TIMEOUT, cpu=8)
 def cpu():
-    """A clean build without the CUDA kernels, then with them, on a machine without a GPU."""
+    """A clean build with the CPU backend, then one with the CUDA kernels, on a machine without a GPU."""
     run("blood check")
     run("blood build bcpp.main --release -o blood_cpp")
-    run("./blood_cpp selfcheck", 1, "no NVIDIA driver found")
-    run("grep -c 'built without CUDA kernels' blood_cpp", 0, "1")
+    run("./blood_cpp selfcheck", 0, "CPU backend")
+    run("grep -c 'built without the CUDA kernels' blood_cpp", 0, "1")
     run("bash tools/build_cuda.sh")
-    # The build must notice the new header, or a stale binary would have no kernels.
+    # The build must notice the new header, or a stale binary would still use the CPU.
     run("blood build bcpp.main --release -o blood_cpp")
-    run("grep -c 'built without CUDA kernels' blood_cpp", 1, "0")
+    run("grep -c 'built without the CUDA kernels' blood_cpp", 1, "0")
     run("./blood_cpp selfcheck", 1, "no NVIDIA driver found")
     run("blood build llama_blood_server.main --release -o llama-blood-server")
     run("objdump -p blood_cpp | grep NEEDED")

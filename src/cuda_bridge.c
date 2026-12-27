@@ -1,6 +1,8 @@
 // CUDA driver bridge: the bc_* functions of metal_bridge.h on Linux.
 // libcuda.so.1 is opened at run time, so the build needs no CUDA SDK and a machine without an
 // NVIDIA driver gets a clear error. Kernels come from kernels/cuda/*.cu through tools/build_cuda.sh.
+// On x86-64, a build without those kernels uses cpu_bridge.c in place of this file.
+#if !defined(__x86_64__) || __has_include("kernels/cuda/kernels_fatbin.h")
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -681,3 +683,4 @@ void bc_release(uint64_t h) {
     }
     free(p);
 }
+#endif
