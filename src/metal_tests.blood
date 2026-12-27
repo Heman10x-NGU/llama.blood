@@ -15,8 +15,8 @@ test "bridge runs one concurrent dispatch" {
         e.buf(0, x, 0)?
         e.buf(1, x, 0)?
         e.buf(2, y, 0)?
-        e.params(3, [16u32, 0u32, 0u32])?
-        e.dispatch([1u32, 1u32, 1u32], [16u32, 1u32, 1u32])?
+        e.params(3, [16u32, 1u32, 0u32])?
+        e.dispatch([1u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
         e.barrier()?
         e.submit()?
         let span = e.wait()?
