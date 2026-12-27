@@ -24,6 +24,7 @@ pub struct OpsPipes {
     priv tap_copy: Pipe
     priv dflash_conv: Pipe
     priv topk16: Pipe
+    priv dflash_select: Pipe
 }
 
 pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuError } {
@@ -50,6 +51,7 @@ pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuE
         tap_copy: g.pipeline("tap_copy", c)?,
         dflash_conv: g.pipeline("dflash_conv", c)?,
         topk16: g.pipeline("topk16", c)?,
+        dflash_select: g.pipeline("dflash_select", c)?,
     }
 }
 
@@ -230,4 +232,17 @@ pub fn OpsPipes.enc_topk16(p: OpsPipes, e: Enc, logits: At, out_ids: At, out_val
     e.buf(2, out_vals.buf, out_vals.off)?
     e.params(3, [n_rows, n_vocab, top_k])?
     e.dispatch([n_rows, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// GPU-resident DFlash2 greedy pairwise selector walk writing `[count, tok0, ...]`.
+pub fn OpsPipes.enc_dflash_select(p: OpsPipes, e: Enc, topk_ids: At, topk_vals: At, sel_gate: At, sel_prev: At, sel_next: At, out_toks: At, anchor_tok: u32, n_draft: u32, top_k: u32, rank: u32, p_min: f32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.dflash_select)?
+    e.buf(0, topk_ids.buf, topk_ids.off)?
+    e.buf(1, topk_vals.buf, topk_vals.off)?
+    e.buf(2, sel_gate.buf, sel_gate.off)?
+    e.buf(3, sel_prev.buf, sel_prev.off)?
+    e.buf(4, sel_next.buf, sel_next.off)?
+    e.buf(5, out_toks.buf, out_toks.off)?
+    e.params(6, [anchor_tok, n_draft, top_k, rank, p_min.to_bits()])?
+    e.dispatch([1u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
 }

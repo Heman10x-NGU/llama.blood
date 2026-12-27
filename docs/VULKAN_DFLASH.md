@@ -9,7 +9,7 @@
 Requires **Blood `0.0.25`** and **`glslc`** (`shaderc`). Runtime loads `libvulkan.so.1` via `dlopen` (no Vulkan SDK link dependency).
 
 ```sh
-bash tools/build_vulkan.sh                      # compiles 48 GLSL compute shaders -> kernels_spv.h
+bash tools/build_vulkan.sh                      # compiles 49 GLSL compute shaders -> kernels_spv.h
 blood pkg fetch                                 # once per clone
 blood build bcpp.main --release -o blood_cpp
 blood build llama_blood_server.main --release -o llama-blood-server
@@ -49,9 +49,10 @@ All GPU buffers use 64-bit `VK_KHR_buffer_device_address` pointers passed via sc
 | Path | Rows (`M`) | Kernel | Tile / Subgroup |
 |---|---:|---|---|
 | Base decode | `1` | `mul_mm_dec_q4_K_r1` | Zero-barrier SIMD32 GEMV (`uvec4`/`uvec2`, 4 rows/sg) |
-| Small batch / verify | `2..8` | `mul_mm_dec_coop_q4_K_r8` | XMX `8×16×64`, 64 thr, packed `uint` SLM (`5.5 KiB`) |
-| DFlash2 verify / B=16 | `9..16` | `mul_mm_dec_coop_q4_K_r16` | XMX `16×32×64`, 128 thr, packed `uint` SLM (`10.75 KiB`) |
-| Prompt prefill | `17..512` | `mul_mm_pre_coop_*` | XMX `64×64×64`, 256 thr, SIMD16, 13-layer chunks |
+| Small batch / verify | `2..8` | `mul_mm_dec_coop_q4_K_r8` | Unified XMX `8×32×64`, 64 thr, native FP16 dequant (`6.75 KiB` SLM) |
+| DFlash2 verify / B=16 | `9..16` | `mul_mm_dec_coop_q4_K_r16` | Unified XMX `16×64×64`, 128 thr, native FP16 dequant (`15.25 KiB` SLM) |
+| Prompt prefill | `17..512` | `mul_mm_pre_coop_*` | XMX `64×64×64`, 256 thr, packed `uint` SLM + vectorized Q4_K/BF16 |
+| DFlash2 selection | `1..15` | `topk16` + `dflash_select` | Single-pass exact top-16 + GPU-resident pairwise selector walk |
 
 Runtime environment overrides:
 - `LLAMA_BLOOD_NO_COOPMAT=1` — disable `VK_KHR_cooperative_matrix` kernels and fall back to scalar shaders.
@@ -65,10 +66,10 @@ Measured on `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (15.7 GB) + `dflash-Muse-Glimm
 
 | Workload | `llama.blood` Vulkan | `llama.cpp` Vulkan |
 |---|---:|---:|
-| Prefill (`pp161` peak / sustained) | **84.6 / 62.1 tok/s** | 51.6 tok/s (`KHR_coopmat`) |
-| Base decode (novel prose) | **3.9–4.3 tok/s** | 2.82 tok/s (no drafter) |
-| DFlash2 decode (code refactor, 256 tok) | **10.3 tok/s** (78% accept, 11.6 tok/step) | 11.1 tok/s |
-| DFlash2 decode (novel prose / reasoning) | **4.2–5.4 tok/s** (3.3–3.8 tok/step, up to 15/15 block hits) | — |
+| Prefill (`pp241` / `pp151`) | **93.4 / 83.6 tok/s** | 51.6 tok/s (`KHR_coopmat`) |
+| Base decode (no drafter) | **5.1 tok/s** (~80 GB/s DRAM) | 2.82 tok/s |
+| DFlash2 decode (code refactor, 128 tok) | **15.3 tok/s** (95% accept, `35.9 ms` draft) | 11.1 tok/s |
+| DFlash2 decode (novel prose / reasoning) | **8.9 tok/s** (5.8 tok/step, `44.3 ms` draft) | — |
 
 ## Verification & Static Analysis
 

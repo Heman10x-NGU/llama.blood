@@ -15,7 +15,7 @@ Package {
         }
         linux: Link {
             c_sources: ["vulkan_bridge.c"]
-            include_dirs: [".", "vk_inc"]
+            include_dirs: ["."]
             c_flags: ["-std=gnu23", "-O2", "-Wall", "-Wextra", "-Werror"]
             libs: ["dl", "pthread"]
         }

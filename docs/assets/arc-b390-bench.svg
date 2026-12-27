@@ -13,7 +13,6 @@
       .bar-blood { fill: #e81728; rx: 5; }
       .bar-dflash { fill: #3fb950; rx: 5; }
       .bar-llama { fill: #388bfd; rx: 5; }
-      .bar-old { fill: #484f58; rx: 5; }
       .track { fill: #21262d; rx: 5; }
     </style>
   </defs>
@@ -22,7 +21,7 @@
 
   <!-- Header -->
   <text x="24" y="34" class="title">Intel Arc B390 iGPU · Muse-Glimmer-1.5-30B-INT4-Q4_K</text>
-  <text x="24" y="54" class="sub">Vulkan 1.4 · 12 Xe3 cores · 62 GiB unified memory · Same machine &amp; GGUF vs llama.cpp Vulkan</text>
+  <text x="24" y="54" class="sub">Vulkan 1.3 BDA · 12 Xe3 cores · 62 GiB unified memory · Same machine &amp; GGUF vs llama.cpp Vulkan</text>
 
   <!-- Legend -->
   <rect x="520" y="20" width="12" height="12" rx="3" fill="#e81728"/>
@@ -35,22 +34,22 @@
   <!-- Section 1: Prefill -->
   <rect x="24" y="72" width="424" height="252" class="panel"/>
   <text x="42" y="98" class="sec">Prompt Prefill (tok/s · higher is better)</text>
-  <text x="42" y="116" class="note">Up to 6.7× faster than scalar Vulkan · +64% over llama.cpp</text>
+  <text x="42" y="116" class="note">7.4× faster than scalar Vulkan · +81% over llama.cpp</text>
 
-  <!-- Prefill bars (scale: max 90 tok/s -> width 290px) -->
-  <text x="42" y="148" class="lbl">llama.blood XMX coopmat (pp161 peak)</text>
+  <!-- Prefill bars (scale: max 100 tok/s -> width 290px) -->
+  <text x="42" y="148" class="lbl">llama.blood XMX packed-SLM (pp241)</text>
   <rect x="42" y="156" width="290" height="22" class="track"/>
-  <rect x="42" y="156" width="273" height="22" class="bar-blood"/>
-  <text x="342" y="172" class="val">84.6 tok/s</text>
+  <rect x="42" y="156" width="271" height="22" class="bar-blood"/>
+  <text x="342" y="172" class="val">93.4 tok/s</text>
 
-  <text x="42" y="204" class="lbl">llama.blood XMX coopmat (sustained)</text>
+  <text x="42" y="204" class="lbl">llama.blood XMX packed-SLM (pp151)</text>
   <rect x="42" y="212" width="290" height="22" class="track"/>
-  <rect x="42" y="212" width="200" height="22" class="bar-blood"/>
-  <text x="342" y="228" class="val">62.1 tok/s</text>
+  <rect x="42" y="212" width="242" height="22" class="bar-blood"/>
+  <text x="342" y="228" class="val">83.6 tok/s</text>
 
   <text x="42" y="260" class="lbl">llama.cpp Vulkan KHR_coopmat (pp128)</text>
   <rect x="42" y="268" width="290" height="22" class="track"/>
-  <rect x="42" y="268" width="166" height="22" class="bar-llama"/>
+  <rect x="42" y="268" width="150" height="22" class="bar-llama"/>
   <text x="342" y="284" class="val">51.6 tok/s</text>
 
   <text x="42" y="311" class="val-muted">Initial scalar Vulkan baseline: 12.6 tok/s</text>
@@ -58,29 +57,29 @@
   <!-- Section 2: Decode -->
   <rect x="468" y="72" width="428" height="252" class="panel"/>
   <text x="486" y="98" class="sec">Token Decode (tok/s · higher is better)</text>
-  <text x="486" y="116" class="note">+52% base decode over llama.cpp · 10.3 tok/s with DFlash2</text>
+  <text x="486" y="116" class="note">+81% base · +38% DFlash2 code over llama.cpp</text>
 
-  <!-- Decode bars (scale: max 12 tok/s -> width 290px) -->
-  <text x="486" y="144" class="lbl">llama.blood + DFlash2 (code refactor, 78% acc)</text>
+  <!-- Decode bars (scale: max 16 tok/s -> width 290px) -->
+  <text x="486" y="144" class="lbl">llama.blood + DFlash2 (code refactor, 95% acc)</text>
   <rect x="486" y="151" width="290" height="20" class="track"/>
-  <rect x="486" y="151" width="249" height="20" class="bar-dflash"/>
-  <text x="786" y="166" class="val">10.3 tok/s</text>
+  <rect x="486" y="151" width="277" height="20" class="bar-dflash"/>
+  <text x="786" y="166" class="val">15.3 tok/s</text>
 
   <text x="486" y="191" class="lbl">llama.cpp + DFlash2 (reference)</text>
   <rect x="486" y="198" width="290" height="20" class="track"/>
-  <rect x="486" y="198" width="268" height="20" class="bar-llama"/>
+  <rect x="486" y="198" width="201" height="20" class="bar-llama"/>
   <text x="786" y="213" class="val">11.1 tok/s</text>
 
   <text x="486" y="238" class="lbl">llama.blood + DFlash2 (novel prose / reasoning)</text>
   <rect x="486" y="245" width="290" height="20" class="track"/>
-  <rect x="486" y="245" width="131" height="20" class="bar-dflash"/>
-  <text x="786" y="260" class="val">5.4 tok/s</text>
+  <rect x="486" y="245" width="161" height="20" class="bar-dflash"/>
+  <text x="786" y="260" class="val">8.9 tok/s</text>
 
   <text x="486" y="285" class="lbl">llama.blood SIMD32 Q4_K base vs llama.cpp base</text>
   <rect x="486" y="292" width="290" height="10" class="track"/>
-  <rect x="486" y="292" width="104" height="10" class="bar-blood"/>
-  <text x="786" y="301" class="val">4.3 tok/s</text>
+  <rect x="486" y="292" width="92" height="10" class="bar-blood"/>
+  <text x="786" y="301" class="val">5.1 tok/s</text>
   <rect x="486" y="306" width="290" height="10" class="track"/>
-  <rect x="486" y="306" width="68" height="10" class="bar-llama"/>
+  <rect x="486" y="306" width="51" height="10" class="bar-llama"/>
   <text x="786" y="315" class="val-muted">2.82 tok/s</text>
 </svg>
