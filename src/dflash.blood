@@ -1,0 +1,582 @@
+/// DFlash2 block-diffusion speculative drafter (Muse Glimmer 1.5 30B compatible).
+///
+/// Shares the target model's `token_embd.weight` and `output.weight` directly on GPU, injects
+/// tapped target layer inputs via `fc.weight` + `enc.output_norm` into a 5-layer SWA KV cache,
+/// and runs a single non-causal noise-block pass `[anchor, MASK, ..., MASK]` followed by the
+/// top-k pairwise selector walk to produce up to `block_size - 1` draft tokens per step.
+namespace bcpp
+
+@derive(Copy)
+pub struct DFlashLayer {
+    pub attn_norm: TensorRef
+    pub attn_conv_base: TensorRef
+    pub attn_conv_proj: TensorRef
+    pub attn_q: TensorRef
+    pub attn_k: TensorRef
+    pub attn_v: TensorRef
+    pub attn_q_norm: TensorRef
+    pub attn_k_norm: TensorRef
+    pub attn_output: TensorRef
+    pub ffn_norm: TensorRef
+    pub ffn_conv_base: TensorRef
+    pub ffn_conv_proj: TensorRef
+    pub ffn_gate: TensorRef
+    pub ffn_up: TensorRef
+    pub ffn_down: TensorRef
+}
+
+pub struct DFlashConfig {
+    pub layers: u32
+    pub n_embd: u32
+    pub n_ff: u32
+    pub heads: u32
+    pub kv_heads: u32
+    pub head_dim: u32
+    pub n_vocab: u32
+    pub rope_base: f32
+    pub norm_eps: f32
+    pub swa_window: u32
+    pub block_size: u32
+    pub conv_kernel_size: u32
+    pub conv_group_size: u32
+    pub selector_rank: u32
+    pub selector_top_k: u32
+    pub mask_token_id: u32
+    pub target_layers: Vec<u32>
+}
+
+pub struct DFlashModel {
+    pub config: DFlashConfig
+    pub buf: Buf
+    pub file_len: u64
+    pub fc: TensorRef
+    pub enc_output_norm: TensorRef
+    pub output_norm: TensorRef
+    pub selector_hidden: TensorRef
+    pub selector_prev: TensorRef
+    pub selector_next: TensorRef
+    pub layers: Vec<DFlashLayer>
+}
+
+priv fn df_read_u32_array(head: [u8], key: str) -> Vec<u32> fails { GpuError } {
+    let .Some(ai) = gguf.get_array_info(head, key) else {
+        fail GpuError { message: "dflash: missing GGUF array $key" }
+    }
+    let out: Vec<u32> = []
+    let off = ai.data_offset
+    for _i in 0u64..ai.count {
+        match ai.elem_type {
+            gguf.ValueType.Uint32 => {
+                out.push(std.bytes.load_u32_le(head, off))
+                off += 4
+            }
+            gguf.ValueType.Int32 => {
+                let v = std.bytes.load_u32_le(head, off)
+                out.push(v)
+                off += 4
+            }
+            gguf.ValueType.Uint64 | gguf.ValueType.Int64 => {
+                let v = std.bytes.load_u64_le(head, off)
+                out.push(v.to_u32())
+                off += 8
+            }
+            _ => fail GpuError { message: "dflash: unsupported array element type for $key" }
+        }
+    }
+    out
+}
+
+priv fn df_tensor(index: Map<str, u64>, refs: [TensorRef], name: str) -> TensorRef fails { GpuError } {
+    let .Some(i) = index.lookup(name) else {
+        fail GpuError { message: "dflash: missing tensor $name" }
+    }
+    refs[i]
+}
+
+priv fn df_to_ref(t: gguf.TensorInfo, data_offset: u64) -> TensorRef {
+    let n_out: u64 = if t.n_dims >= 2 { t.dims[1] } else { 1u64 }
+    let extra: u64 = if t.n_dims >= 3 { t.dims[2] } else { 1u64 }
+    let total_rows = n_out * extra
+    TensorRef {
+        off: data_offset + t.offset,
+        ggml_type: t.elem_type,
+        n_in: t.dims[0].to_u32(),
+        n_out: total_rows.to_u32(),
+        row_bytes: (t.byte_len / total_rows).to_u32(),
+    }
+}
+
+pub fn DFlashModel.open(g: Gpu, path: str, target_cfg: Config) -> DFlashModel needs { GpuSys } fails { GpuError } {
+    let file_len: u64 = 0
+    let buf = g.map_file(path, mut file_len)?
+    let head = read_head(buf, file_len)?
+    let info = gguf.inspect(head, file_len)
+    if !info.is_ok() { fail GpuError { message: "dflash: invalid GGUF header in $path" } }
+    let .Some(arch) = gguf.get_str(head, "general.architecture") else {
+        fail GpuError { message: "dflash: missing general.architecture" }
+    }
+    if arch != "dflash" {
+        fail GpuError { message: "dflash: expected architecture dflash, got $arch" }
+    }
+
+    let index: Map<str, u64> = Map.new()
+    let refs: Vec<TensorRef> = []
+    let it = gguf.TensorIter.new(info)
+    while it.next(head) is .Some(t) {
+        let .Some(name) = t.name.to_str(head) else { fail GpuError { message: "dflash: non-UTF-8 tensor name" } }
+        index.insert(name, refs.len())
+        refs.push(df_to_ref(t, info.data_offset))
+    }
+
+    let layers_n = gguf.get_u32(head, "dflash.block_count") ?? 0u32
+    let n_embd = gguf.get_u32(head, "dflash.embedding_length") ?? 0u32
+    let n_ff = gguf.get_u32(head, "dflash.feed_forward_length") ?? 0u32
+    let heads = gguf.get_u32(head, "dflash.attention.head_count") ?? 0u32
+    let kv_heads = gguf.get_u32(head, "dflash.attention.head_count_kv") ?? heads
+    let head_dim = gguf.get_u32(head, "dflash.attention.key_length") ?? (if heads > 0 { n_embd / heads } else { 0u32 })
+    let rope_base = gguf.get_f32(head, "dflash.rope.freq_base") ?? 500000.0f32
+    let norm_eps = gguf.get_f32(head, "dflash.attention.layer_norm_rms_epsilon") ?? 1.0e-5f32
+    let swa_window = gguf.get_u32(head, "dflash.attention.sliding_window") ?? 0u32
+    let block_size = gguf.get_u32(head, "dflash.block_size") ?? 16u32
+    let conv_kernel = gguf.get_u32(head, "dflash.conv_kernel_size") ?? 2u32
+    let conv_group = gguf.get_u32(head, "dflash.conv_group_size") ?? 16u32
+    let sel_rank = gguf.get_u32(head, "dflash.selector_rank") ?? 256u32
+    let sel_topk = gguf.get_u32(head, "dflash.selector_top_k") ?? 16u32
+    let mask_id = gguf.get_u32(head, "tokenizer.ggml.mask_token_id") ?? 0u32
+    let target_layers = df_read_u32_array(head, "dflash.target_layers")?
+
+    if layers_n == 0 || n_embd != target_cfg.n_embd {
+        fail GpuError { message: "dflash: n_embd ($n_embd) does not match target (${target_cfg.n_embd})" }
+    }
+    if block_size < 2 || block_size > 16 {
+        fail GpuError { message: "dflash: unsupported block_size $block_size (want 2..16)" }
+    }
+    if conv_kernel != 2 || conv_group == 0 || n_embd % conv_group != 0 {
+        fail GpuError { message: "dflash: unsupported conv_kernel=$conv_kernel conv_group=$conv_group" }
+    }
+    if sel_topk == 0 || sel_topk > 32 {
+        fail GpuError { message: "dflash: unsupported selector_top_k=$sel_topk" }
+    }
+
+    let fc = df_tensor(index, refs, "fc.weight")?
+    let enc_output_norm = df_tensor(index, refs, "enc.output_norm.weight")?
+    let output_norm = df_tensor(index, refs, "output_norm.weight")?
+    let selector_hidden = df_tensor(index, refs, "selector_hidden.weight")?
+    let selector_prev = df_tensor(index, refs, "selector_predecessor.weight")?
+    let selector_next = df_tensor(index, refs, "selector_successor.weight")?
+
+    let layers: Vec<DFlashLayer> = []
+    for i in 0u32..layers_n {
+        layers.push(DFlashLayer {
+            attn_norm: df_tensor(index, refs, "blk.$i.attn_norm.weight")?,
+            attn_conv_base: df_tensor(index, refs, "blk.$i.attn_conv_base")?,
+            attn_conv_proj: df_tensor(index, refs, "blk.$i.attn_conv_proj.weight")?,
+            attn_q: df_tensor(index, refs, "blk.$i.attn_q.weight")?,
+            attn_k: df_tensor(index, refs, "blk.$i.attn_k.weight")?,
+            attn_v: df_tensor(index, refs, "blk.$i.attn_v.weight")?,
+            attn_q_norm: df_tensor(index, refs, "blk.$i.attn_q_norm.weight")?,
+            attn_k_norm: df_tensor(index, refs, "blk.$i.attn_k_norm.weight")?,
+            attn_output: df_tensor(index, refs, "blk.$i.attn_output.weight")?,
+            ffn_norm: df_tensor(index, refs, "blk.$i.ffn_norm.weight")?,
+            ffn_conv_base: df_tensor(index, refs, "blk.$i.ffn_conv_base")?,
+            ffn_conv_proj: df_tensor(index, refs, "blk.$i.ffn_conv_proj.weight")?,
+            ffn_gate: df_tensor(index, refs, "blk.$i.ffn_gate.weight")?,
+            ffn_up: df_tensor(index, refs, "blk.$i.ffn_up.weight")?,
+            ffn_down: df_tensor(index, refs, "blk.$i.ffn_down.weight")?,
+        })
+    }
+
+    DFlashModel {
+        config: DFlashConfig {
+            layers: layers_n,
+            n_embd: n_embd,
+            n_ff: n_ff,
+            heads: heads,
+            kv_heads: kv_heads,
+            head_dim: head_dim,
+            n_vocab: target_cfg.n_vocab,
+            rope_base: rope_base,
+            norm_eps: norm_eps,
+            swa_window: swa_window,
+            block_size: block_size,
+            conv_kernel_size: conv_kernel,
+            conv_group_size: conv_group,
+            selector_rank: sel_rank,
+            selector_top_k: sel_topk,
+            mask_token_id: mask_id,
+            target_layers: target_layers,
+        },
+        buf: buf,
+        file_len: file_len,
+        fc: fc,
+        enc_output_norm: enc_output_norm,
+        output_norm: output_norm,
+        selector_hidden: selector_hidden,
+        selector_prev: selector_prev,
+        selector_next: selector_next,
+        layers: layers,
+    }
+}
+
+pub struct DFlash {
+    pub config: DFlashConfig
+    pub ctx_len: u32
+    priv cap_ctx: u32
+    priv g: Gpu
+    priv w: Buf
+    priv tgt_w: Buf
+    priv tgt_embd: TensorRef
+    priv tgt_output: TensorRef
+    priv fc: TensorRef
+    priv enc_output_norm: TensorRef
+    priv output_norm: TensorRef
+    priv selector_hidden: TensorRef
+    priv selector_prev: TensorRef
+    priv selector_next: TensorRef
+    priv layers: Vec<DFlashLayer>
+    priv shape: Shape
+    priv ops: OpsPipes
+    priv tail: AttnTailPipes
+    priv mm_r1: MatmulPipes
+    priv mm_r8: MatmulPipes
+    priv mm_r16: MatmulPipes
+    priv mm_pre: MatmulPrePipes
+    priv inv_freq: Buf
+    priv ctx_k: Buf
+    priv ctx_v: Buf
+    priv x: Buf
+    priv xn: Buf
+    priv conv_buf: Buf
+    priv dyn_buf: Buf
+    priv q: Buf
+    priv qr: Buf
+    priv k: Buf
+    priv v: Buf
+    priv att: Buf
+    priv o: Buf
+    priv gate: Buf
+    priv up: Buf
+    priv act: Buf
+    priv logits: Buf
+    priv topk_ids: Buf
+    priv topk_vals: Buf
+    priv sel_gate: Buf
+    priv tokens: Buf
+    priv pos: Buf
+    priv row_base: Buf
+    priv io: Vec<u8>
+    priv sel_row: Vec<u8>
+}
+
+pub fn DFlash.open(move m: DFlashModel, mut tgt: Graph) -> DFlash needs { GpuSys } fails { GpuError } {
+    let g = tgt.gpu()
+    let c = m.config
+    tgt.enable_tap(c.target_layers.clone())?
+
+    let s = Shape { rows: 1, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK }
+    let ops = OpsPipes.open(g, s)?.split_rope()
+    let tail = AttnTailPipes.open(g, s)?
+    let mm_r1 = MatmulPipes.open(g, s)?
+    let mm_r8 = MatmulPipes.open(g, Shape { rows: 8, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK })?
+    let mm_r16 = MatmulPipes.open(g, Shape { rows: 16, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK })?
+    let mm_pre = MatmulPrePipes.open(g, s)?
+
+    let half = c.head_dim.to_u64() / 2
+    let inv: Vec<u8> = []
+    for i in 0u64..half {
+        let f = std.f64.pow(c.rope_base.to_f64(), -((2 * i).to_f64() / c.head_dim.to_f64())).to_f32()
+        inv.push_u32_le(f.to_bits())
+    }
+    let inv_freq = g.buffer(half * 4)?
+    inv_freq.write(0, inv)?
+
+    // Capacity matches target prefix + block_size so noise-block K/V fits at [pos0 .. pos0 + block_size).
+    let cap_ctx = tgt.max_prefix + c.block_size + 16
+    let l = c.layers.to_u64()
+    let gd = c.kv_heads.to_u64() * c.head_dim.to_u64()
+    let hd = c.heads.to_u64() * c.head_dim.to_u64()
+    let e = c.n_embd.to_u64()
+    let f = c.n_ff.to_u64()
+    let nb = PREFILL_CHUNK.to_u64()
+    let bs = c.block_size.to_u64()
+    let conv_proj_dim = (2 * c.conv_kernel_size * (c.n_embd / c.conv_group_size)).to_u64()
+
+    let ctx_bytes = 2 * l * gd * cap_ctx.to_u64()
+    DFlash {
+        config: c,
+        ctx_len: 0,
+        cap_ctx: cap_ctx,
+        g: g,
+        w: m.buf,
+        tgt_w: tgt.weight_buf(),
+        tgt_embd: tgt.tok_embd_ref(),
+        tgt_output: tgt.lm_head_ref(),
+        fc: m.fc,
+        enc_output_norm: m.enc_output_norm,
+        output_norm: m.output_norm,
+        selector_hidden: m.selector_hidden,
+        selector_prev: m.selector_prev,
+        selector_next: m.selector_next,
+        layers: m.layers,
+        shape: s,
+        ops: ops,
+        tail: tail,
+        mm_r1: mm_r1,
+        mm_r8: mm_r8,
+        mm_r16: mm_r16,
+        mm_pre: mm_pre,
+        inv_freq: inv_freq,
+        ctx_k: g.buffer(ctx_bytes)?,
+        ctx_v: g.buffer(ctx_bytes)?,
+        x: g.buffer(nb * e * 4)?,
+        xn: g.buffer(nb * e * 4)?,
+        conv_buf: g.buffer(bs * e * 4)?,
+        dyn_buf: g.buffer(bs * conv_proj_dim * 4)?,
+        q: g.buffer(bs * hd * 4)?,
+        qr: g.buffer(bs * hd * 4)?,
+        k: g.buffer(nb * gd * 4)?,
+        v: g.buffer(nb * gd * 4)?,
+        att: g.buffer(bs * hd * 4)?,
+        o: g.buffer(bs * e * 4)?,
+        gate: g.buffer(bs * f * 4)?,
+        up: g.buffer(bs * f * 4)?,
+        act: g.buffer(bs * f * 4)?,
+        logits: g.buffer(bs * c.n_vocab.to_u64() * 4)?,
+        topk_ids: g.buffer(bs * c.selector_top_k.to_u64() * 4)?,
+        topk_vals: g.buffer(bs * c.selector_top_k.to_u64() * 4)?,
+        sel_gate: g.buffer(bs * c.selector_rank.to_u64() * 4)?,
+        tokens: g.buffer(bs * 4)?,
+        pos: g.buffer(nb * 4)?,
+        row_base: g.buffer(nb * 4)?,
+        io: [],
+        sel_row: Vec.filled(c.selector_rank.to_u64() * 2, 0u8),
+    }
+}
+
+pub fn DFlash.truncate(mut df: DFlash, n: u32) {
+    if n < df.ctx_len { df.ctx_len = n }
+}
+
+pub fn DFlash.reset(mut df: DFlash) { df.ctx_len = 0 }
+
+priv fn DFlash.put_u32s(mut df: DFlash, b: Buf, vals: [u32]) needs { GpuSys } fails { GpuError } {
+    df.io.clear()
+    for v in vals { df.io.push_u32_le(v) }
+    b.write(0, df.io)?
+}
+
+priv fn DFlash.mat(df: DFlash, e: Enc, w: Buf, t: TensorRef, x: At, y: At, n: u32) needs { GpuSys } fails { GpuError } {
+    if n == 1 && t.ggml_type == 12 {
+        df.mm_r1.enc(e, w, t, x, y, 1)?
+    } else if n <= 8 && t.ggml_type == 12 {
+        df.mm_r8.enc(e, w, t, x, y, n)?
+    } else if n <= 16 && t.ggml_type == 12 {
+        df.mm_r16.enc(e, w, t, x, y, n)?
+    } else {
+        df.mm_pre.enc(e, w, t, x, y, n)?
+    }
+}
+
+/// Projects `n` tapped target hidden-state rows from `tap_buf` through `fc` + `enc.output_norm`
+/// and injects their K/V into the 5-layer DFlash KV cache at positions `pos0 .. pos0 + n - 1`.
+pub fn DFlash.inject(mut df: DFlash, tap_buf: Buf, pos0: u32, n: u32) needs { GpuSys } fails { GpuError } {
+    if n == 0 { return }
+    if pos0.to_u64() + n.to_u64() > df.cap_ctx.to_u64() {
+        fail GpuError { message: "dflash inject overflows context cache (${pos0 + n} > ${df.cap_ctx})" }
+    }
+    let c = df.config
+    let d = c.head_dim
+    let ps: Vec<u32> = [pos0 + i for i in 0u32..n]
+    let rb: Vec<u32> = [(pos0 + i) * d for i in 0u32..n]
+    df.put_u32s(df.pos, ps)?
+    df.put_u32s(df.row_base, rb)?
+
+    let layer_bytes = 2 * c.kv_heads.to_u64() * df.cap_ctx.to_u64() * c.head_dim.to_u64()
+    let e = df.g.begin()?
+    // 1. fc.weight [33280 -> 6656] + enc.output_norm
+    df.mat(e, df.w, df.fc, at(tap_buf, 0), at(df.x, 0), n)?
+    e.barrier()?
+    df.ops.enc_rms_norm(e, at(df.x, 0), at(df.w, df.enc_output_norm.off), at(df.xn, 0), n, c.n_embd, c.norm_eps)?
+    e.barrier()?
+    // 2. Inject K/V for each of the 5 draft layers
+    for li in 0u64..df.layers.len() {
+        let ly = df.layers[li]
+        let kv_off = li * layer_bytes
+        df.mat(e, df.w, ly.attn_k, at(df.xn, 0), at(df.k, 0), n)?
+        df.mat(e, df.w, ly.attn_v, at(df.xn, 0), at(df.v, 0), n)?
+        e.barrier()?
+        df.ops.enc_rms_norm(e, at(df.k, 0), at(df.w, ly.attn_k_norm.off), at(df.k, 0), n * c.kv_heads, c.head_dim, c.norm_eps)?
+        e.barrier()?
+        df.ops.enc_kv_store(e, df.shape, at(df.k, 0), at(df.v, 0), at(df.ctx_k, kv_off), at(df.ctx_v, kv_off),
+            at(df.inv_freq, 0), at(df.pos, 0), at(df.row_base, 0), n, df.cap_ctx * c.head_dim)?
+        e.barrier()?
+    }
+    e.submit()?
+    let _ = e.wait()?
+    df.ctx_len = pos0 + n
+}
+
+priv fn bf16_to_f32(b: [u8], off: u64) -> f32 {
+    let lo = b[off].to_u32()
+    let hi = b[off + 1].to_u32()
+    std.f32.from_bits((lo | (hi << 8)) << 16)
+}
+
+/// Runs one DFlash2 noise-block forward pass `[anchor_tok, MASK, ..., MASK]` at `pos0`
+/// and walks the top-k selector lattice to return up to `max_draft` greedy draft tokens.
+pub fn DFlash.draft(mut df: DFlash, anchor_tok: u32, pos0: u32, max_draft: u32, p_min: f32) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    let c = df.config
+    let n_draft = std.num.min(max_draft, c.block_size - 1)
+    if n_draft == 0 { return [] }
+    let b = n_draft + 1
+    if pos0.to_u64() + b.to_u64() > df.cap_ctx.to_u64() {
+        return []
+    }
+
+    let toks: Vec<u32> = [anchor_tok]
+    for _i in 0u32..n_draft { toks.push(c.mask_token_id) }
+    let ps: Vec<u32> = [pos0 + i for i in 0u32..b]
+    let rb: Vec<u32> = [(pos0 + i) * c.head_dim for i in 0u32..b]
+    df.put_u32s(df.tokens, toks)?
+    df.put_u32s(df.pos, ps)?
+    df.put_u32s(df.row_base, rb)?
+
+    let layer_bytes = 2 * c.kv_heads.to_u64() * df.cap_ctx.to_u64() * c.head_dim.to_u64()
+    // Bit 31 enables non-causal attention across the noise block while honoring SWA on past context.
+    let swa_nc = c.swa_window | 0x80000000u32
+    let a = AttnParams {
+        prefix_len: pos0 + b, prefix_cap: df.cap_ctx, tail_cap: 0, agent_stride: 0,
+        n_prefix_parts: 0, n_parts: 0, scale: 1.0f32 / std.f32.sqrt(c.head_dim.to_f32()), pos0: pos0,
+        swa_window: swa_nc,
+    }
+
+    let e = df.g.begin()?
+    // Embed [anchor, MASK, ..., MASK] using the target model's token_embd (no embd_rms_norm).
+    df.ops.enc_embed(e, df.tgt_w, df.tgt_embd, at(df.tokens, 0), at(df.x, 0), b)?
+    e.barrier()?
+
+    for li in 0u64..df.layers.len() {
+        let ly = df.layers[li]
+        let kv_off = li * layer_bytes
+        // Pre-attn norm + dynamic grouped conv (side 0)
+        df.ops.enc_rms_norm(e, at(df.x, 0), at(df.w, ly.attn_norm.off), at(df.xn, 0), b, c.n_embd, c.norm_eps)?
+        e.barrier()?
+        df.mat(e, df.w, ly.attn_conv_proj, at(df.xn, 0), at(df.dyn_buf, 0), b)?
+        e.barrier()?
+        df.ops.enc_dflash_conv(e, at(df.xn, 0), at(df.dyn_buf, 0), at(df.w, ly.attn_conv_base.off), at(df.conv_buf, 0), b, c.n_embd, c.conv_group_size, 0)?
+        e.barrier()?
+        // Q, K, V + QK-Norm + split-RoPE + store ephemeral block K/V at [pos0 .. pos0 + b)
+        df.mat(e, df.w, ly.attn_q, at(df.conv_buf, 0), at(df.q, 0), b)?
+        df.mat(e, df.w, ly.attn_k, at(df.conv_buf, 0), at(df.k, 0), b)?
+        df.mat(e, df.w, ly.attn_v, at(df.conv_buf, 0), at(df.v, 0), b)?
+        e.barrier()?
+        df.ops.enc_rms_norm(e, at(df.q, 0), at(df.w, ly.attn_q_norm.off), at(df.q, 0), b * c.heads, c.head_dim, c.norm_eps)?
+        df.ops.enc_rms_norm(e, at(df.k, 0), at(df.w, ly.attn_k_norm.off), at(df.k, 0), b * c.kv_heads, c.head_dim, c.norm_eps)?
+        e.barrier()?
+        df.ops.enc_rope_q(e, df.shape, at(df.q, 0), at(df.qr, 0), at(df.inv_freq, 0), at(df.pos, 0), b)?
+        df.ops.enc_kv_store(e, df.shape, at(df.k, 0), at(df.v, 0), at(df.ctx_k, kv_off), at(df.ctx_v, kv_off),
+            at(df.inv_freq, 0), at(df.pos, 0), at(df.row_base, 0), b, df.cap_ctx * c.head_dim)?
+        e.barrier()?
+        // Non-causal attention over [context .. pos0 + b)
+        df.tail.enc_prefill(e, df.shape, a, at(df.qr, 0), at(df.ctx_k, kv_off), at(df.ctx_v, kv_off), at(df.att, 0), b)?
+        e.barrier()?
+        // Output projection + dynamic grouped conv (side 1) + residual add
+        df.mat(e, df.w, ly.attn_output, at(df.att, 0), at(df.o, 0), b)?
+        e.barrier()?
+        df.ops.enc_dflash_conv(e, at(df.o, 0), at(df.dyn_buf, 0), at(df.w, ly.attn_conv_base.off), at(df.conv_buf, 0), b, c.n_embd, c.conv_group_size, 1)?
+        e.barrier()?
+        df.ops.enc_add(e, at(df.x, 0), at(df.conv_buf, 0), at(df.x, 0), b * c.n_embd)?
+        e.barrier()?
+
+        // Pre-FFN norm + dynamic grouped conv (side 0)
+        df.ops.enc_rms_norm(e, at(df.x, 0), at(df.w, ly.ffn_norm.off), at(df.xn, 0), b, c.n_embd, c.norm_eps)?
+        e.barrier()?
+        df.mat(e, df.w, ly.ffn_conv_proj, at(df.xn, 0), at(df.dyn_buf, 0), b)?
+        e.barrier()?
+        df.ops.enc_dflash_conv(e, at(df.xn, 0), at(df.dyn_buf, 0), at(df.w, ly.ffn_conv_base.off), at(df.conv_buf, 0), b, c.n_embd, c.conv_group_size, 0)?
+        e.barrier()?
+        // SwiGLU FFN + dynamic grouped conv (side 1) + residual add
+        df.mat(e, df.w, ly.ffn_gate, at(df.conv_buf, 0), at(df.gate, 0), b)?
+        df.mat(e, df.w, ly.ffn_up, at(df.conv_buf, 0), at(df.up, 0), b)?
+        e.barrier()?
+        df.ops.enc_swiglu(e, at(df.gate, 0), at(df.up, 0), at(df.act, 0), b * c.n_ff)?
+        e.barrier()?
+        df.mat(e, df.w, ly.ffn_down, at(df.act, 0), at(df.o, 0), b)?
+        e.barrier()?
+        df.ops.enc_dflash_conv(e, at(df.o, 0), at(df.dyn_buf, 0), at(df.w, ly.ffn_conv_base.off), at(df.conv_buf, 0), b, c.n_embd, c.conv_group_size, 1)?
+        e.barrier()?
+        df.ops.enc_add(e, at(df.x, 0), at(df.conv_buf, 0), at(df.x, 0), b * c.n_embd)?
+        e.barrier()?
+    }
+
+    // Final norm on positions 1..n_draft, shared target lm_head, top-k, and selector_hidden gate.
+    let row1_off = c.n_embd.to_u64() * 4
+    df.ops.enc_rms_norm(e, at(df.x, row1_off), at(df.w, df.output_norm.off), at(df.xn, 0), n_draft, c.n_embd, c.norm_eps)?
+    e.barrier()?
+    df.mat(e, df.tgt_w, df.tgt_output, at(df.xn, 0), at(df.logits, 0), n_draft)?
+    df.mat(e, df.w, df.selector_hidden, at(df.xn, 0), at(df.sel_gate, 0), n_draft)?
+    e.barrier()?
+    df.ops.enc_topk16(e, at(df.logits, 0), at(df.topk_ids, 0), at(df.topk_vals, 0), n_draft, c.n_vocab, c.selector_top_k)?
+    e.submit()?
+    let _ = e.wait()?
+
+    // Read top-k candidate IDs, unary logits, and selector gates (tiny: ~17 KB total).
+    let tk = c.selector_top_k.to_u64()
+    let rk = c.selector_rank.to_u64()
+    let nd = n_draft.to_u64()
+
+    let id_bytes: Vec<u8> = Vec.filled(nd * tk * 4, 0u8)
+    let val_bytes: Vec<u8> = Vec.filled(nd * tk * 4, 0u8)
+    let gate_bytes: Vec<u8> = Vec.filled(nd * rk * 4, 0u8)
+    df.topk_ids.read(0, mut id_bytes)?
+    df.topk_vals.read(0, mut val_bytes)?
+    df.sel_gate.read(0, mut gate_bytes)?
+
+    // Greedy walk over the DFlash2 selector lattice (exact equivalent to build_dflash2_selector).
+    let out: Vec<u32> = []
+    let prev_tok = anchor_tok
+    let cond: Vec<f32> = Vec.filled(rk, 0.0f32)
+    let scores: Vec<f32> = Vec.filled(tk, 0.0f32)
+    let row_bytes = rk * 2
+
+    for i in 0u64..nd {
+        // cond = selector_predecessor[prev_tok] * gate[i]
+        df.w.read(df.selector_prev.off + prev_tok.to_u64() * row_bytes, mut df.sel_row)?
+        let g_base = i * rk * 4
+        for j in 0u64..rk {
+            let p_val = bf16_to_f32(df.sel_row, j * 2)
+            let g_val = std.f32.from_bits(std.bytes.load_u32_le(gate_bytes, g_base + j * 4))
+            cond[j] = p_val * g_val
+        }
+
+        let best_k: u64 = 0
+        let best_s = std.f32.from_bits(0xFF800000u32)
+        for k in 0u64..tk {
+            let idx = (i * tk + k) * 4
+            let cid = std.bytes.load_u32_le(id_bytes, idx)
+            let unary = std.f32.from_bits(std.bytes.load_u32_le(val_bytes, idx))
+            df.w.read(df.selector_next.off + cid.to_u64() * row_bytes, mut df.sel_row)?
+            let acc: f32 = 0.0f32
+            for j in 0u64..rk {
+                acc += bf16_to_f32(df.sel_row, j * 2) * cond[j]
+            }
+            let sc = acc + unary
+            scores[k] = sc
+            if sc > best_s {
+                best_s = sc
+                best_k = k
+            }
+        }
+
+        if p_min > 0.0f32 {
+            let sum: f32 = 0.0f32
+            for k in 0u64..tk { sum += std.f32.exp(scores[k] - best_s) }
+            if 1.0f32 / sum < p_min { break }
+        }
+
+        let chosen = std.bytes.load_u32_le(id_bytes, (i * tk + best_k) * 4)
+        out.push(chosen)
+        prev_tok = chosen
+    }
+    out
+}

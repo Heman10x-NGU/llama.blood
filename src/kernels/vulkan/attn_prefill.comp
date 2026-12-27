@@ -39,11 +39,14 @@ void main() {
     uint64_t k_head = pc.k + uint64_t(g) * uint64_t(pc.prefix_cap) * uint64_t(C_HEAD_DIM) * 2ul;
     uint64_t v_head = pc.v + uint64_t(g) * uint64_t(pc.prefix_cap) * uint64_t(C_HEAD_DIM) * 2ul;
 
+    uint swa = pc.swa_window & 0x7FFFFFFFu;
+    bool non_causal = (pc.swa_window & 0x80000000u) != 0u;
+
     uint t_min = 0u;
-    if (pc.swa_window > 0u && pc.pos0 + q0 + 1u > pc.swa_window) {
-        t_min = pc.pos0 + q0 + 1u - pc.swa_window;
+    if (swa > 0u && pc.pos0 + q0 + 1u > swa) {
+        t_min = pc.pos0 + q0 + 1u - swa;
     }
-    uint t_max = pc.pos0 + q0 + count;
+    uint t_max = non_causal ? (pc.pos0 + pc.n) : (pc.pos0 + q0 + count);
 
     uint M = count * R;
     for (uint r0 = 0u; r0 < M; r0 += 8u) {
@@ -81,8 +84,8 @@ void main() {
             barrier();
 
             for (uint j = 0u; j < cnt; j++) {
-                if (t > qpos[j]) continue;
-                if (pc.swa_window > 0u && (qpos[j] - t) >= pc.swa_window) continue;
+                if (!non_causal && t > qpos[j]) continue;
+                if (swa > 0u && qpos[j] >= t && (qpos[j] - t) >= swa) continue;
                 float dot_val = 0.0;
                 for (uint sg = 0u; sg < gl_NumSubgroups; sg++) dot_val += sm_dot[j][sg];
                 float score = dot_val * scale;

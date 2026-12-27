@@ -65,8 +65,12 @@ pub struct Engine {
     pub kv_saved: u64
     /// The cache was asked for this group's blocks already.
     pub kv_probed: bool
-    /// Max draft tokens per step for lossless n-gram self-speculative decoding (0..7, 0 off).
+    /// Max draft tokens per step for lossless speculative decoding (0..15, 0 off).
     pub draft: u32
+    /// Confidence cutoff for DFlash2 drafting (0.0 disables).
+    pub draft_p_min: f32
+    /// Optional DFlash2 neural drafter, loaded when `--draft-model` is given.
+    pub dflash: Option<bcpp.DFlash>
 }
 
 /// What a decode step feeds one row.
@@ -213,6 +217,10 @@ priv fn Engine.start_group(mut en: Engine, now: u64) -> bool {
     let had = en.gr.prefix_len.to_u64()
     let keep = std.num.min(common_prefix(en.shared, prompts[0]), std.num.min(share, had))
     en.gr.truncate(keep.to_u32()) ?? en.gr.reset()
+    if std.mem.take(mut en.dflash) is .Some(df) {
+        df.truncate(en.gr.prefix_len)
+        en.dflash = .Some(move df)
+    }
     en.shared = prompts[0].view_of()[0..share].to_vec()
     en.kv_group(en.gr.prefix_len.to_u64())
     for p in picked { en.place(waiting[p]) }
@@ -254,7 +262,14 @@ priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.
     let have = en.gr.prefix_len.to_u64()
     if have < en.shared.len() {
         let to = std.num.min(en.shared.len(), have + bcpp.PREFILL_CHUNK.to_u64())
-        en.gr.prefill(en.shared.view_of()[have..to])?
+        if std.mem.take(mut en.dflash) is .Some(df) {
+            let pos0 = en.gr.prefix_len
+            en.gr.prefill_one_chunk(en.shared.view_of()[have..to])?
+            df.inject(en.gr.tap_buffer(), pos0, (to - have).to_u32())?
+            en.dflash = .Some(move df)
+        } else {
+            en.gr.prefill(en.shared.view_of()[have..to])?
+        }
         return
     }
     if en.draft > 0 && en.count(Phase.Running) == 1 {
@@ -273,21 +288,47 @@ priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.
             } else {
                 en.gens[idx].last
             }
-            let cand = bcpp.ngram_draft(en.gens[idx].hist, max_d)
+            let pos0 = en.gr.prefix_len
+            let cand: Vec<u32> = []
+            let used_dflash = false
+            if std.mem.take(mut en.dflash) is .Some(df) {
+                used_dflash = true
+                if en.gens[idx].reply.made > 0 && df.ctx_len == pos0 && max_d > 0 {
+                    cand = df.draft(cur, pos0, max_d.to_u32(), en.draft_p_min)?
+                }
+                en.dflash = .Some(move df)
+            } else {
+                cand = bcpp.ngram_draft(en.gens[idx].hist, max_d)
+            }
             let batch: Vec<u32> = [cur]
             for c in cand { batch.push(c) }
             let preds = en.gr.verify_step(batch)?
             let n_acc: u64 = 0
+            let stopped = false
             while n_acc < cand.len() && preds[n_acc] == cand[n_acc] {
                 en.shared.push(batch[n_acc])
                 en.gr.advance_prefix(1)?
                 en.accept(idx, preds[n_acc])
                 n_acc += 1
-                if en.gens[idx].phase != Phase.Running { return }
+                if en.gens[idx].phase != Phase.Running {
+                    stopped = true
+                    break
+                }
             }
-            en.shared.push(batch[n_acc])
-            en.gr.advance_prefix(1)?
-            en.accept(idx, preds[n_acc])
+            if !stopped {
+                en.shared.push(batch[n_acc])
+                en.gr.advance_prefix(1)?
+                en.accept(idx, preds[n_acc])
+            }
+            if used_dflash {
+                if std.mem.take(mut en.dflash) is .Some(df) {
+                    let conf = (n_acc + if stopped { 0u64 } else { 1u64 }).to_u32()
+                    if df.ctx_len == pos0 && conf > 0 {
+                        df.inject(en.gr.tap_buffer(), pos0, conf)?
+                    }
+                    en.dflash = .Some(move df)
+                }
+            }
             return
         }
     }
@@ -369,6 +410,10 @@ priv fn Engine.fail_running(mut en: Engine, message: str) {
     }
     en.shared = []
     en.gr.reset()
+    if std.mem.take(mut en.dflash) is .Some(df) {
+        df.reset()
+        en.dflash = .Some(move df)
+    }
     en.kv_group(0)
 }
 

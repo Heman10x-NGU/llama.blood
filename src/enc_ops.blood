@@ -21,6 +21,9 @@ pub struct OpsPipes {
     priv sigmoid_mul: Pipe
     priv logit_softcap: Pipe
     priv argmax: Pipe
+    priv tap_copy: Pipe
+    priv dflash_conv: Pipe
+    priv topk16: Pipe
 }
 
 pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuError } {
@@ -44,6 +47,9 @@ pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuE
         sigmoid_mul: g.pipeline("sigmoid_mul", c)?,
         logit_softcap: g.pipeline("logit_softcap", c)?,
         argmax: g.pipeline("argmax", c)?,
+        tap_copy: g.pipeline("tap_copy", c)?,
+        dflash_conv: g.pipeline("dflash_conv", c)?,
+        topk16: g.pipeline("topk16", c)?,
     }
 }
 
@@ -198,4 +204,36 @@ pub fn OpsPipes.enc_argmax(p: OpsPipes, e: Enc, logits: At, tokens: At, n_rows: 
     e.buf(1, tokens.buf, tokens.off)?
     e.params(2, [n_vocab, n_rows, 0u32])?
     e.dispatch([n_rows, 1u32, 1u32], [1024u32, 1u32, 1u32])?
+}
+
+/// Copies `[n_rows, n_embd]` from `src` into tap slot `tap_idx` of `dst` (`[n_rows, n_taps * n_embd]`).
+pub fn OpsPipes.enc_tap_copy(p: OpsPipes, e: Enc, src: At, dst: At, n_rows: u32, n_embd: u32, n_taps: u32, tap_idx: u32) needs { GpuSys } fails { GpuError } {
+    let total = n_rows * n_embd
+    e.pipe(p.tap_copy)?
+    e.buf(0, src.buf, src.off)?
+    e.buf(1, dst.buf, dst.off)?
+    e.params(2, [n_rows, n_embd, n_taps, tap_idx])?
+    e.dispatch([(total + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// DFlash2 dynamic grouped depthwise causal conv (kernel_size=2) for `side` (0=in, 1=out).
+pub fn OpsPipes.enc_dflash_conv(p: OpsPipes, e: Enc, hidden: At, dyn: At, base: At, out: At, n_rows: u32, n_embd: u32, group_size: u32, side: u32) needs { GpuSys } fails { GpuError } {
+    let total = n_rows * n_embd
+    e.pipe(p.dflash_conv)?
+    e.buf(0, hidden.buf, hidden.off)?
+    e.buf(1, dyn.buf, dyn.off)?
+    e.buf(2, base.buf, base.off)?
+    e.buf(3, out.buf, out.off)?
+    e.params(4, [n_rows, n_embd, group_size, side])?
+    e.dispatch([(total + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// Selects per-row top-k token IDs and logit values from `logits [n_rows, n_vocab]`.
+pub fn OpsPipes.enc_topk16(p: OpsPipes, e: Enc, logits: At, out_ids: At, out_vals: At, n_rows: u32, n_vocab: u32, top_k: u32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.topk16)?
+    e.buf(0, logits.buf, logits.off)?
+    e.buf(1, out_ids.buf, out_ids.off)?
+    e.buf(2, out_vals.buf, out_vals.off)?
+    e.params(3, [n_rows, n_vocab, top_k])?
+    e.dispatch([n_rows, 1u32, 1u32], [256u32, 1u32, 1u32])?
 }

@@ -38,6 +38,7 @@ pub struct Graph {
     priv mm: MatmulPipes
     priv mm_r1: MatmulPipes
     priv mm_r8: MatmulPipes
+    priv mm_r16: MatmulPipes
     priv mm_pre: MatmulPrePipes
     priv inv_freq: Buf
     priv shared_k: Buf
@@ -69,6 +70,10 @@ pub struct Graph {
     priv eog: Vec<u32>
     /// The decode pipelines for 1, 8, and 16 rows, once `open_row_sizes` has run.
     priv sizes: Vec<RowPipes>
+    /// Target layers to tap before each layer (`inpL`), empty when DFlash is off.
+    priv tap_layers: Vec<u32>
+    /// On-GPU tap buffer `[PREFILL_CHUNK, tap_layers.len() * n_embd]` floats when tapping is enabled.
+    priv tap_buf: Buf
 }
 
 /// The pipelines that depend on the row count.
@@ -111,6 +116,7 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
     let s = p.shape
     let mm_r1 = if rows == 1 { p.mm } else { MatmulPipes.open(g, Shape { rows: 1, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK })? }
     let mm_r8 = if rows == 8 { p.mm } else { MatmulPipes.open(g, Shape { rows: 8, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK })? }
+    let mm_r16 = if rows == 16 { p.mm } else { MatmulPipes.open(g, Shape { rows: 16, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK })? }
     let mm_pre = MatmulPrePipes.open(g, s)?
 
     // inv_freq[i] = base^(-2i/D) / rope_freqs[i], in f64 like tests/ref_numpy.py. Without
@@ -171,6 +177,7 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
         mm: p.mm,
         mm_r1: mm_r1,
         mm_r8: mm_r8,
+        mm_r16: mm_r16,
         mm_pre: mm_pre,
         inv_freq: inv_freq,
         shared_k: g.buffer(shared_bytes)?,
@@ -188,17 +195,19 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
         gate: g.buffer(nb * f * 4)?,
         up: g.buffer(nb * f * 4)?,
         act: g.buffer(nb * f * 4)?,
-        logits: g.buffer(std.num.max(r, 8u64) * c.n_vocab.to_u64() * 4)?,
+        logits: g.buffer(std.num.max(r, 16u64) * c.n_vocab.to_u64() * 4)?,
         part_o: g.buffer(max_parts * r * hd * 4)?,
         part_ms: g.buffer(max_parts * r * c.heads.to_u64() * 8)?,
         tokens: g.buffer(nb * 4)?,
         pos: g.buffer(nb * 4)?,
         row_base: g.buffer(nb * 4)?,
         tail_len: g.buffer(r * 4)?,
-        argmax: g.buffer(std.num.max(r, 8u64) * 4)?,
+        argmax: g.buffer(std.num.max(r, 16u64) * 4)?,
         io: [],
         eog: [128001u32, 128008, 128009],
         sizes: [],
+        tap_layers: [],
+        tap_buf: g.buffer(4)?,
     }
     g.resident([gr.w, gr.inv_freq, gr.shared_k, gr.shared_v, gr.tail_k, gr.tail_v, gr.x, gr.xn, gr.q, gr.qr,
         gr.k, gr.v, gr.att, gr.o, gr.gate, gr.up, gr.act, gr.logits, gr.part_o, gr.part_ms,
@@ -265,6 +274,8 @@ priv fn Graph.mat(gr: Graph, e: Enc, t: TensorRef, x: Buf, y: Buf, n: u32, pre: 
         gr.mm_r1.enc(e, gr.w, t, at(x, 0), at(y, 0), 1)?
     } else if n <= 8 {
         gr.mm_r8.enc(e, gr.w, t, at(x, 0), at(y, 0), n)?
+    } else if n <= 16 {
+        gr.mm_r16.enc(e, gr.w, t, at(x, 0), at(y, 0), n)?
     } else {
         gr.mm.enc(e, gr.w, t, at(x, 0), at(y, 0), n)?
     }
@@ -303,6 +314,14 @@ priv fn Graph.enc_prefill_ex(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to
         e.barrier()?
     }
     for li in from..to {
+        if !gr.tap_layers.is_empty() {
+            let n_taps = gr.tap_layers.len().to_u32()
+            for ti in 0u64..gr.tap_layers.len() {
+                if gr.tap_layers[ti].to_u64() == li {
+                    gr.ops.enc_tap_copy(e, at(gr.x, 0), at(gr.tap_buf, 0), n, c.n_embd, n_taps, ti.to_u32())?
+                }
+            }
+        }
         let ly = gr.layers[li]
         let kv_off = li * layer_bytes
         let al = a
@@ -409,12 +428,55 @@ pub fn Graph.advance_prefix(mut gr: Graph, n: u32) fails { GpuError } {
     gr.prefix_len += n
 }
 
-/// Evaluates `tokens` (1 to 8 tokens) starting at `gr.prefix_len` in one batched forward pass,
-/// writing their K/V into the shared cache and returning the argmax next token for each position.
+/// Enables on-GPU hidden-state tapping at the input of each layer in `layers` (for DFlash2).
+pub fn Graph.enable_tap(mut gr: Graph, layers: Vec<u32>) needs { GpuSys } fails { GpuError } {
+    let n_taps = layers.len()
+    if n_taps == 0 {
+        gr.tap_layers = []
+        return
+    }
+    let bytes = PREFILL_CHUNK.to_u64() * n_taps * gr.config.n_embd.to_u64() * 4
+    gr.tap_buf = gr.g.buffer(bytes)?
+    gr.tap_layers = layers.clone()
+}
+
+pub fn Graph.gpu(gr: Graph) -> Gpu { gr.g }
+pub fn Graph.tap_buffer(gr: Graph) -> Buf { gr.tap_buf }
+pub fn Graph.weight_buf(gr: Graph) -> Buf { gr.w }
+pub fn Graph.tok_embd_ref(gr: Graph) -> TensorRef { gr.token_embd }
+pub fn Graph.lm_head_ref(gr: Graph) -> TensorRef { gr.output }
+
+/// Prefills a single chunk of at most `PREFILL_CHUNK` tokens (used when driving DFlash2 injection per chunk).
+pub fn Graph.prefill_one_chunk(mut gr: Graph, chunk: [u32]) needs { GpuSys } fails { GpuError } {
+    let n = chunk.len().to_u32()
+    if n == 0 || n > PREFILL_CHUNK { fail GpuError { message: "prefill_one_chunk takes 1 to $PREFILL_CHUNK tokens, got $n" } }
+    if gr.prefix_len.to_u64() + n.to_u64() > gr.cap_p.to_u64() {
+        fail GpuError { message: "prefill of $n tokens overflows the shared cache (${gr.prefix_len} of ${gr.cap_p} used)" }
+    }
+    let nl = gr.layers.len()
+    let pos0 = gr.prefix_len
+    gr.put_prefill(chunk, pos0)?
+    let total_ns: u64 = 0
+    let l0: u64 = 0
+    while l0 < nl {
+        let l1 = if l0 + PREFILL_LAYER_STEP < nl { l0 + PREFILL_LAYER_STEP } else { nl }
+        let e = gr.g.begin()?
+        gr.enc_prefill(e, n, pos0, l0, l1)?
+        gr.finish(e)?
+        total_ns += gr.last_gpu_ns
+        l0 = l1
+    }
+    gr.last_gpu_ns = total_ns
+    gr.prefix_len += n
+}
+
+/// Evaluates `tokens` (1 to 16 tokens) starting at `gr.prefix_len` in one batched forward pass,
+/// writing their K/V into the shared cache (and tapped layer inputs into `tap_buf` when enabled)
+/// and returning the argmax next token for each position.
 /// Does NOT advance `gr.prefix_len`; caller calls `gr.advance_prefix(accepted)` after checking drafts.
 pub fn Graph.verify_step(mut gr: Graph, tokens: [u32]) -> Vec<u32> needs { GpuSys } fails { GpuError } {
     let n = tokens.len().to_u32()
-    if n == 0 || n > 8 { fail GpuError { message: "verify_step takes 1 to 8 tokens, got $n" } }
+    if n == 0 || n > 16 { fail GpuError { message: "verify_step takes 1 to 16 tokens, got $n" } }
     if gr.prefix_len.to_u64() + n.to_u64() > gr.cap_p.to_u64() {
         fail GpuError { message: "verify_step of $n tokens overflows shared cache (${gr.prefix_len} of ${gr.cap_p})" }
     }

@@ -935,6 +935,18 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
         const bc_slot_spec sp[] = { { SLOT_PTR, 0 }, { SLOT_PTR, 0 }, { SLOT_U32, 3 } };
         layout = make_layout(3, sp);
         local_x = 1024;
+    } else if (strcmp(kname, "tap_copy") == 0) {
+        const bc_slot_spec sp[] = { { SLOT_PTR, 0 }, { SLOT_PTR, 0 }, { SLOT_U32, 4 } };
+        layout = make_layout(3, sp);
+        local_x = 256;
+    } else if (strcmp(kname, "dflash_conv") == 0) {
+        const bc_slot_spec sp[] = { { SLOT_PTR, 0 }, { SLOT_PTR, 0 }, { SLOT_PTR, 0 }, { SLOT_PTR, 0 }, { SLOT_U32, 4 } };
+        layout = make_layout(5, sp);
+        local_x = 256;
+    } else if (strcmp(kname, "topk16") == 0) {
+        const bc_slot_spec sp[] = { { SLOT_PTR, 0 }, { SLOT_PTR, 0 }, { SLOT_PTR, 0 }, { SLOT_U32, 3 } };
+        layout = make_layout(4, sp);
+        local_x = 256;
     } else if (strncmp(kname, "mul_mm_pre_", 11) == 0) {
         const bc_slot_spec sp[] = { { SLOT_PTR, 0 }, { SLOT_PTR, 0 }, { SLOT_PTR, 0 }, { SLOT_U32, 4 } };
         layout = make_layout(4, sp);
@@ -955,11 +967,11 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
         mod_name = mod_buf;
         uint32_t m_rows = (uint32_t)strtoul(rpos + 2, NULL, 10);
         const char *no_cm = getenv("LLAMA_BLOOD_NO_COOPMAT");
-        if (strcmp(kname, "mul_mm_dec_q4_K_r8") == 0 &&
+        if ((strcmp(kname, "mul_mm_dec_q4_K_r8") == 0 || strcmp(kname, "mul_mm_dec_q4_K_r16") == 0) &&
             d->has_coopmat && d->has_subgroup_size_ctrl && d->min_subgroup_size <= 16 && d->max_subgroup_size >= 16 &&
             !(no_cm && strcmp(no_cm, "1") == 0)) {
-            mod_name = "mul_mm_dec_coop_q4_K_r8";
-            local_x = 256;
+            mod_name = (m_rows == 16) ? "mul_mm_dec_coop_q4_K_r16" : "mul_mm_dec_coop_q4_K_r8";
+            local_x = (m_rows == 16) ? 128 : 64;
         } else {
             bool is_q4_01 = (strcmp(mod_name, "mul_mm_dec_q4_0") == 0 || strcmp(mod_name, "mul_mm_dec_q4_1") == 0);
             uint32_t out_tile = (m_rows == 16) ? 32u : 16u;

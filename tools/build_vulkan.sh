@@ -41,6 +41,9 @@ compile_spv add             add.comp
 compile_spv sigmoid_mul     sigmoid_mul.comp
 compile_spv logit_softcap   logit_softcap.comp
 compile_spv argmax          argmax.comp
+compile_spv tap_copy        tap_copy.comp
+compile_spv dflash_conv     dflash_conv.comp
+compile_spv topk16          topk16.comp
 
 # Matmul decode & prefill for each quant type
 for pair in "q4_0:2" "q4_1:3" "q4_K:12" "q6_K:14" "q8_0:8" "f16:1" "bf16:30"; do
@@ -51,6 +54,7 @@ for pair in "q4_0:2" "q4_1:3" "q4_K:12" "q6_K:14" "q8_0:8" "f16:1" "bf16:30"; do
     compile_spv "mul_mm_pre_coop_${name}" matmul_pre_coop.comp "-DQTYPE=${qtype}"
 done
 compile_spv "mul_mm_dec_coop_q4_K_r8" matmul_dec_coop_q4k.comp "-DQTYPE=12"
+compile_spv "mul_mm_dec_coop_q4_K_r16" matmul_dec_coop_q4k_r16.comp "-DQTYPE=12"
 
 # Attention
 compile_spv attn_prefix  attn_prefix.comp

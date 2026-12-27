@@ -1,0 +1,72 @@
+#version 450
+#include "common.glsl"
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer U32BufRW { uint d[]; };
+
+// Per-row Top-16 selection over `n_vocab` floats.
+// Grid: [n_rows, 1, 1], Local: [256, 1, 1].
+// Each of 256 threads maintains a tiny local top-16? Better: 16 iterative argmax passes
+// over 256 threads with a 16-entry exclusion list in shared memory!
+// At n_vocab=202048 and 15 rows, 16 passes reads 15*202048*4 = 12 MB (in L2!) -> ~0.3 ms total.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t logits;
+    uint64_t out_ids;
+    uint64_t out_vals;
+    uint n_rows;
+    uint n_vocab;
+    uint top_k;
+} pc;
+
+shared float sm_v[256];
+shared uint sm_i[256];
+shared uint chosen[32];
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= pc.n_rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint64_t row = pc.logits + uint64_t(r) * uint64_t(pc.n_vocab) * 4ul;
+    uint k_lim = min(pc.top_k, 32u);
+
+    for (uint k = 0u; k < k_lim; k++) {
+        float best_v = -3.402823466e+38;
+        uint best_i = 0u;
+        for (uint j = tid; j < pc.n_vocab; j += 256u) {
+            bool skip = false;
+            for (uint p = 0u; p < k; p++) {
+                if (chosen[p] == j) { skip = true; break; }
+            }
+            if (skip) continue;
+            float v = F32Buf(row + uint64_t(j) * 4ul).d[0];
+            if (v > best_v) {
+                best_v = v;
+                best_i = j;
+            }
+        }
+        sm_v[tid] = best_v;
+        sm_i[tid] = best_i;
+        barrier();
+
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) {
+                float ov = sm_v[tid + s];
+                uint oi = sm_i[tid + s];
+                if (ov > sm_v[tid] || (ov == sm_v[tid] && oi < sm_i[tid])) {
+                    sm_v[tid] = ov;
+                    sm_i[tid] = oi;
+                }
+            }
+            barrier();
+        }
+
+        if (tid == 0u) {
+            chosen[k] = sm_i[0];
+            uint64_t idx = uint64_t(r) * uint64_t(k_lim) + uint64_t(k);
+            U32BufRW(pc.out_ids + idx * 4ul).d[0] = sm_i[0];
+            F32BufRW(pc.out_vals + idx * 4ul).d[0] = sm_v[0];
+        }
+        barrier();
+    }
+}
