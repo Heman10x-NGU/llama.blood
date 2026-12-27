@@ -153,6 +153,7 @@ priv struct GenArgs {
     have_system: bool
     template: str
     no_think: bool
+    draft: u32
     sp: SampleParams
 }
 
@@ -183,7 +184,10 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
     let sampling = !a.sp.is_plain_greedy()
     let sampler = Sampler.new(a.sp)
     if sampling { for t in ids { sampler.accept(t) } }
-    let gr = Graph.open(g, m, (np - 1).to_u32(), n + 1, 1)?
+    let use_spec = a.draft > 0 && !sampling && !a.ignore_eos
+    let cap_p = if use_spec { (np - 1).to_u32() + n + a.draft } else { (np - 1).to_u32() }
+    let cap_t = if use_spec { 1u32 } else { n + 1 }
+    let gr = Graph.open(g, m, cap_p, cap_t, 1)?
     gr.set_eog(tok.eog)?
     let t0 = std.perf.now_ns()
     gr.prefill(ids[0..np - 1])?
@@ -192,23 +196,66 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
     let dec = Utf8Decoder.new()
     let cur = ids[np - 1]
     let steps: u64 = 0
-    for s in 0u32..n {
-        let pos = (np - 1).to_u32() + s
-        let t: u32 = 0
-        if sampling {
-            let _argmax = gr.decode_step([cur], [pos], [s + 1], 1)?
-            let row = gr.logits_row(0)?
-            if a.ignore_eos { ban(mut row, tok.eog)? }
-            t = sampler.sample(mut row)?
-            sampler.accept(t)
-        } else {
-            t = gr.decode_step_ex([cur], [pos], [s + 1], 1, a.ignore_eos)?[0]
+    let drafted: u64 = 0
+    let accepted: u64 = 0
+    if use_spec {
+        let history = ids.clone()
+        while generated.len() < n.to_u64() {
+            let rem = n.to_u64() - generated.len()
+            let max_d = std.num.min(a.draft.to_u64(), if rem > 1 { rem - 1 } else { 0u64 })
+            let cand = ngram_draft(history, max_d)
+            drafted += cand.len()
+            let batch: Vec<u32> = [cur]
+            for c in cand { batch.push(c) }
+            let preds = gr.verify_step(batch)?
+            steps += 1
+            let n_acc: u64 = 0
+            let hit_eog = false
+            while n_acc < cand.len() && preds[n_acc] == cand[n_acc] {
+                let t = preds[n_acc]
+                if tok.is_eog(t) {
+                    hit_eog = true
+                    break
+                }
+                generated.push(t)
+                history.push(t)
+                if !a.json { out(dec.push(tok.token_bytes(t)))? }
+                n_acc += 1
+                accepted += 1
+            }
+            if hit_eog {
+                gr.advance_prefix((n_acc + 1).to_u32())?
+                break
+            }
+            let bonus = preds[n_acc]
+            gr.advance_prefix((n_acc + 1).to_u32())?
+            if tok.is_eog(bonus) { break }
+            if generated.len() < n.to_u64() {
+                generated.push(bonus)
+                history.push(bonus)
+                if !a.json { out(dec.push(tok.token_bytes(bonus)))? }
+            }
+            cur = bonus
         }
-        steps += 1
-        if !a.ignore_eos && tok.is_eog(t) { break }
-        generated.push(t)
-        if !a.json { out(dec.push(tok.token_bytes(t)))? }
-        cur = t
+    } else {
+        for s in 0u32..n {
+            let pos = (np - 1).to_u32() + s
+            let t: u32 = 0
+            if sampling {
+                let _argmax = gr.decode_step([cur], [pos], [s + 1], 1)?
+                let row = gr.logits_row(0)?
+                if a.ignore_eos { ban(mut row, tok.eog)? }
+                t = sampler.sample(mut row)?
+                sampler.accept(t)
+            } else {
+                t = gr.decode_step_ex([cur], [pos], [s + 1], 1, a.ignore_eos)?[0]
+            }
+            steps += 1
+            if !a.ignore_eos && tok.is_eog(t) { break }
+            generated.push(t)
+            if !a.json { out(dec.push(tok.token_bytes(t)))? }
+            cur = t
+        }
     }
     let t2 = std.perf.now_ns()
     if a.json {
@@ -216,16 +263,20 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
     } else {
         out("${dec.finish()}\n")?
     }
-    std.sys.Stdio.eprintln("prompt $np tokens, prefill ${ms(t1 - t0)} ms, decode ${generated.len()} tokens in ${ms(t2 - t1)} ms, ${per_sec(steps, t2 - t1)} tok/s")
+    if use_spec {
+        std.sys.Stdio.eprintln("prompt $np tokens, prefill ${ms(t1 - t0)} ms, decode ${generated.len()} tokens in ${ms(t2 - t1)} ms, ${per_sec(generated.len(), t2 - t1)} tok/s ($steps steps, draft accepted $accepted/$drafted)")
+    } else {
+        std.sys.Stdio.eprintln("prompt $np tokens, prefill ${ms(t1 - t0)} ms, decode ${generated.len()} tokens in ${ms(t2 - t1)} ms, ${per_sec(steps, t2 - t1)} tok/s")
+    }
 }
 
 /// Parses `generate` flags, in any order after MODEL.
 priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
-    let usage = "usage: blood_cpp generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template $CHAT_TEMPLATE_NAMES] [--no-think] $SAMPLE_USAGE [--ignore-eos] [--json]\n  Greedy unless --chat or a sampling flag is given; then llama.cpp's defaults apply (temp 0.8, top-k 40, top-p 0.95, min-p 0.05).\n  --no-think makes Qwen3 answer without thinking first.\n  --top-k 0 keeps the whole vocabulary and costs about 13 ms per token."
+    let usage = "usage: blood_cpp generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template $CHAT_TEMPLATE_NAMES] [--no-think] [--draft N] $SAMPLE_USAGE [--ignore-eos] [--json]\n  Greedy unless --chat or a sampling flag is given; then llama.cpp's defaults apply (temp 0.8, top-k 40, top-p 0.95, min-p 0.05).\n  --no-think makes Qwen3 answer without thinking first.\n  --draft N enables lossless n-gram self-speculative decoding (0 to 7, greedy only).\n  --top-k 0 keeps the whole vocabulary and costs about 13 ms per token."
     if args.len() < 2 { fail GpuError { message: usage } }
     let ga = GenArgs {
         model: args[1].clone(), file: "", prompt: "", have_prompt: false, n: 0, ignore_eos: false, json: false,
-        chat: false, system: "", have_system: false, template: "", no_think: false, sp: SampleParams.greedy(),
+        chat: false, system: "", have_system: false, template: "", no_think: false, draft: 0, sp: SampleParams.greedy(),
     }
     let sf = SampleFlags.new()
     let have_n = false
@@ -249,6 +300,9 @@ priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fa
             } else if f == "-n" {
                 ga.n = std.num.parse_u32(v) catch { _ => fail GpuError { message: "-n wants a number, got $v" } }
                 have_n = true
+            } else if f == "--draft" {
+                ga.draft = std.num.parse_u32(v) catch { _ => fail GpuError { message: "--draft wants a number, got $v" } }
+                if ga.draft > 7 { fail GpuError { message: "--draft must be from 0 to 7, got ${ga.draft}" } }
             } else if !sf.take(f, v)? {
                 fail GpuError { message: usage }
             }

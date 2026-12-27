@@ -1,0 +1,153 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#include "common.glsl"
+
+// Intel XMX / Tensor-core small-batch Q4_K GEMM for 1..8 rows (speculative verify & B=8 decode).
+// Output tile: BM=8 rows x BN=16 cols, BK=256 (1 Q4_K superblock per iteration).
+// Workgroup: 256 threads = 16 subgroups of 16 threads (requiredSubgroupSize = 16).
+//   - Load stage: subgroup sg (0..15) cooperatively loads row (o0 + sg)'s 256-weight Q4_K superblock
+//                 with 16-byte coalesced uvec4 loads (16 weights/lane, 1 header broadcast/superblock).
+//   - Math stage: subgroup sg computes K-slice [sg*16 .. sg*16+15] with 1 XMX 8x16x16 DPAS.
+//   - Epilogue:   16 K-split accumulators are reduced once in SLM after the K loop.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t w;
+    uint64_t x;
+    uint64_t y;
+    uint n_in;
+    uint n_out;
+    uint n_rows;
+    uint row_bytes;
+} pc;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer UVec4Buf { uvec4 d[]; };
+
+// xs: [8 rows][256 K] stride 264 (4,224 B)
+// ws: [16 cols][256 K] stride 264 (8,448 B) — loaded as ColumnMajor B by coopMatLoad
+// os: [16 K-partials][8 rows x 16 cols] (8,192 B) — used once in epilogue
+shared float16_t xs[8 * 264];
+shared float16_t ws[16 * 264];
+shared float os[16 * 128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;              // 0..15
+    uint lane = gl_SubgroupInvocationID;  // 0..15
+    uint o0 = gl_WorkGroupID.x * 16u;
+    if (o0 >= pc.n_out) return;
+
+    uint nr = min(pc.n_rows, 8u);
+    uint n_blk = pc.n_in >> 8;
+
+    // X load coordinates: 32 threads per row x 8 rows = 256 threads, 8 floats/thread.
+    uint xr = tid >> 5;                   // 0..7
+    uint xc = (tid & 31u) << 3;           // 0, 8, 16, ..., 248
+    uint x_sm = xr * 264u + xc;
+    uint64_t x_row_addr = pc.x + uint64_t(min(xr, max(nr, 1u) - 1u)) * uint64_t(pc.n_in) * 4ul;
+
+    // W load coordinates: subgroup sg loads output row (o0 + sg), lane loads 16 consecutive weights.
+    uint w_row = o0 + sg;
+    bool w_ok = w_row < pc.n_out;
+    uint64_t w_row_addr = pc.w + uint64_t(min(w_row, pc.n_out - 1u)) * uint64_t(pc.row_bytes);
+    uint j = lane >> 1;                   // 0..7 sub-block within 256-weight superblock
+    uint half_sb = lane & 1u;             // 0 (first 16 weights) or 1 (second 16 weights)
+    uint shift = 4u * (j & 1u);
+    uint64_t qoff = uint64_t(4u + 8u * (j >> 1) + 4u * half_sb) * 4ul;
+    uint w_sm = sg * 264u + (lane << 4);
+
+    uint k_slice = sg << 4;               // 0, 16, 32, ..., 240
+
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> c =
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint blk = 0u; blk < n_blk; blk++) {
+        // 1. Load 8 x 256 tile of X into xs as float16_t.
+        if (xr < nr) {
+            Vec4Buf xb = Vec4Buf(x_row_addr + uint64_t((blk << 8) + xc) * 4ul);
+            vec4 v0 = xb.d[0];
+            vec4 v1 = xb.d[1];
+            xs[x_sm + 0u] = float16_t(v0.x);
+            xs[x_sm + 1u] = float16_t(v0.y);
+            xs[x_sm + 2u] = float16_t(v0.z);
+            xs[x_sm + 3u] = float16_t(v0.w);
+            xs[x_sm + 4u] = float16_t(v1.x);
+            xs[x_sm + 5u] = float16_t(v1.y);
+            xs[x_sm + 6u] = float16_t(v1.z);
+            xs[x_sm + 7u] = float16_t(v1.w);
+        } else {
+            xs[x_sm + 0u] = float16_t(0.0);
+            xs[x_sm + 1u] = float16_t(0.0);
+            xs[x_sm + 2u] = float16_t(0.0);
+            xs[x_sm + 3u] = float16_t(0.0);
+            xs[x_sm + 4u] = float16_t(0.0);
+            xs[x_sm + 5u] = float16_t(0.0);
+            xs[x_sm + 6u] = float16_t(0.0);
+            xs[x_sm + 7u] = float16_t(0.0);
+        }
+
+        // 2. Coalesced decode of 16 Q4_K superblocks into ws as float16_t.
+        if (w_ok) {
+            uint64_t baddr = w_row_addr + uint64_t(blk) * 144ul;
+            uvec4 hdr = UVec4Buf(baddr).d[0];
+            vec2 d_dm = unpackHalf2x16(hdr.x);
+            uint ls, lm;
+            if (j < 4u) {
+                ls = (hdr.y >> (8u * j)) & 63u;
+                lm = (hdr.z >> (8u * j)) & 63u;
+            } else {
+                uint jj = j - 4u;
+                uint s_j4 = (hdr.w >> (8u * jj)) & 255u;
+                ls = (s_j4 & 15u) | (((hdr.y >> (8u * jj + 6u)) & 3u) << 4);
+                lm = (s_j4 >> 4) | (((hdr.z >> (8u * jj + 6u)) & 3u) << 4);
+            }
+            float d = d_dm.x * float(ls);
+            float m = d_dm.y * float(lm);
+            uvec4 cq = (UVec4Buf(baddr + qoff).d[0] >> shift) & uvec4(0x0F0F0F0Fu);
+            ws[w_sm + 0u]  = float16_t(float(cq.x & 255u) * d - m);
+            ws[w_sm + 1u]  = float16_t(float((cq.x >> 8) & 255u) * d - m);
+            ws[w_sm + 2u]  = float16_t(float((cq.x >> 16) & 255u) * d - m);
+            ws[w_sm + 3u]  = float16_t(float((cq.x >> 24) & 255u) * d - m);
+            ws[w_sm + 4u]  = float16_t(float(cq.y & 255u) * d - m);
+            ws[w_sm + 5u]  = float16_t(float((cq.y >> 8) & 255u) * d - m);
+            ws[w_sm + 6u]  = float16_t(float((cq.y >> 16) & 255u) * d - m);
+            ws[w_sm + 7u]  = float16_t(float((cq.y >> 24) & 255u) * d - m);
+            ws[w_sm + 8u]  = float16_t(float(cq.z & 255u) * d - m);
+            ws[w_sm + 9u]  = float16_t(float((cq.z >> 8) & 255u) * d - m);
+            ws[w_sm + 10u] = float16_t(float((cq.z >> 16) & 255u) * d - m);
+            ws[w_sm + 11u] = float16_t(float((cq.z >> 24) & 255u) * d - m);
+            ws[w_sm + 12u] = float16_t(float(cq.w & 255u) * d - m);
+            ws[w_sm + 13u] = float16_t(float((cq.w >> 8) & 255u) * d - m);
+            ws[w_sm + 14u] = float16_t(float((cq.w >> 16) & 255u) * d - m);
+            ws[w_sm + 15u] = float16_t(float((cq.w >> 24) & 255u) * d - m);
+        } else {
+            for (uint i = 0u; i < 16u; i++) ws[w_sm + i] = float16_t(0.0);
+        }
+
+        barrier();
+
+        // 3. One XMX 8x16x16 DPAS per subgroup (16 subgroups cover all 256 K).
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> ma;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+        coopMatLoad(ma, xs, k_slice, 264u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mb, ws, k_slice, 264u, gl_CooperativeMatrixLayoutColumnMajor);
+        c = coopMatMulAdd(ma, mb, c);
+
+        barrier();
+    }
+
+    // 4. Reduce the 16 K-split accumulators once and store Y[0..nr-1, o0..o0+15].
+    coopMatStore(c, os, sg * 128u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    if (tid < 128u) {
+        uint r = tid >> 4;
+        uint col = tid & 15u;
+        if (r < nr && o0 + col < pc.n_out) {
+            float s = 0.0;
+            for (uint k = 0u; k < 16u; k++) s += os[k * 128u + tid];
+            F32BufRW(pc.y + (uint64_t(r) * uint64_t(pc.n_out) + uint64_t(o0 + col)) * 4ul).d[0] = s;
+        }
+    }
+}

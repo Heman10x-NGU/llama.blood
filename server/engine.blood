@@ -21,6 +21,8 @@ pub struct Gen {
     pub id: u64
     pub phase: Phase
     pub prompt: Vec<u32>
+    /// Full token history (prompt + accepted tokens) for lossless n-gram self-speculation.
+    pub hist: Vec<u32>
     /// Most tokens to make.
     pub limit: u32
     pub arrived: u64
@@ -63,6 +65,8 @@ pub struct Engine {
     pub kv_saved: u64
     /// The cache was asked for this group's blocks already.
     pub kv_probed: bool
+    /// Max draft tokens per step for lossless n-gram self-speculative decoding (0..7, 0 off).
+    pub draft: u32
 }
 
 /// What a decode step feeds one row.
@@ -140,6 +144,7 @@ pub fn Engine.add(mut en: Engine, id: u64, api: Api, move a: Ask, created: i64) 
         id: id, phase: Phase.Waiting,
         limit: limit,
         prompt: a.prompt.clone(),
+        hist: a.prompt.clone(),
         arrived: std.perf.now_ns(), slot: 0, fed: 0, last: 0, sampler: move sampler, dec: bcpp.Utf8Decoder.new(),
         filter: Filter.new(a.stops.clone(), a.tools, a.names.clone()), reply: move reply, sent: 0, seen: 0,
     })
@@ -252,6 +257,40 @@ priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.
         en.gr.prefill(en.shared.view_of()[have..to])?
         return
     }
+    if en.draft > 0 && en.count(Phase.Running) == 1 {
+        let idx: u64 = 0
+        for i in 0u64..en.gens.len() { if en.gens[i].phase == Phase.Running { idx = i; break } }
+        let ready_spec = en.gens[idx].sampler is .None && en.gens[idx].fed == 0 &&
+            (en.gens[idx].reply.made > 0 || en.gens[idx].prompt.len() == en.shared.len() + 1) &&
+            en.gr.prefix_len.to_u64() + 1 < en.gr.max_prefix.to_u64()
+        if ready_spec {
+            let g_rem = en.gens[idx].limit.to_u64() - en.gens[idx].reply.made
+            let cache_rem = en.gr.max_prefix.to_u64() - en.gr.prefix_len.to_u64()
+            let max_d = std.num.min(en.draft.to_u64(),
+                std.num.min(if g_rem > 1 { g_rem - 1 } else { 0u64 }, if cache_rem > 1 { cache_rem - 1 } else { 0u64 }))
+            let cur = if en.gens[idx].reply.made == 0 {
+                en.gens[idx].prompt[en.gens[idx].prompt.len() - 1]
+            } else {
+                en.gens[idx].last
+            }
+            let cand = bcpp.ngram_draft(en.gens[idx].hist, max_d)
+            let batch: Vec<u32> = [cur]
+            for c in cand { batch.push(c) }
+            let preds = en.gr.verify_step(batch)?
+            let n_acc: u64 = 0
+            while n_acc < cand.len() && preds[n_acc] == cand[n_acc] {
+                en.shared.push(batch[n_acc])
+                en.gr.advance_prefix(1)?
+                en.accept(idx, preds[n_acc])
+                n_acc += 1
+                if en.gens[idx].phase != Phase.Running { return }
+            }
+            en.shared.push(batch[n_acc])
+            en.gr.advance_prefix(1)?
+            en.accept(idx, preds[n_acc])
+            return
+        }
+    }
     let rows: u64 = 0
     for s in 0u64..en.slots.len() { if en.slots[s] != 0 { rows = s + 1 } }
     if rows == 0 { return }
@@ -299,6 +338,7 @@ priv fn Engine.accept(mut en: Engine, i: u64, t: u32) {
         return
     }
     en.gens[i].last = t
+    en.gens[i].hist.push(t)
     en.gens[i].reply.made += 1
     let text = en.gens[i].dec.push(en.host.tok.token_bytes(t))
     let evs = en.gens[i].filter.push(text)

@@ -96,8 +96,18 @@ typedef struct bc_dev {
     uint64_t working_set;
     double ts_period_ns;
     bool has_timestamps;
+    bool has_subgroup_size_ctrl;
+    bool has_coopmat;
+    uint32_t min_subgroup_size;
+    uint32_t max_subgroup_size;
     atomic_uint_fast64_t allocated;
     pthread_mutex_t queue_mu;
+
+    // Reusable command buffer / fence / query pool to avoid per-token allocation overhead.
+    VkCommandBuffer cached_cmd;
+    VkFence cached_fence;
+    VkQueryPool cached_qpool;
+    bool cached_in_use;
 
     // Function pointers
     PFN_vkGetInstanceProcAddr gipa;
@@ -139,7 +149,9 @@ typedef struct bc_dev {
     PFN_vkGetQueryPoolResults getQueryPoolResults;
     PFN_vkCreateFence createFence;
     PFN_vkDestroyFence destroyFence;
+    PFN_vkResetFences resetFences;
     PFN_vkWaitForFences waitForFences;
+    PFN_vkResetCommandBuffer resetCommandBuffer;
     PFN_vkQueueSubmit queueSubmit;
     PFN_vkDeviceWaitIdle deviceWaitIdle;
 } bc_dev;
@@ -185,6 +197,7 @@ typedef struct {
     VkQueryPool qpool;
     uint64_t host_t0;
     bool submitted;
+    bool pooled;
 } bc_cb;
 
 typedef struct {
@@ -223,6 +236,9 @@ static void bc_dev_unref(bc_dev *d) {
     if (atomic_fetch_sub(&d->refs, 1) != 1) return;
     if (d->dev) {
         d->deviceWaitIdle(d->dev);
+        if (d->cached_qpool) d->destroyQueryPool(d->dev, d->cached_qpool, NULL);
+        if (d->cached_fence) d->destroyFence(d->dev, d->cached_fence, NULL);
+        if (d->cached_cmd) d->freeCommandBuffers(d->dev, d->pool, 1, &d->cached_cmd);
         if (d->pcache) d->destroyPipelineCache(d->dev, d->pcache, NULL);
         if (d->pool) d->destroyCommandPool(d->dev, d->pool, NULL);
         d->destroyDevice(d->dev, NULL);
@@ -331,10 +347,40 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
     d->pd = pds[best];
     d->q_family = best_qf;
 
-    VkPhysicalDeviceMaintenance3Properties m3 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES };
+    VkPhysicalDeviceSubgroupSizeControlProperties ssc = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
+    };
+    VkPhysicalDeviceMaintenance3Properties m3 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES,
+        .pNext = &ssc,
+    };
     VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &m3 };
     getProps2(d->pd, &p2);
     d->ts_period_ns = (double)p2.properties.limits.timestampPeriod;
+    d->min_subgroup_size = ssc.minSubgroupSize;
+    d->max_subgroup_size = ssc.maxSubgroupSize;
+    d->has_subgroup_size_ctrl = (p2.properties.apiVersion >= VK_API_VERSION_1_3 &&
+                                 (ssc.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0);
+
+    // Check VK_KHR_cooperative_matrix availability.
+    PFN_vkEnumerateDeviceExtensionProperties enumExt = (PFN_vkEnumerateDeviceExtensionProperties)d->gipa(d->inst, "vkEnumerateDeviceExtensionProperties");
+    if (enumExt) {
+        uint32_t ne = 0;
+        enumExt(d->pd, NULL, &ne, NULL);
+        if (ne > 0) {
+            VkExtensionProperties *exts = calloc(ne, sizeof *exts);
+            if (exts) {
+                enumExt(d->pd, NULL, &ne, exts);
+                for (uint32_t i = 0; i < ne; i++) {
+                    if (strcmp(exts[i].extensionName, "VK_KHR_cooperative_matrix") == 0) {
+                        d->has_coopmat = true;
+                        break;
+                    }
+                }
+                free(exts);
+            }
+        }
+    }
 
     uint32_t nq = 0;
     getQ(d->pd, &nq, NULL);
@@ -362,8 +408,19 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
         .queueCount = 1,
         .pQueuePriorities = &prio,
     };
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcm = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
+        .cooperativeMatrix = VK_TRUE,
+    };
+    VkPhysicalDeviceVulkan13Features f13 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        .pNext = d->has_coopmat ? (void *)&fcm : NULL,
+        .subgroupSizeControl = d->has_subgroup_size_ctrl ? VK_TRUE : VK_FALSE,
+        .computeFullSubgroups = d->has_subgroup_size_ctrl ? VK_TRUE : VK_FALSE,
+    };
     VkPhysicalDeviceVulkan12Features f12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = &f13,
         .storageBuffer8BitAccess = VK_TRUE,
         .shaderFloat16 = VK_TRUE,
         .shaderInt8 = VK_TRUE,
@@ -379,11 +436,14 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
         .shaderInt64 = VK_TRUE,
         .shaderInt16 = VK_TRUE,
     };
+    const char *dev_exts[1] = { "VK_KHR_cooperative_matrix" };
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &f11,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
+        .enabledExtensionCount = d->has_coopmat ? 1u : 0u,
+        .ppEnabledExtensionNames = d->has_coopmat ? dev_exts : NULL,
         .pEnabledFeatures = &feats,
     };
     r = createDev(d->pd, &dci, NULL, &d->dev);
@@ -425,7 +485,9 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
     LOAD_DEV_FN(d, getQueryPoolResults, "vkGetQueryPoolResults");
     LOAD_DEV_FN(d, createFence, "vkCreateFence");
     LOAD_DEV_FN(d, destroyFence, "vkDestroyFence");
+    LOAD_DEV_FN(d, resetFences, "vkResetFences");
     LOAD_DEV_FN(d, waitForFences, "vkWaitForFences");
+    LOAD_DEV_FN(d, resetCommandBuffer, "vkResetCommandBuffer");
     LOAD_DEV_FN(d, queueSubmit, "vkQueueSubmit");
     LOAD_DEV_FN(d, deviceWaitIdle, "vkDeviceWaitIdle");
 
@@ -474,6 +536,14 @@ static int find_mem_type(const VkPhysicalDeviceMemoryProperties *mp, uint32_t bi
     return -1;
 }
 
+static int find_mem_type_exact_no_cached(const VkPhysicalDeviceMemoryProperties *mp, uint32_t bits, VkMemoryPropertyFlags req) {
+    for (uint32_t i = 0; i < mp->memoryTypeCount; i++) {
+        VkMemoryPropertyFlags pf = mp->memoryTypes[i].propertyFlags;
+        if ((bits & (1u << i)) && (pf & req) == req && !(pf & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) return (int)i;
+    }
+    return -1;
+}
+
 static int32_t bc_alloc_buf(bc_dev *d, uint64_t len, bool zero_init, bc_buf **out) {
     uint64_t alloc_len = len > 0 ? len : 16;
     VkBufferCreateInfo bci = {
@@ -490,10 +560,21 @@ static int32_t bc_alloc_buf(bc_dev *d, uint64_t len, bool zero_init, bc_buf **ou
     VkMemoryRequirements mr;
     d->getBufferMemReq(d->dev, buf, &mr);
 
-    // Prefer unified DEVICE_LOCAL + HOST_VISIBLE + HOST_COHERENT + HOST_CACHED (fast on Intel/APU).
-    int mt = find_mem_type(&d->mem_props, mr.memoryTypeBits,
+    // On Intel UMA, uncached WC (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT, without HOST_CACHED)
+    // avoids CPU cache snooping on GPU reads of large buffers. Toggle via LLAMA_BLOOD_VK_MEM=cached.
+    const char *mem_pref = getenv("LLAMA_BLOOD_VK_MEM");
+    bool prefer_wc = !(mem_pref && strcmp(mem_pref, "cached") == 0);
+    int mt = -1;
+    if (prefer_wc && len >= (1ULL << 20)) {
+        mt = find_mem_type_exact_no_cached(&d->mem_props, mr.memoryTypeBits,
+                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    }
+    if (mt < 0) {
+        mt = find_mem_type(&d->mem_props, mr.memoryTypeBits,
                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    }
     if (mt < 0) {
         mt = find_mem_type(&d->mem_props, mr.memoryTypeBits,
                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
@@ -858,6 +939,13 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
         const bc_slot_spec sp[] = { { SLOT_PTR, 0 }, { SLOT_PTR, 0 }, { SLOT_PTR, 0 }, { SLOT_U32, 4 } };
         layout = make_layout(4, sp);
         local_x = 256;
+        // Prefer XMX VK_KHR_cooperative_matrix prefill shader when supported (disable via LLAMA_BLOOD_NO_COOPMAT=1).
+        const char *no_cm = getenv("LLAMA_BLOOD_NO_COOPMAT");
+        if (d->has_coopmat && d->has_subgroup_size_ctrl && d->min_subgroup_size <= 16 && d->max_subgroup_size >= 16 &&
+            !(no_cm && strcmp(no_cm, "1") == 0)) {
+            snprintf(mod_buf, sizeof mod_buf, "mul_mm_pre_coop_%s", kname + 11);
+            mod_name = mod_buf;
+        }
     } else if (strncmp(kname, "mul_mm_dec_", 11) == 0) {
         const char *rpos = strstr(kname, "_r");
         if (!rpos) return bc_fail("bad matmul_dec kernel name: %s", kname);
@@ -866,15 +954,23 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
         mod_buf[plen] = '\0';
         mod_name = mod_buf;
         uint32_t m_rows = (uint32_t)strtoul(rpos + 2, NULL, 10);
-        bool is_q4_01 = (strcmp(mod_name, "mul_mm_dec_q4_0") == 0 || strcmp(mod_name, "mul_mm_dec_q4_1") == 0);
-        uint32_t out_tile = (m_rows == 16) ? 32u : 16u;
-        uint32_t threads = (m_rows == 1) ? 128u : ((m_rows == 16 || !is_q4_01) ? 256u : 512u);
-        uint32_t t_per_out = threads / out_tile;
-        ADD_SPEC(0, threads);
-        ADD_SPEC(1, m_rows);
-        ADD_SPEC(2, out_tile);
-        ADD_SPEC(3, t_per_out);
-        local_x = threads;
+        const char *no_cm = getenv("LLAMA_BLOOD_NO_COOPMAT");
+        if (strcmp(kname, "mul_mm_dec_q4_K_r8") == 0 &&
+            d->has_coopmat && d->has_subgroup_size_ctrl && d->min_subgroup_size <= 16 && d->max_subgroup_size >= 16 &&
+            !(no_cm && strcmp(no_cm, "1") == 0)) {
+            mod_name = "mul_mm_dec_coop_q4_K_r8";
+            local_x = 256;
+        } else {
+            bool is_q4_01 = (strcmp(mod_name, "mul_mm_dec_q4_0") == 0 || strcmp(mod_name, "mul_mm_dec_q4_1") == 0);
+            uint32_t out_tile = (m_rows == 16) ? 32u : 16u;
+            uint32_t threads = (m_rows == 1) ? 128u : ((m_rows == 16 || !is_q4_01) ? 256u : 512u);
+            uint32_t t_per_out = threads / out_tile;
+            ADD_SPEC(0, threads);
+            ADD_SPEC(1, m_rows);
+            ADD_SPEC(2, out_tile);
+            ADD_SPEC(3, t_per_out);
+            local_x = threads;
+        }
         const bc_slot_spec sp[] = { { SLOT_PTR, 0 }, { SLOT_PTR, 0 }, { SLOT_PTR, 0 }, { SLOT_U32, 4 } };
         layout = make_layout(4, sp);
     } else if (strncmp(kname, "attn_prefix_", 12) == 0) {
@@ -941,10 +1037,24 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
         .dataSize = n_spec * 4u,
         .pData = spec_data,
     };
+    bool want_sg16 = ((strncmp(mod_name, "mul_mm_pre_coop_", 16) == 0 ||
+                       strncmp(mod_name, "mul_mm_dec_coop_", 16) == 0) &&
+                      d->has_subgroup_size_ctrl && d->min_subgroup_size <= 16 && d->max_subgroup_size >= 16);
+    bool want_sg32 = (!want_sg16 &&
+                      (strcmp(kname, "mul_mm_dec_q4_K_r1") == 0 ||
+                       strcmp(kname, "mul_mm_dec_q4_K_r8") == 0) &&
+                      d->has_subgroup_size_ctrl && d->min_subgroup_size <= 32 && d->max_subgroup_size >= 32);
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+        .requiredSubgroupSize = want_sg16 ? 16u : 32u,
+    };
+    bool want_sg = want_sg32 || want_sg16;
     VkComputePipelineCreateInfo pci = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .stage = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .pNext = want_sg ? (void *)&rss : NULL,
+            .flags = want_sg ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0u,
             .stage = VK_SHADER_STAGE_COMPUTE_BIT,
             .module = l->modules[idx],
             .pName = "main",
@@ -1002,34 +1112,71 @@ int32_t bc_cb_begin(uint64_t queue, uint64_t *out_cb, uint64_t *out_enc) {
     e->cb = c;
 
     pthread_mutex_lock(&d->queue_mu);
-    VkCommandBufferAllocateInfo cbai = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = d->pool,
-        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-        .commandBufferCount = 1,
-    };
-    VkResult r = d->allocateCommandBuffers(d->dev, &cbai, &c->cmd);
+    if (!d->cached_in_use) {
+        if (!d->cached_cmd) {
+            VkCommandBufferAllocateInfo cbai = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                .commandPool = d->pool,
+                .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                .commandBufferCount = 1,
+            };
+            if (d->allocateCommandBuffers(d->dev, &cbai, &d->cached_cmd) != VK_SUCCESS) d->cached_cmd = VK_NULL_HANDLE;
+            VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+            if (d->cached_cmd && d->createFence(d->dev, &fci, NULL, &d->cached_fence) != VK_SUCCESS) {
+                d->freeCommandBuffers(d->dev, d->pool, 1, &d->cached_cmd);
+                d->cached_cmd = VK_NULL_HANDLE;
+            }
+            if (d->cached_cmd && d->has_timestamps) {
+                VkQueryPoolCreateInfo qpci = {
+                    .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                    .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                    .queryCount = 2,
+                };
+                if (d->createQueryPool(d->dev, &qpci, NULL, &d->cached_qpool) != VK_SUCCESS) d->cached_qpool = VK_NULL_HANDLE;
+            }
+        }
+        if (d->cached_cmd) {
+            d->cached_in_use = true;
+            c->cmd = d->cached_cmd;
+            c->fence = d->cached_fence;
+            c->qpool = d->cached_qpool;
+            c->pooled = true;
+            d->resetCommandBuffer(c->cmd, 0);
+            d->resetFences(d->dev, 1, &c->fence);
+        }
+    }
+    VkResult r = VK_SUCCESS;
+    if (!c->pooled) {
+        VkCommandBufferAllocateInfo cbai = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = d->pool,
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1,
+        };
+        r = d->allocateCommandBuffers(d->dev, &cbai, &c->cmd);
+    }
     pthread_mutex_unlock(&d->queue_mu);
     if (r != VK_SUCCESS) { free(c); free(e); return bc_fail("vkAllocateCommandBuffers failed (%d)", (int)r); }
 
-    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    r = d->createFence(d->dev, &fci, NULL, &c->fence);
-    if (r != VK_SUCCESS) {
-        pthread_mutex_lock(&d->queue_mu);
-        d->freeCommandBuffers(d->dev, d->pool, 1, &c->cmd);
-        pthread_mutex_unlock(&d->queue_mu);
-        free(c); free(e);
-        return bc_fail("vkCreateFence failed (%d)", (int)r);
-    }
-
-    if (d->has_timestamps) {
-        VkQueryPoolCreateInfo qpci = {
-            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-            .queryType = VK_QUERY_TYPE_TIMESTAMP,
-            .queryCount = 2,
-        };
-        if (d->createQueryPool(d->dev, &qpci, NULL, &c->qpool) != VK_SUCCESS) {
-            c->qpool = VK_NULL_HANDLE;
+    if (!c->pooled) {
+        VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        r = d->createFence(d->dev, &fci, NULL, &c->fence);
+        if (r != VK_SUCCESS) {
+            pthread_mutex_lock(&d->queue_mu);
+            d->freeCommandBuffers(d->dev, d->pool, 1, &c->cmd);
+            pthread_mutex_unlock(&d->queue_mu);
+            free(c); free(e);
+            return bc_fail("vkCreateFence failed (%d)", (int)r);
+        }
+        if (d->has_timestamps) {
+            VkQueryPoolCreateInfo qpci = {
+                .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                .queryCount = 2,
+            };
+            if (d->createQueryPool(d->dev, &qpci, NULL, &c->qpool) != VK_SUCCESS) {
+                c->qpool = VK_NULL_HANDLE;
+            }
         }
     }
 
@@ -1257,12 +1404,18 @@ void bc_release(uint64_t h) {
         case BC_CB: {
             bc_cb *c = p;
             bc_dev *d = c->queue->dev;
-            if (c->qpool) d->destroyQueryPool(d->dev, c->qpool, NULL);
-            if (c->fence) d->destroyFence(d->dev, c->fence, NULL);
-            if (c->cmd) {
+            if (c->pooled) {
                 pthread_mutex_lock(&d->queue_mu);
-                d->freeCommandBuffers(d->dev, d->pool, 1, &c->cmd);
+                d->cached_in_use = false;
                 pthread_mutex_unlock(&d->queue_mu);
+            } else {
+                if (c->qpool) d->destroyQueryPool(d->dev, c->qpool, NULL);
+                if (c->fence) d->destroyFence(d->dev, c->fence, NULL);
+                if (c->cmd) {
+                    pthread_mutex_lock(&d->queue_mu);
+                    d->freeCommandBuffers(d->dev, d->pool, 1, &c->cmd);
+                    pthread_mutex_unlock(&d->queue_mu);
+                }
             }
             break;
         }

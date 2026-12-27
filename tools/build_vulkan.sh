@@ -48,7 +48,9 @@ for pair in "q4_0:2" "q4_1:3" "q4_K:12" "q6_K:14" "q8_0:8" "f16:1" "bf16:30"; do
     qtype="${pair##*:}"
     compile_spv "mul_mm_dec_${name}" matmul_dec.comp "-DQTYPE=${qtype}"
     compile_spv "mul_mm_pre_${name}" matmul_pre.comp "-DQTYPE=${qtype}"
+    compile_spv "mul_mm_pre_coop_${name}" matmul_pre_coop.comp "-DQTYPE=${qtype}"
 done
+compile_spv "mul_mm_dec_coop_q4_K_r8" matmul_dec_coop_q4k.comp "-DQTYPE=12"
 
 # Attention
 compile_spv attn_prefix  attn_prefix.comp

@@ -3,11 +3,11 @@
 namespace bcpp
 
 /// Prompt tokens per prefill command buffer, the most `mul_mm_pre` takes.
-pub const PREFILL_CHUNK: u32 = 128
+pub const PREFILL_CHUNK: u32 = 512
 
 /// Layers submitted per Vulkan prefill command buffer, keeping each submission well under
 /// Linux GPU hangcheck timeouts even on 30B+ models.
-priv const PREFILL_LAYER_STEP: u64 = 4
+priv const PREFILL_LAYER_STEP: u64 = 13
 
 /// Engine state for one model. `max_prefix` is the shared KV capacity P, `max_tail` the
 /// private tail capacity T, `max_agents` the agent count A (PLAN.md 4.3).
@@ -36,6 +36,8 @@ pub struct Graph {
     priv attn: AttnPipes
     priv tail: AttnTailPipes
     priv mm: MatmulPipes
+    priv mm_r1: MatmulPipes
+    priv mm_r8: MatmulPipes
     priv mm_pre: MatmulPrePipes
     priv inv_freq: Buf
     priv shared_k: Buf
@@ -107,6 +109,8 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
     let cap_t = if max_tail > 0 { max_tail } else { 1u32 }
     let p = open_row_pipes(g, c, rows)?
     let s = p.shape
+    let mm_r1 = if rows == 1 { p.mm } else { MatmulPipes.open(g, Shape { rows: 1, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK })? }
+    let mm_r8 = if rows == 8 { p.mm } else { MatmulPipes.open(g, Shape { rows: 8, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK })? }
     let mm_pre = MatmulPrePipes.open(g, s)?
 
     // inv_freq[i] = base^(-2i/D) / rope_freqs[i], in f64 like tests/ref_numpy.py. Without
@@ -165,6 +169,8 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
         attn: p.attn,
         tail: p.tail,
         mm: p.mm,
+        mm_r1: mm_r1,
+        mm_r8: mm_r8,
         mm_pre: mm_pre,
         inv_freq: inv_freq,
         shared_k: g.buffer(shared_bytes)?,
@@ -182,14 +188,14 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
         gate: g.buffer(nb * f * 4)?,
         up: g.buffer(nb * f * 4)?,
         act: g.buffer(nb * f * 4)?,
-        logits: g.buffer(r * c.n_vocab.to_u64() * 4)?,
+        logits: g.buffer(std.num.max(r, 8u64) * c.n_vocab.to_u64() * 4)?,
         part_o: g.buffer(max_parts * r * hd * 4)?,
         part_ms: g.buffer(max_parts * r * c.heads.to_u64() * 8)?,
         tokens: g.buffer(nb * 4)?,
         pos: g.buffer(nb * 4)?,
         row_base: g.buffer(nb * 4)?,
         tail_len: g.buffer(r * 4)?,
-        argmax: g.buffer(r * 4)?,
+        argmax: g.buffer(std.num.max(r, 8u64) * 4)?,
         io: [],
         eog: [128001u32, 128008, 128009],
         sizes: [],
@@ -253,7 +259,15 @@ priv fn Graph.enc_ffn(gr: Graph, e: Enc, li: u64, n: u32, pre: bool, next_norm_o
 }
 
 priv fn Graph.mat(gr: Graph, e: Enc, t: TensorRef, x: Buf, y: Buf, n: u32, pre: bool) needs { GpuSys } fails { GpuError } {
-    if pre { gr.mm_pre.enc(e, gr.w, t, at(x, 0), at(y, 0), n)? } else { gr.mm.enc(e, gr.w, t, at(x, 0), at(y, 0), n)? }
+    if pre {
+        gr.mm_pre.enc(e, gr.w, t, at(x, 0), at(y, 0), n)?
+    } else if n == 1 {
+        gr.mm_r1.enc(e, gr.w, t, at(x, 0), at(y, 0), 1)?
+    } else if n <= 8 {
+        gr.mm_r8.enc(e, gr.w, t, at(x, 0), at(y, 0), n)?
+    } else {
+        gr.mm.enc(e, gr.w, t, at(x, 0), at(y, 0), n)?
+    }
 }
 
 /// Qwen3 only: RMS norm of each query and key head in place, before the rotation.
@@ -266,8 +280,9 @@ priv fn Graph.enc_qk_norm(gr: Graph, e: Enc, ly: Layer, n: u32) needs { GpuSys }
 }
 
 /// Layers `from..to` of one prefill chunk of `n` tokens starting at shared position `pos0`.
-/// The inputs (tokens, pos, row_base) are already written.
-priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u64) needs { GpuSys } fails { GpuError } {
+/// The inputs (tokens, pos, row_base) are already written. When `use_pre` is false (`n == 1`),
+/// uses the fast SIMD32 GEMV decode kernels while still writing K/V into the shared cache.
+priv fn Graph.enc_prefill_ex(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u64, use_pre: bool) needs { GpuSys } fails { GpuError } {
     let c = gr.config
     let s = gr.shape
     let layer_bytes = 2 * c.kv_heads.to_u64() * gr.cap_p.to_u64() * c.head_dim.to_u64()
@@ -292,9 +307,9 @@ priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u
         let kv_off = li * layer_bytes
         let al = a
         al.swa_window = if ly.is_swa { c.swa_window } else { 0u32 }
-        gr.mat(e, ly.attn_q, gr.xn, gr.q, n, true)?
-        gr.mat(e, ly.attn_k, gr.xn, gr.k, n, true)?
-        gr.mat(e, ly.attn_v, gr.xn, gr.v, n, true)?
+        gr.mat(e, ly.attn_q, gr.xn, gr.q, n, use_pre)?
+        gr.mat(e, ly.attn_k, gr.xn, gr.k, n, use_pre)?
+        gr.mat(e, ly.attn_v, gr.xn, gr.v, n, use_pre)?
         e.barrier()?
         gr.enc_qk_norm(e, ly, n)?
         let q_attn = if ly.has_rope {
@@ -311,16 +326,20 @@ priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u
         gr.tail.enc_prefill(e, s, al, at(q_attn, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off), at(gr.att, 0), n)?
         e.barrier()?
         if ly.attn_gate.n_in != 0 {
-            gr.mat(e, ly.attn_gate, gr.xn, gr.q, n, true)?
+            gr.mat(e, ly.attn_gate, gr.xn, gr.q, n, use_pre)?
             e.barrier()?
             gr.ops.enc_sigmoid_mul(e, at(gr.att, 0), at(gr.q, 0), at(gr.att, 0), n * c.heads * c.head_dim)?
             e.barrier()?
         }
-        gr.mat(e, ly.attn_output, gr.att, gr.o, n, true)?
+        gr.mat(e, ly.attn_output, gr.att, gr.o, n, use_pre)?
         e.barrier()?
         let next_norm = if li + 1 < to { gr.layers[li + 1].attn_norm.off } else { 0u64 }
-        gr.enc_ffn(e, li, n, true, next_norm)?
+        gr.enc_ffn(e, li, n, use_pre, next_norm)?
     }
+}
+
+priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u64) needs { GpuSys } fails { GpuError } {
+    gr.enc_prefill_ex(e, n, pos0, from, to, true)?
 }
 
 /// Fails unless every id is inside the model's vocabulary, since the embedding kernel reads
@@ -381,6 +400,78 @@ pub fn Graph.truncate(mut gr: Graph, n: u32) fails { GpuError } {
 
 /// Empties the shared cache.
 pub fn Graph.reset(mut gr: Graph) { gr.prefix_len = 0 }
+
+/// Advances `prefix_len` by `n` after `verify_step` accepts `n` tokens.
+pub fn Graph.advance_prefix(mut gr: Graph, n: u32) fails { GpuError } {
+    if gr.prefix_len.to_u64() + n.to_u64() > gr.cap_p.to_u64() {
+        fail GpuError { message: "advance_prefix overflows shared cache" }
+    }
+    gr.prefix_len += n
+}
+
+/// Evaluates `tokens` (1 to 8 tokens) starting at `gr.prefix_len` in one batched forward pass,
+/// writing their K/V into the shared cache and returning the argmax next token for each position.
+/// Does NOT advance `gr.prefix_len`; caller calls `gr.advance_prefix(accepted)` after checking drafts.
+pub fn Graph.verify_step(mut gr: Graph, tokens: [u32]) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    let n = tokens.len().to_u32()
+    if n == 0 || n > 8 { fail GpuError { message: "verify_step takes 1 to 8 tokens, got $n" } }
+    if gr.prefix_len.to_u64() + n.to_u64() > gr.cap_p.to_u64() {
+        fail GpuError { message: "verify_step of $n tokens overflows shared cache (${gr.prefix_len} of ${gr.cap_p})" }
+    }
+    let c = gr.config
+    let pos0 = gr.prefix_len
+    gr.put_prefill(tokens, pos0)?
+    let e = gr.g.begin()?
+    gr.enc_prefill_ex(e, n, pos0, 0, gr.layers.len(), false)?
+    gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.output_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+    e.barrier()?
+    gr.mat(e, gr.output, gr.xn, gr.logits, n, false)?
+    e.barrier()?
+    if c.logit_scale != 1.0f32 || c.final_logit_softcapping > 0.0f32 {
+        gr.ops.enc_logit_softcap(e, at(gr.logits, 0), n * c.n_vocab, c.logit_scale, c.final_logit_softcapping)?
+        e.barrier()?
+    }
+    gr.ops.enc_argmax(e, at(gr.logits, 0), at(gr.argmax, 0), n, c.n_vocab)?
+    gr.finish(e)?
+    gr.io.clear()
+    for _i in 0u32..n { gr.io.push_u32_le(0) }
+    gr.argmax.read(0, mut gr.io)?
+    [std.bytes.load_u32_le(gr.io, i.to_u64() * 4) for i in 0u32..n]
+}
+
+/// Finds the most recent longest suffix match (n=4 or 3) in `history` and drafts up to `max_draft`
+/// following tokens for lossless self-speculative decoding.
+pub fn ngram_draft(history: [u32], max_draft: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let len = history.len()
+    if max_draft == 0 || len < 5 { return out }
+    for ng in [4u64, 3u64] {
+        if len <= ng + 1 { continue }
+        let suffix_start = len - ng
+        let search_end = suffix_start - 1
+        let window_start = if search_end > 8192 { search_end - 8192 } else { 0u64 }
+        let i = search_end
+        while true {
+            let ok = true
+            for k in 0u64..ng {
+                if history[i + k] != history[suffix_start + k] {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                let src = i + ng
+                let avail = len - src
+                let take = std.num.min(max_draft, avail)
+                for k in 0u64..take { out.push(history[src + k]) }
+                return out
+            }
+            if i == window_start { break }
+            i -= 1
+        }
+    }
+    out
+}
 
 /// Bytes of K and V for `n` tokens of the shared cache, as `export_block` lays them out.
 pub fn Graph.kv_bytes(gr: Graph, n: u32) -> u64 {

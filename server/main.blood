@@ -1,7 +1,7 @@
 /// `llama-blood-server MODEL`: OpenAI and Anthropic chat APIs on 127.0.0.1.
 namespace llama_blood_server
 
-priv const USAGE: str = "usage: llama-blood-server MODEL [--port N] [--ctx N] [--tail N] [--agents N] [--chat-template NAME] [--no-think] [--allow-origin URL]... [--kv-cache-dir DIR] [--kv-cache-size GB]\n  --port 8080     port on 127.0.0.1, 0 picks a free one\n  --ctx 8192      most tokens in a prompt\n  --tail 1024     private tokens per request: the reply plus up to 256 tokens after the shared prefix\n  --agents 16     requests that run at once, 1 to 16\n  --no-think      Qwen3 answers without thinking first\n  --allow-origin  let web pages of this origin use the server\n  --kv-cache-dir  keep the K and V of prompts in DIR, made mode 0700, to read them back after a restart\n  --kv-cache-size 20  most GB (10^9 bytes) of files in DIR; the oldest go first\n  -h, --help      print this text\n  -V, --version   print the version"
+priv const USAGE: str = "usage: llama-blood-server MODEL [--port N] [--ctx N] [--tail N] [--agents N] [--draft N] [--alias NAME] [--chat-template NAME] [--reasoning-effort LEVEL] [--no-think] [--allow-origin URL]... [--allow-host HOST]... [--kv-cache-dir DIR] [--kv-cache-size GB]\n  --port 8080     port on 127.0.0.1, 0 picks a free one\n  --ctx 8192      most tokens in a prompt\n  --tail 1024     private tokens per request: the reply plus up to 256 tokens after the shared prefix\n  --agents 16     requests that run at once, 1 to 16\n  --draft 6       lossless n-gram self-speculative draft tokens for greedy requests, 0 to 7\n  --no-think      Qwen3 answers without thinking first\n  --allow-origin  let web pages of this origin use the server\n  --kv-cache-dir  keep the K and V of prompts in DIR, made mode 0700, to read them back after a restart\n  --kv-cache-size 20  most GB (10^9 bytes) of files in DIR; the oldest go first\n  -h, --help      print this text\n  -V, --version   print the version"
 /// Largest request body.
 priv const MAX_BODY: u64 = 16_777_216
 
@@ -12,6 +12,7 @@ priv struct Flags {
     ctx: u32
     tail: u32
     agents: u32
+    draft: u32
     template: str
     reasoning_effort: str
     no_think: bool
@@ -29,7 +30,7 @@ priv fn number(flag: str, v: str, lo: u32, hi: u32) -> u32 fails { bcpp.GpuError
 
 priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
     if args.len() == 0 || args[0].starts_with("-") { fail bcpp.GpuError { message: USAGE } }
-    let f = Flags { model: args[0].clone(), alias: "", port: 8080, ctx: 8192, tail: 1024, agents: 16, template: "", reasoning_effort: "high", no_think: false, origins: [], hosts: [], kv_dir: "", kv_gb: 20 }
+    let f = Flags { model: args[0].clone(), alias: "", port: 8080, ctx: 8192, tail: 1024, agents: 16, draft: 6, template: "", reasoning_effort: "high", no_think: false, origins: [], hosts: [], kv_dir: "", kv_gb: 20 }
     let i: u64 = 1
     while i < args.len() {
         let a = args[i].clone()
@@ -47,6 +48,7 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
             "--ctx" => f.ctx = number(a, v, 16, 1_048_576)?
             "--tail" => f.tail = number(a, v, 64, 1_048_576)?
             "--agents" => f.agents = number(a, v, 1, 16)?
+            "--draft" => f.draft = number(a, v, 0, 7)?
             "--chat-template" => f.template = v
             "--reasoning-effort" => f.reasoning_effort = v
             "--allow-origin" => f.origins.push(v)
@@ -108,7 +110,7 @@ pub fn Engine.open_ex(path: str, alias: str, ctx: u32, tail: u32, agents: u32, t
     Engine {
         host: Host { tok: move tok, style: style, model: mname, no_think: no_think, reasoning_effort: reasoning_effort.clone(), ctx: most, widest: widest },
         gens: [], shared: [], gr: move gr, slots: Vec.filled(agents.to_u64(), 0u64), tail: tail, trained: trained, steps: 1, boot: std.perf.now_ns(),
-        kv: move kv, kv_keys: [], kv_saved: 0, kv_probed: false,
+        kv: move kv, kv_keys: [], kv_saved: 0, kv_probed: false, draft: 0,
     }
 }
 
@@ -117,6 +119,7 @@ priv fn serve(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuErro
     let reserve_gb = std.num.parse_u64(std.sys.Env.var("LLAMA_BLOOD_KV_RESERVE_GB") ?? "10") ?? 10
     let reserve = if reserve_gb > 1_000_000_000 { std.u64.MAX } else { reserve_gb * 1_000_000_000 }
     let en = Engine.open_ex(f.model, f.alias, f.ctx, f.tail, f.agents, f.template, f.reasoning_effort, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve)?
+    en.draft = f.draft
     let about = "${en.host.model}, context ${en.host.ctx}, ${f.agents} requests at once"
     let state = std.sync.Shared.new_mutex<Engine>(move en)
     defer std.sync.Shared.release_mutex<Engine>(move state)

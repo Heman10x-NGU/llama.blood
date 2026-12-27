@@ -35,13 +35,13 @@ pub fn MatmulPipes.enc(p: MatmulPipes, e: Enc, w: Buf, t: TensorRef, x: At, y: A
         30 => p.bf16
         _ => fail GpuError { message: "unsupported weight type ${t.ggml_type}" }
     }
-    if n_rows != p.rows { fail GpuError { message: "matmul built for ${p.rows} rows, got $n_rows" } }
-    let out_tile = if n_rows == 16 { 32u32 } else { MM_OUT }
+    if n_rows == 0 || n_rows > p.rows { fail GpuError { message: "matmul built for up to ${p.rows} rows, got $n_rows" } }
+    let out_tile = if p.rows == 16 { 32u32 } else { MM_OUT }
     if t.n_in % MM_IN != 0 || t.n_out % out_tile != 0 {
         fail GpuError { message: "unsupported weight shape ${t.n_in}x${t.n_out}" }
     }
     // Threads and grid dimensions match `matmul_dec.metal` (r16 uses 32 output cols/TG, S=8 -> 256 threads).
-    let threads = if n_rows == 1 { 128u32 } else if n_rows == 16 || (t.ggml_type != 2 && t.ggml_type != 3) { 256u32 } else { 512u32 }
+    let threads = if p.rows == 1 { 128u32 } else if p.rows == 16 || (t.ggml_type != 2 && t.ggml_type != 3) { 256u32 } else { 512u32 }
     let gx = t.n_out / out_tile
     e.pipe(pipe)?
     e.buf(0, w, t.off)?
