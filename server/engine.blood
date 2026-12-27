@@ -134,6 +134,8 @@ pub fn Engine.add(mut en: Engine, id: u64, api: Api, move a: Ask, created: i64) 
         for t in a.prompt { s.accept(t) }
         sampler = .Some(move s)
     }
+    let filter = Filter.new(a.stops.clone(), a.tools, a.names.clone())
+    filter.schemas = a.schemas.clone()
     let reply = Reply.new(api, a.stream, a.usage, "${en.boot}_$id", en.host.model, created, a.prompt.len())
     reply.begin()
     en.gens.push(Gen {
@@ -141,7 +143,7 @@ pub fn Engine.add(mut en: Engine, id: u64, api: Api, move a: Ask, created: i64) 
         limit: limit,
         prompt: a.prompt.clone(),
         arrived: std.perf.now_ns(), slot: 0, fed: 0, last: 0, sampler: move sampler, dec: bcpp.Utf8Decoder.new(),
-        filter: Filter.new(a.stops.clone(), a.tools, a.names.clone()), reply: move reply, sent: 0, seen: 0,
+        filter: move filter, reply: move reply, sent: 0, seen: 0,
     })
 }
 

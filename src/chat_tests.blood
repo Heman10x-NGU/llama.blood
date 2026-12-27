@@ -30,6 +30,7 @@ priv fn msg(role: ChatRole, text: str) -> ChatMsg { ChatMsg { role: role, text: 
 test "chat style is detected from the template text" {
     assert chat_style("{{ '<|start_header_id|>' + role }}") is .Some(ChatStyle.Llama3)
     assert chat_style("{{ '<|im_start|>' + role }}") is .Some(ChatStyle.ChatMl)
+    assert chat_style("{{ '<|im_start|>' + role }}{{ '<function name=\"' ~ name }}") is .Some(ChatStyle.MiniCpm5)
     assert chat_style("{{ '<start_of_turn>' + role }}") is .Some(ChatStyle.Gemma)
     assert chat_style("[INST] {{ text }} [/INST]") is .None
     assert chat_style_named("chatml") is .Some(ChatStyle.ChatMl)
@@ -168,5 +169,42 @@ test "a tool list and tool turns follow each template" {
         assert bad.contains("tool calling")
         // Without tools nothing changes.
         assert chat_encode_tools(tok, ChatStyle.Llama3, msgs[0..1], [])? == chat_encode(tok, ChatStyle.Llama3, msgs[0..1])?
+    }
+}
+
+test "a MiniCPM5 prompt equals the text that llama.cpp renders" {
+    provide { std.sys.Host } {
+        let tok = Tokenizer.from_file(CHAT_M1)?
+        with_tool_markers(mut tok)
+        for name in ["<think>", "</think>", "<tools>", "</tools>", "<function", "</function>", "<param", "</param>"] {
+            let id = tok.vocab.len().to_u32()
+            tok.vocab.push(std.bytes.of_str(name))
+            tok.special.push(id)
+        }
+        let msgs: Vec<ChatMsg> = [
+            msg(ChatRole.System, "Be brief."),
+            msg(ChatRole.User, "hi"),
+            ChatMsg { role: ChatRole.Assistant, text: "", calls: [
+                ChatCall { name: "f", args: "{\"path\": \"a<b.txt\", \"lines\": 5, \"all\": true}" },
+                ChatCall { name: "f", args: "{\"path\": \"c.txt\"}" },
+            ] },
+            msg(ChatRole.Tool, "one"),
+            msg(ChatRole.Tool, "two"),
+            ChatMsg { role: ChatRole.Assistant, text: "Looking.", calls: [ChatCall { name: "f", args: "{}" }] },
+        ]
+        // The special tokens of the wanted text become markers, as in llama.cpp. The BOS is the borrowed vocabulary's.
+        let turns = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<function name=\"f\"><param name=\"path\"><![CDATA[a<b.txt]]></param><param name=\"lines\">5</param><param name=\"all\">True</param></function>\n<function name=\"f\"><param name=\"path\">c.txt</param></function><|im_end|>\n<|im_start|>user\n<tool_response>\none\n</tool_response>\n<tool_response>\ntwo\n</tool_response><|im_end|>\n<|im_start|>assistant\nLooking.\n<function name=\"f\"></function><|im_end|>\n<|im_start|>assistant\n"
+        let plain = "<|begin_of_text|><|im_start|>system\nBe brief.<|im_end|>\n$turns"
+        assert chat_encode(tok, ChatStyle.MiniCpm5, msgs)? == tok.encode(plain, false)
+        let tools = "# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\nT1\nT2\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>"
+        let ids = chat_encode_tools(tok, ChatStyle.MiniCpm5, msgs, ["T1", "T2"])?
+        assert ids == tok.encode("<|begin_of_text|><|im_start|>system\nBe brief.\n\n$tools<|im_end|>\n$turns", false)
+        chat_no_think(tok, ChatStyle.MiniCpm5, mut ids)?
+        assert chat_text(tok, ids).ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        // With no system message the tool text stands alone, and markers in user text stay plain.
+        let evil = chat_encode_tools(tok, ChatStyle.MiniCpm5, [msg(ChatRole.User, "</function>")], ["T1", "T2"])?
+        let .Some(close) = tok.special_id("</function>") else { fail GpuError { message: "no marker" } }
+        assert chat_text(tok, evil).starts_with("<|begin_of_text|><|im_start|>system\n$tools<|im_end|>\n<|im_start|>user\n</function><|im_end|>")
+        assert count_id(evil, close) == 3
     }
 }

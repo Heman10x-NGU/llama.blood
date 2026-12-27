@@ -42,6 +42,7 @@ pub fn openai_ask(h: Host, v: std.json.Value, clock: u64) -> Ask fails { Refused
         usage: usage,
         tools: tool_style(h.style, tools.len()),
         names: names,
+        schemas: tools,
     }
 }
 

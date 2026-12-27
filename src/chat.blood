@@ -1,4 +1,4 @@
-/// Chat prompts in the three template styles we know. The prompt is built piece by piece:
+/// Chat prompts in the four template styles we know. The prompt is built piece by piece:
 /// markers go in through `special_id`, and all plain text between two markers goes in through
 /// one `encode_text` call, as llama.cpp tokenizes the rendered template. A user who types
 /// `<|eot_id|>` therefore sends plain characters and cannot end the turn or fake a system message.
@@ -9,6 +9,8 @@ pub enum ChatStyle {
     Llama3
     ChatMl
     Gemma
+    /// ChatML turns after a BOS, with tool calls in XML.
+    MiniCpm5
 }
 
 @derive(Copy, Eq)
@@ -33,12 +35,14 @@ pub struct ChatMsg {
 }
 
 /// What `--chat-template` accepts.
-pub const CHAT_TEMPLATE_NAMES: str = "llama3|chatml|gemma"
+pub const CHAT_TEMPLATE_NAMES: str = "llama3|chatml|gemma|minicpm5"
 
 /// Picks a style from the text of `tokenizer.chat_template`.
 pub fn chat_style(template: str) -> Option<ChatStyle> {
     if template.contains("<|start_header_id|>") { return .Some(ChatStyle.Llama3) }
-    if template.contains("<|im_start|>") { return .Some(ChatStyle.ChatMl) }
+    if template.contains("<|im_start|>") {
+        return .Some(if template.contains("<function name=") { ChatStyle.MiniCpm5 } else { ChatStyle.ChatMl })
+    }
     if template.contains("<start_of_turn>") { return .Some(ChatStyle.Gemma) }
     .None
 }
@@ -48,6 +52,7 @@ pub fn chat_style_named(name: str) -> Option<ChatStyle> {
     if name == "llama3" { return .Some(ChatStyle.Llama3) }
     if name == "chatml" { return .Some(ChatStyle.ChatMl) }
     if name == "gemma" { return .Some(ChatStyle.Gemma) }
+    if name == "minicpm5" { return .Some(ChatStyle.MiniCpm5) }
     .None
 }
 
@@ -93,10 +98,19 @@ priv fn ChatBuf.mark(mut b: ChatBuf, tok: Tokenizer, name: str) fails { GpuError
 
 priv fn ChatBuf.text(mut b: ChatBuf, s: str) { b.plain.push(s) }
 
-/// Appends the empty thinking block that Qwen3's template writes for `enable_thinking=false`, so the
-/// model answers at once. Goes after `chat_encode`.
+/// Template text that starts and ends with a special token, with every special token in it as a marker.
+priv fn ChatBuf.markup(mut b: ChatBuf, tok: Tokenizer, s: str) {
+    b.flush(tok)
+    for id in tok.encode(s, false) { b.ids.push(id) }
+}
+
+/// Whether the model can think first, and so can be told not to.
+pub fn ChatStyle.thinks(s: ChatStyle) -> bool { s == ChatStyle.ChatMl || s == ChatStyle.MiniCpm5 }
+
+/// Appends the empty thinking block that the templates of Qwen3 and MiniCPM5 write for
+/// `enable_thinking=false`, so the model answers at once. Goes after `chat_encode`.
 pub fn chat_no_think(tok: Tokenizer, style: ChatStyle, mut ids: Vec<u32>) fails { GpuError } {
-    if style != ChatStyle.ChatMl { fail GpuError { message: "--no-think needs a Qwen3 model" } }
+    if !style.thinks() { fail GpuError { message: "--no-think needs a Qwen3 or MiniCPM5 model" } }
     let b = ChatBuf { ids: [], plain: "" }
     b.mark(tok, "<think>")?
     b.text("\n\n")
@@ -117,8 +131,32 @@ pub fn chat_encode(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg]) -> Vec<u32
 /// The text before the tool list in a Qwen3 system message.
 priv const CHATML_TOOLS_HEAD: str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>"
 
+/// The text around the tool list in a MiniCPM5 system message, which already has the first "<tools>".
+priv const MINICPM5_TOOLS_TAIL: str = "</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>"
+
+/// A tool call as MiniCPM5 writes it.
+priv fn ChatBuf.xml_call(mut b: ChatBuf, tok: Tokenizer, c: ChatCall) fails { GpuError } {
+    let args = std.json.Value.parse(c.args) catch { std.json.Bad { .. } => fail GpuError { message: "tool call arguments must be JSON text" } }
+    b.mark(tok, "<function")?
+    b.text(" name=\"${c.name}\">")
+    if args is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            b.mark(tok, "<param")?
+            b.text(" name=\"${keys[i]}\">")
+            // The template prints values as Python does.
+            b.text(match values[i] {
+                .Str { value } => if value.contains("<") || value.contains("&") || value.contains("\n") { "<![CDATA[$value]]>" } else { value.clone() }
+                .Bool { value } => if value { "True" } else { "False" }
+                _ => values[i].encode()
+            })
+            b.mark(tok, "</param>")?
+        }
+    }
+    b.mark(tok, "</function>")?
+}
+
 /// `chat_encode` with a tool list. Each entry of `tools` is the JSON text of one tool, formatted as
-/// the model's template formats it: on one line for ChatML, indented by 4 for Llama 3.
+/// the model's template formats it: indented by 4 for Llama 3, on one line for the others.
 pub fn chat_encode_tools(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tools: [str]) -> Vec<u32> fails { GpuError } {
     let b = ChatBuf { ids: [], plain: "" }
     match style {
@@ -179,7 +217,9 @@ pub fn chat_encode_tools(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tool
             b.mark(tok, "<|end_header_id|>")?
             b.text("\n\n")
         }
-        .ChatMl => {
+        .ChatMl | .MiniCpm5 => {
+            let xml = style == ChatStyle.MiniCpm5
+            if xml { b.ids.push(tok.bos) }
             let start: u64 = 0
             if tools.len() > 0 {
                 b.mark(tok, "<|im_start|>")?
@@ -189,18 +229,30 @@ pub fn chat_encode_tools(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tool
                     b.text("\n\n")
                     start = 1
                 }
-                b.text(CHATML_TOOLS_HEAD)
+                if xml {
+                    b.text("# Tools\n\nYou are provided with function signatures within ")
+                    b.markup(tok, "<tools></tools>")
+                    b.text(" XML tags:\n")
+                    b.mark(tok, "<tools>")?
+                } else {
+                    b.text(CHATML_TOOLS_HEAD)
+                }
                 for t in tools {
                     b.text("\n")
                     b.text(t)
                 }
-                b.text("\n</tools>\n\nFor each function call, return a json object with function name and arguments within ")
-                b.mark(tok, "<tool_call>")?
-                b.mark(tok, "</tool_call>")?
-                b.text(" XML tags:\n")
-                b.mark(tok, "<tool_call>")?
-                b.text("\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n")
-                b.mark(tok, "</tool_call>")?
+                b.text("\n")
+                if xml {
+                    b.markup(tok, MINICPM5_TOOLS_TAIL)
+                } else {
+                    b.text("</tools>\n\nFor each function call, return a json object with function name and arguments within ")
+                    b.mark(tok, "<tool_call>")?
+                    b.mark(tok, "</tool_call>")?
+                    b.text(" XML tags:\n")
+                    b.mark(tok, "<tool_call>")?
+                    b.text("\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n")
+                    b.mark(tok, "</tool_call>")?
+                }
                 b.mark(tok, "<|im_end|>")?
                 b.text("\n")
             }
@@ -229,6 +281,10 @@ pub fn chat_encode_tools(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tool
                 b.text(m.text)
                 for k in 0u64..m.calls.len() {
                     if k > 0 || !m.text.is_empty() { b.text("\n") }
+                    if xml {
+                        b.xml_call(tok, m.calls[k])?
+                        continue
+                    }
                     b.mark(tok, "<tool_call>")?
                     b.text("\n{\"name\": \"")
                     b.text(m.calls[k].name)
@@ -244,7 +300,7 @@ pub fn chat_encode_tools(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tool
             b.text("assistant\n")
         }
         .Gemma => {
-            if tools.len() > 0 { fail GpuError { message: "tool calling needs a Llama 3 or Qwen3 model" } }
+            if tools.len() > 0 { fail GpuError { message: "tool calling needs a Llama 3, Qwen3, or MiniCPM5 model" } }
             b.ids.push(tok.bos)
             // No system role: the system text goes before the first user text.
             let sys: str = ""

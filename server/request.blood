@@ -32,6 +32,8 @@ pub struct Ask {
     pub usage: bool
     pub tools: ToolStyle
     pub names: Vec<str>
+    /// The tools in OpenAI form, for the types of their parameters.
+    pub schemas: Vec<std.json.Value>
 }
 
 /// A longer run without a space costs too much time in BPE.
@@ -138,9 +140,9 @@ pub fn text_of(content: std.json.Value) -> str fails { Refused } {
     out
 }
 
-/// Text of an earlier assistant turn. Qwen3's template drops the thinking part of old turns.
+/// Text of an earlier assistant turn. The templates of Qwen3 and MiniCPM5 drop the thinking part of old turns.
 pub fn old_reply(style: bcpp.ChatStyle, text: str) -> str {
-    if style != bcpp.ChatStyle.ChatMl { return text.clone() }
+    if !style.thinks() { return text.clone() }
     let i = std.text.rfind(text, "</think>") ?? std.u64.MAX
     if i == std.u64.MAX { return text.clone() }
     text[i + 8..text.len()].trim_start()
@@ -149,7 +151,11 @@ pub fn old_reply(style: bcpp.ChatStyle, text: str) -> str {
 /// The tool style of the loaded model, `Off` when there are no tools.
 pub fn tool_style(style: bcpp.ChatStyle, n_tools: u64) -> ToolStyle {
     if n_tools == 0 { return ToolStyle.Off }
-    if style == bcpp.ChatStyle.Llama3 { ToolStyle.Bare } else { ToolStyle.Tagged }
+    match style {
+        .Llama3 => ToolStyle.Bare
+        .MiniCpm5 => ToolStyle.Xml
+        _ => ToolStyle.Tagged
+    }
 }
 
 /// The longest run of bytes without a space, or of only spaces.
@@ -190,7 +196,7 @@ pub fn build_prompt(h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], no_t
     if least > h.ctx.to_u64() { fail bad("the prompt has at least $least tokens, more than the context size of ${h.ctx}") }
     if run > MAX_RUN { fail bad("the prompt has $run bytes in a row without a space, more than the limit of $MAX_RUN") }
     let ids = bcpp.chat_encode_tools(h.tok, h.style, msgs, texts) catch { bcpp.GpuError { message } => fail bad(message) }
-    if no_think && h.style == bcpp.ChatStyle.ChatMl {
+    if no_think && h.style.thinks() {
         bcpp.chat_no_think(h.tok, h.style, mut ids) catch { bcpp.GpuError { message } => fail bad(message) }
     }
     if ids.len() > h.ctx.to_u64() { fail bad("the prompt has ${ids.len()} tokens, more than the context size of ${h.ctx}") }

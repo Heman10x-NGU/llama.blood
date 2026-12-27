@@ -63,6 +63,33 @@ test "a malformed tagged call comes back as plain text" {
     assert f.calls == 0 && g.calls == 0
 }
 
+priv fn xml_filter() -> Filter fails { std.json.Bad } {
+    let f = Filter.new([], ToolStyle.Xml, ["f"])
+    f.schemas = [std.json.Value.parse("{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"properties\":{\"s\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"},\"b\":{\"type\":\"boolean\"},\"o\":{\"anyOf\":[{\"type\":\"null\"},{\"type\":\"string\"}]},\"l\":{\"type\":\"array\"}}}}}")?]
+    f
+}
+
+test "an XML tool call is held back and its values follow the schema" {
+    let f = xml_filter()?
+    assert run_filter(mut f, ["Sure. ", "<function", " name=\"f\">", "<param", " name=\"s\">12", "</param>", "</function>", "\n", "<function", " name=\"g\"></function>"]) == "Sure. ||||||[f {\"s\":\"12\"}]|||[g {}]|"
+    assert f.calls == 2
+    let types = xml_filter()?
+    assert run_filter(mut types, ["<function name=\"f\">\n<param name=\"n\">12</param>\n<param name=\"b\">True</param><param name=\"o\">7</param><param name=\"l\">[1, \"x\"]</param><param name=\"new\">a b</param></function>"]) == "[f {\"n\":12,\"b\":true,\"o\":\"7\",\"l\":[1,\"x\"],\"new\":\"a b\"}]|"
+}
+
+test "an XML value in CDATA may hold the closing tags" {
+    let f = xml_filter()?
+    assert run_filter(mut f, ["<function name=\"f\"><param name=\"s\"><![CDATA[</param>", "</function>\n]]", "></param></function>"]) == "||[f {\"s\":\"</param></function>\\n\"}]|"
+}
+
+test "a malformed XML call comes back as plain text" {
+    for t in ["<function name=\"f\"><param name=\"s\">1</function>", "<function name=\"f\"></function", "<function name=\"f\">x</function>", "<function name=\"\"></function>", "<functional>"] {
+        let f = xml_filter()?
+        assert run_filter(mut f, [t.clone()]).replace("|", "") == t
+        assert f.calls == 0
+    }
+}
+
 test "a bare tool call is parsed at the end of the reply" {
     let f = Filter.new([], ToolStyle.Bare, ["add"])
     assert run_filter(mut f, ["{\"name\": \"add\", ", "\"parameters\": {\"a\": \"x\"}}"]) == "||[add {\"a\":\"x\"}]"

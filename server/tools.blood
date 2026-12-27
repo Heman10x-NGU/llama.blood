@@ -16,12 +16,17 @@ pub enum ToolStyle {
     Off
     /// `<tool_call>{"name":..., "arguments":...}</tool_call>`, anywhere in the reply.
     Tagged
+    /// `<function name="..."><param name="...">value</param></function>`, anywhere in the reply.
+    Xml
     /// The whole reply is `{"name":..., "parameters":...}`.
     Bare
 }
 
 priv const OPEN: str = "<tool_call>"
 priv const CLOSE: str = "</tool_call>"
+priv const XML_OPEN: str = "<function name=\""
+priv const XML_CLOSE: str = "</function>"
+priv const CDATA: str = "<![CDATA["
 priv const PYTHON_TAG: str = "<|python_tag|>"
 
 @derive(Copy, Eq)
@@ -38,13 +43,15 @@ pub struct Filter {
     priv style: ToolStyle
     /// Tool names of the request, for `Bare` replies.
     priv names: Vec<str>
+    /// Tools of the request in OpenAI form, for the parameter types of `Xml` replies.
+    pub schemas: Vec<std.json.Value>
     priv buf: str
     priv in_call: bool
     priv bare: BareState
 }
 
 pub fn Filter.new(move stops: Vec<str>, style: ToolStyle, move names: Vec<str>) -> Filter {
-    Filter { hit: .None, calls: 0, stops: move stops, held: "", style: style, names: move names, buf: "", in_call: false, bare: BareState.Undecided }
+    Filter { hit: .None, calls: 0, stops: move stops, held: "", style: style, names: move names, schemas: [], buf: "", in_call: false, bare: BareState.Undecided }
 }
 
 /// Length of the longest end of `s` that starts `mark` without completing it.
@@ -103,7 +110,9 @@ pub fn Filter.finish(mut f: Filter) -> Vec<Ev> {
     let buf = std.mem.take(mut f.buf)
     if f.in_call {
         // The model stopped inside a call. A whole JSON object is still a call.
-        if parse_call(buf) is .Some(c) {
+        if f.style == ToolStyle.Xml {
+            push_text(mut out, "$XML_OPEN$buf")
+        } else if parse_call(buf) is .Some(c) {
             f.calls += 1
             out.push(c)
         } else {
@@ -128,7 +137,7 @@ pub fn Filter.finish(mut f: Filter) -> Vec<Ev> {
 priv fn Filter.tools(mut f: Filter, text: str, mut out: Vec<Ev>) {
     match f.style {
         .Off => push_text(mut out, text)
-        .Tagged => {
+        .Tagged | .Xml => {
             f.buf.push(text)
             f.tagged(mut out)
         }
@@ -145,26 +154,29 @@ priv fn Filter.tools(mut f: Filter, text: str, mut out: Vec<Ev>) {
 }
 
 priv fn Filter.tagged(mut f: Filter, mut out: Vec<Ev>) {
+    let xml = f.style == ToolStyle.Xml
+    let open: str = if xml { XML_OPEN } else { OPEN }
+    let close: str = if xml { XML_CLOSE } else { CLOSE }
     while true {
-        let mark: str = if f.in_call { CLOSE } else { OPEN }
-        let i = f.buf.find(mark) ?? std.u64.MAX
+        let mark: str = if f.in_call { close.clone() } else { open.clone() }
+        let i = if f.in_call && xml { xml_end(f.buf) } else { f.buf.find(mark) ?? std.u64.MAX }
         if i == std.u64.MAX { break }
         let head: str = f.buf[0..i].clone()
         f.buf = f.buf[i + mark.len()..f.buf.len()].clone()
         if !f.in_call {
             // Models put a newline between two calls. It is no text.
             if f.calls == 0 || !head.trim().is_empty() { push_text(mut out, head) }
-        } else if parse_call(head) is .Some(c) {
+        } else if (if xml { parse_xml(head, f.schemas) } else { parse_call(head) }) is .Some(c) {
             f.calls += 1
             out.push(c)
         } else {
-            push_text(mut out, "$OPEN$head$CLOSE")
+            push_text(mut out, "$open$head$close")
         }
         f.in_call = !f.in_call
     }
     if f.in_call { return }
-    if f.calls > 0 && f.buf.trim().is_empty() { return }
-    let cut = f.buf.len() - partial(f.buf, OPEN)
+    let cut = f.buf.len() - partial(f.buf, open)
+    if f.calls > 0 && f.buf[0..cut].clone().trim().is_empty() { return }
     push_text(mut out, f.buf[0..cut].clone())
     f.buf = f.buf[cut..f.buf.len()].clone()
 }
@@ -184,6 +196,95 @@ pub fn parse_call(text: str) -> Option<Ev> {
         }
     }
     .Some(Ev.Call { name: name, args: args })
+}
+
+/// Where the call in `s` ends: the first `</function>` outside a CDATA block, or the largest number.
+priv fn xml_end(s: str) -> u64 {
+    let at: u64 = 0
+    while true {
+        let rest = s[at..s.len()].clone()
+        let end = rest.find(XML_CLOSE) ?? std.u64.MAX
+        let raw = rest.find(CDATA) ?? std.u64.MAX
+        if end < raw { return at + end }
+        if raw == std.u64.MAX { break }
+        let n = rest[raw..rest.len()].clone().find("]]>") ?? std.u64.MAX
+        if n == std.u64.MAX { break }
+        at += raw + n + 3
+    }
+    std.u64.MAX
+}
+
+/// A call from what stands between `<function name="` and `</function>`.
+pub fn parse_xml(text: str, schemas: [std.json.Value]) -> Option<Ev> {
+    let .Some((name, rest)) = split(text, "\">") else { return .None }
+    if name.is_empty() { return .None }
+    let props = param_schemas(name, schemas)
+    let args = std.json.ObjectBuilder { keys: std.buf.new(), values: std.buf.new() }
+    rest = rest.trim()
+    while !rest.is_empty() {
+        let .Some((gap, after)) = split(rest, "<param name=\"") else { return .None }
+        let .Some((key, body)) = split(after, "\">") else { return .None }
+        if !gap.is_empty() { return .None }
+        let value: str = ""
+        let raw = body.trim_start()
+        if raw.starts_with(CDATA) {
+            let .Some((v, end)) = split(raw[CDATA.len()..raw.len()].clone(), "]]>") else { return .None }
+            value = v
+            body = end.trim_start()
+            if !body.starts_with("</param>") { return .None }
+        }
+        let .Some((v, next)) = split(body, "</param>") else { return .None }
+        if !raw.starts_with(CDATA) { value = v }
+        args.push(key, xml_value(value, field(props, key)))
+        rest = next.trim_start()
+    }
+    .Some(Ev.Call { name: name, args: (move args).finish().encode() })
+}
+
+/// The text before and after the first `mark` in `s`.
+priv fn split(s: str, mark: str) -> Option<(str, str)> {
+    let i = s.find(mark) ?? std.u64.MAX
+    if i == std.u64.MAX { return .None }
+    .Some((s[0..i].clone(), s[i + mark.len()..s.len()].clone()))
+}
+
+/// `parameters.properties` of the tool `name`, or null.
+priv fn param_schemas(name: str, schemas: [std.json.Value]) -> std.json.Value {
+    for t in schemas {
+        let .Some(f) = field(t, "function") else { continue }
+        let .Some(n) = field(f, "name") else { continue }
+        if n.as_str() is .Some(s) && s == name {
+            let .Some(p) = field(f, "parameters") else { break }
+            return field(p, "properties") ?? std.json.Value.Null
+        }
+    }
+    std.json.Value.Null
+}
+
+/// True when `schema` lets a value be a string.
+priv fn takes_text(schema: std.json.Value) -> bool {
+    for key in ["type", "anyOf", "oneOf"] {
+        let .Some(v) = field(schema, key) else { continue }
+        if v.as_str() is .Some("string") { return true }
+        if !v.is_array() { continue }
+        for i in 0u64..v.len() {
+            let .Some(x) = v.at_view(i) else { break }
+            if x.as_str() is .Some("string") || (x.is_object() && takes_text(x.to_owned())) { return true }
+        }
+    }
+    false
+}
+
+/// XML has only text, so the tool's schema decides whether `text` is a string or another JSON value.
+priv fn xml_value(text: str, schema: Option<std.json.Value>) -> std.json.Value {
+    if schema is .Some(s) { if takes_text(s) { return std.json.Value.Str(text.clone()) } }
+    // The model has seen Python's names for these in its template.
+    match text.trim() {
+        "True" => std.json.Value.Bool(true)
+        "False" => std.json.Value.Bool(false)
+        "None" => std.json.Value.Null
+        t => std.json.Value.parse(t) ?? std.json.Value.Str(text.clone())
+    }
 }
 
 /// The calls of a reply that is only JSON objects, with spaces or `;` between them. Empty when
