@@ -2,7 +2,7 @@
 
 # llama.blood
 
-**LLM inference written from scratch in [Blood `0.0.22`](https://github.com/anomalyco/blood), on Apple Metal and NVIDIA CUDA**
+**LLM inference written from scratch in [Blood `0.0.22`](https://github.com/anomalyco/blood), on Apple Metal, NVIDIA CUDA, and x86-64 CPUs**
 
 Reads GGUF files · A CLI with no network code · An OpenAI and Anthropic API server · Up to **16 local agents** on one shared prompt, which **8 agents read together**
 
@@ -33,23 +33,23 @@ Reads GGUF files · A CLI with no network code · An OpenAI and Anthropic API se
 
 ---
 
-**`llama.blood`** is an LLM inference engine written in [Blood `0.0.22`](https://github.com/anomalyco/blood), with its own Metal and CUDA kernels. It is built to run up to **16 agents that share one long prompt**: one GPU thread group handles up to 8 agents, so 1 to 8 agents read the shared KV cache (the model's memory of the prompt) **once per step**, and 9 to 16 agents read it twice.
+**`llama.blood`** is an LLM inference engine written in [Blood `0.0.22`](https://github.com/anomalyco/blood), with its own Metal, CUDA, and CPU kernels. It is built to run up to **16 agents that share one long prompt**: one GPU thread group handles up to 8 agents, so 1 to 8 agents read the shared KV cache (the model's memory of the prompt) **once per step**, and 9 to 16 agents read it twice.
 
 - **Two small binaries:** on macOS, the CLI is 685 KB (`701,366` bytes) with its Metal shaders inside, and the server is 1.5 MB.
-- **Unmodified GGUF files** from Hugging Face: Llama 3.2, Llama 3.1, and Qwen3, with `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `BF16` weights.
-- **A CLI with no network code:** `src/package.blood` leaves out the `.Net` capability, so the Blood compiler rejects network calls in the CLI's Blood code. It does declare `.Process`, for Ctrl-C handling, and the native GPU bridges (Objective-C and C) are outside Blood's capability checker. So `tests/check_seal.sh` also scans the compiled binary: 0 network symbols in `blood_cpp`, and 6 in `llama-blood-server`, which needs them.
+- **Unmodified GGUF files** from Hugging Face: Llama 3.2, Llama 3.1, Qwen3, and MiniCPM5 1B, with `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `BF16` weights.
+- **A CLI with no network code:** `src/package.blood` leaves out the `.Net` capability, so the Blood compiler rejects network calls in the CLI's Blood code. It does declare `.Process`, for Ctrl-C handling, and the native bridges (Objective-C and C) are outside Blood's capability checker. So `tests/check_seal.sh` also scans the compiled binary: 0 network symbols in `blood_cpp`, and 6 in `llama-blood-server`, which needs them.
 - **Checked against references:** every kernel is compared with NumPy, and greedy tokens with `llama-server b13707`. See [Verification](#verification).
 
 ## Quick start
 
-You need [Blood `0.0.22`](https://github.com/anomalyco/blood) and either a Mac with Apple Silicon and macOS 15 or later, or x86-64 Linux with an NVIDIA GPU and `nvcc`.
+You need [Blood `0.0.22`](https://github.com/anomalyco/blood) and either a Mac with Apple Silicon and macOS 15 or later, or x86-64 Linux. On Linux, an NVIDIA GPU needs `nvcc`, and without a GPU the CPU needs AVX2, FMA, and F16C.
 
 ```sh
 git clone https://github.com/Heman10x-NGU/llama.blood && cd llama.blood
 mkdir -p models && curl -L -o models/l32-3b-q4_0.gguf \
   https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_0.gguf
 
-bash tools/build_cuda.sh   # Linux only: compiles the CUDA kernels
+bash tools/build_cuda.sh   # NVIDIA GPU only: compiles the CUDA kernels. Skip it to run on the CPU
 blood pkg fetch            # once per clone: fetches the locked dependencies
 blood build bcpp.main --release -o blood_cpp
 blood build llama_blood_server.main --release -o llama-blood-server
@@ -300,7 +300,9 @@ Greedy tokens on CUDA are compared with `llama-server` on the same weights store
 
 ## Build, test, and more commands
 
-On a Mac, add Blood to your path with `export PATH="$HOME/.blood/bin:$PATH"`. On Linux, run `bash tools/build_cuda.sh` before each build that follows a kernel change. `bench/modal_cuda.py` has the full list of Linux packages.
+On a Mac, add Blood to your path with `export PATH="$HOME/.blood/bin:$PATH"`. For an NVIDIA GPU, run `bash tools/build_cuda.sh` before each build that follows a kernel change. An x86-64 Linux build uses the CPU until that script has run. To go back to the CPU, delete `src/kernels/cuda/kernels_fatbin.h` and build again.
+
+On the CPU, `LLAMA_BLOOD_CPU_FAST=1` reads prompts with 8-bit inputs when the weights are `Q4_K` or `Q6_K`, as `llama.cpp` does. MiniCPM5 1B `Q4_K_M` then reads a 511-token prompt at about 205 tok/s instead of 115 on an i5-10310U. It is off by default, because its kernel error of up to 7e-3 is above the 1e-3 limit of the checks. `bench/modal_cuda.py` has the full list of Linux packages.
 
 ```sh
 # More models. `blood test` needs this 1B file and the 3B file from the quick start.
@@ -414,12 +416,12 @@ Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request)
 
 ## v1 scope and contributing
 
-v1 runs on **Apple Silicon (Metal)** and **x86-64 Linux with an NVIDIA GPU (CUDA)**. The CUDA build targets the A100, L4, and H100 generations, and we tested it on the L4 and H100. Checked models are Llama 3.2 (`1B`, `3B`), Llama 3.1 (`8B`), and Qwen3 (`0.6B` and `4B`, and `32B` on CUDA). It has an FP16 KV cache, greedy or sampled decoding, Llama 3 and Qwen3 chat templates, and up to 16 agents on one prefix.
+v1 runs on **Apple Silicon (Metal)** and **x86-64 Linux**, with an NVIDIA GPU (CUDA) or on the CPU (AVX2). The CUDA build targets the A100, L4, and H100 generations, and we tested it on the L4 and H100. Checked models are Llama 3.2 (`1B`, `3B`), Llama 3.1 (`8B`), Qwen3 (`0.6B` and `4B`, and `32B` on CUDA), and MiniCPM5 (`1B`, on the CPU). It has an FP16 KV cache, greedy or sampled decoding, Llama 3, Qwen3, and MiniCPM5 chat templates, and up to 16 agents on one prefix.
 
 The code base is small, so it is easy to fork and extend. We welcome PRs for:
 
 - More models, such as Gemma and Mistral.
-- Windows, Vulkan, and CPU backends.
+- Windows and Vulkan backends, and a CPU backend for Arm.
 - Faster prompt reading, and an 8-bit KV cache.
 - Benchmark reports from bigger Macs (`bench/run_bench.py`).
 
