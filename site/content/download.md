@@ -43,6 +43,17 @@ mkdir -p models && curl -fL -o models/l32-3b-q4_k_m.gguf \
 ./llama-blood-server models/l32-3b-q4_k_m.gguf --kv-cache-dir ~/.cache/llama-blood-kv
 ```
 
+## Windows x64 with NVIDIA CUDA (experimental)
+
+Install Git for Windows, Visual Studio C++ Build Tools with Clang and the Windows SDK, and a compatible CUDA Toolkit. Open Git Bash from an x64 Native Tools Command Prompt. Follow the Linux build commands above, adding `.exe` to both output names. Replace the last server command with these two commands.
+
+```sh
+./blood_cpp.exe selfcheck
+./llama-blood-server.exe models/l32-3b-q4_k_m.gguf
+```
+
+Windows supports sharing prompts in memory. Leave out `--kv-cache-dir` because the server cannot verify private file permissions on Windows.
+
 ## Check the build
 
 The server listens on `http://127.0.0.1:8080`. In a second terminal, run these from the repository root.
@@ -50,7 +61,7 @@ The server listens on `http://127.0.0.1:8080`. In a second terminal, run these f
 ```sh
 curl http://127.0.0.1:8080/health
 ./blood_cpp --version
-bash tests/check_seal.sh
+bash tests/check_seal.sh  # macOS and Linux only
 ```
 
 `blood pkg fetch` downloads the locked dependencies, once per clone. If a build can’t verify a dependency, run it first.
@@ -61,4 +72,4 @@ bash tests/check_seal.sh
 - [Use a GGUF you already have](./models.html).
 - [Run eight agents on one prompt](./agents.html#run-eight-agents).
 
-There’s no native build for Windows, Intel Macs, AMD GPUs, Vulkan, or CPU only. Pull requests are welcome.
+There’s no native build for Intel Macs, AMD GPUs, Vulkan, or CPU only. Pull requests are welcome.

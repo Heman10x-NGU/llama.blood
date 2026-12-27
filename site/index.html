@@ -97,7 +97,7 @@
           <tr><th scope="row">Size on a Mac</th><td><b>2.3 MB</b></td><td>18 MB</td><td>243 MB</td><td>702 MB</td></tr>
           <tr><th scope="row">CLI without network code</th><td><b>Yes</b> 0 symbols</td><td>No, it can fetch models</td><td>No, it calls a server</td><td>No, it calls a server</td></tr>
           <tr><th scope="row">GPU kernels</th><td>Its own Metal and PTX</td><td>Its own, in ggml</td><td>From llama.cpp and MLX</td><td>From llama.cpp and MLX</td></tr>
-          <tr><th scope="row">Hardware</th><td>Apple Silicon, NVIDIA on Linux</td><td>Nearly everything, with CPU</td><td>macOS, Windows, Linux</td><td>macOS, Windows, Linux</td></tr>
+          <tr><th scope="row">Hardware</th><td>Apple Silicon, NVIDIA on Linux or Windows x64 (experimental on Windows)</td><td>Nearly everything, with CPU</td><td>macOS, Windows, Linux</td><td>macOS, Windows, Linux</td></tr>
           <tr><th scope="row">License</th><td>MIT</td><td>MIT</td><td>MIT</td><td>Closed app</td></tr>
           <tr><th scope="row">Read more</th><td><a href="./docs.html">Get started</a></td><td><a href="./vs-llama-cpp.html">Compare</a></td><td><a href="./vs-ollama.html">Compare</a></td><td><a href="./vs-lm-studio.html">Compare</a></td></tr>
         </tbody></table></div>
@@ -112,7 +112,8 @@
         <div><dt>Mac</dt><dd>Apple Silicon with macOS 15 or later</dd></div>
         <div><dt>Linux</dt><dd>x86-64 with an NVIDIA GPU, tested on L4 and H100</dd></div>
         <div><dt>Models</dt><dd>Llama 3.2 1B and 3B, Llama 3.1 8B, Qwen3 0.6B and 4B, and Qwen3 32B on NVIDIA</dd></div>
-        <div><dt>Not yet</dt><dd>Windows, AMD and Intel GPUs, CPU only, and images</dd></div>
+        <div><dt>Windows</dt><dd>Experimental CUDA support on x64, tested on RTX 4090</dd></div>
+        <div><dt>Not yet</dt><dd>AMD and Intel GPUs, CPU only, and images</dd></div>
       </dl>
     </div>
   </section>

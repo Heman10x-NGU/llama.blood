@@ -17,7 +17,7 @@ llama.blood is a 2.3 MB open-source engine for your terminal and your code. LM S
 | APIs | OpenAI and Anthropic | OpenAI, Anthropic, and its own |
 | Chat | Terminal | **Desktop app** |
 | Find a model | Download a GGUF yourself | **Search inside the app** |
-| Platforms | Apple Silicon, NVIDIA on Linux | **Also Windows, AMD, and CPU** |
+| Platforms | Apple Silicon, NVIDIA on Linux or Windows x64 (experimental on Windows) | **Also AMD and CPU** |
 
 Sizes are our two built programs and LM Studio’s Apple Silicon download on 26 December 2026. We haven’t measured the speed of the two against each other. Our [benchmarks](./benchmarks.html) cover llama.cpp and vLLM.
 

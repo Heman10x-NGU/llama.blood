@@ -62,8 +62,7 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
 
 /// The file name without `.gguf`.
 priv fn model_name(path: str) -> str {
-    let i = std.text.rfind(path, "/") ?? std.u64.MAX
-    let name: str = if i == std.u64.MAX { path.clone() } else { path[i + 1..path.len()].clone() }
+    let name = std.path.file_name_in(std.path.host_flavor(), path) catch { std.NotFound {} => path.clone() }
     if name.ends_with(".gguf") { name[0..name.len() - 5].clone() } else { name }
 }
 
@@ -87,6 +86,9 @@ priv fn open_kv(g: bcpp.Gpu, m: bcpp.Model, dir: str, limit: u64, reserve: u64) 
 }
 
 pub fn Engine.open(path: str, ctx: u32, tail: u32, agents: u32, template: str, no_think: bool, kv_dir: str, kv_limit: u64, kv_reserve: u64) -> Engine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    if std.os.target() is .Windows && !kv_dir.is_empty() {
+        fail bcpp.GpuError { message: "--kv-cache-dir is unavailable on Windows until private cache permissions are supported" }
+    }
     let g = bcpp.Gpu.open()?
     let m = bcpp.Model.open(g, path)?
     let tok = bcpp.Tokenizer.from_head(m.head)?

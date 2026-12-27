@@ -17,7 +17,7 @@ Move a shared-prompt workload to llama.blood and you get up to 3.92× the throug
 | CLI without network code | **Yes, 0 network symbols** | No, it can fetch models |
 | CUDA activations for quantized weights | **FP16** | 8-bit (`Q8_1`) |
 | Prompt cache after a restart | `--kv-cache-dir`, 21.6× faster than a cold read | `--cache-disk`, experimental |
-| Hardware | Apple Silicon, NVIDIA on Linux | **Also CPU, AMD, Intel, Vulkan, and Windows** |
+| Hardware | Apple Silicon, NVIDIA on Linux or Windows x64 (experimental on Windows) | **Also CPU, AMD, Intel, and Vulkan** |
 | Models | Llama 3.1, Llama 3.2, Qwen3 | **Many more architectures, and images** |
 | Server | OpenAI and Anthropic chat, loopback only | **Also a web UI, embeddings, API keys, and any host** |
 
@@ -69,7 +69,7 @@ Use `http://127.0.0.1:8081/v1` for OpenAI Chat Completions or `http://127.0.0.1:
 
 ## What’s missing
 
-There’s no Windows, CPU-only, or Vulkan backend. Stick to the [checked Llama and Qwen models](./models.html). The server accepts text and tool messages. It has no image input, embeddings, Responses API, browser chat UI, or API key authentication.
+There’s no CPU-only or Vulkan backend. Stick to the [checked Llama and Qwen models](./models.html). The server accepts text and tool messages. It has no image input, embeddings, Responses API, browser chat UI, or API key authentication.
 
 Tool selection is automatic unless you disable tools. If your app must force a particular function, keep that request on your current server.
 

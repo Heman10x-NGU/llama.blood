@@ -4,6 +4,27 @@ priv const M1: str = "models/l32-1b-q4_0.gguf"
 /// tokenizer.json of Inkling 2 Mini.
 priv const INK: str = "models/Inkling-2-Mini/tokenizer.json"
 
+test "model ids omit the directory on Windows and Unix" {
+    if std.os.target() is .Windows {
+        assert model_name("C:\\models\\tiny.gguf") == "tiny"
+        assert model_name("C:/models\\tiny.gguf") == "tiny"
+    }
+    assert model_name("/models/tiny.gguf") == "tiny"
+    assert model_name("tiny") == "tiny"
+}
+
+test "Windows refuses persistent prompt storage before opening a model" {
+    if std.os.target() is .Windows {
+        provide { bcpp.GpuSys, std.sys.Host } {
+            let msg = try {
+                let _en = Engine.open("missing.gguf", 512, 64, 1, "", false, "cache", 1_000_000_000, 0)?
+                "accepted"
+            } catch { bcpp.GpuError { message } => message }
+            assert msg.starts_with("--kv-cache-dir is unavailable")
+        }
+    }
+}
+
 priv fn seen(evs: [Ev]) -> str {
     let out: str = ""
     for e in evs {

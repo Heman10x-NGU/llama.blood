@@ -27,7 +27,7 @@ Reads GGUF files and raw Inkling 2 Mini checkpoints · A CLI with no network cod
 
 <p>
   <b>If you like bare-metal local inference, drop a star ⭐</b><br>
-  PRs welcome for <b>Windows</b>, <b>Vulkan</b>, <b>Gemma</b>, and <b>bigger Macs (M1–M5 Pro/Max/Ultra)</b>.
+  PRs welcome for <b>Vulkan</b>, <b>Gemma</b>, and <b>bigger Macs (M1–M5 Pro/Max/Ultra)</b>.
 </p>
 
 </div>
@@ -44,18 +44,28 @@ Reads GGUF files and raw Inkling 2 Mini checkpoints · A CLI with no network cod
 ## Quick start
 > For WSL2, see the [GPU setup notes](#wsl2-with-an-nvidia-gpu) before running the Linux commands below.
 
-You need [Blood `0.0.25`](https://github.com/anomalyco/blood) and either a Mac with Apple Silicon and macOS 15 or later, or x86-64 Linux with an NVIDIA GPU and `nvcc`.
+You need [Blood `0.0.25`](https://github.com/anomalyco/blood) and either a Mac with Apple Silicon and macOS 15 or later, or x86-64 Linux or Windows with an NVIDIA GPU and `nvcc`.
 
 ```sh
 git clone https://github.com/Heman10x-NGU/llama.blood && cd llama.blood
 mkdir -p models && curl -L -o models/l32-3b-q4_0.gguf \
   https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_0.gguf
 
-bash tools/build_cuda.sh   # Linux only: compiles the CUDA kernels
+bash tools/build_cuda.sh   # Linux and Windows: compiles the CUDA kernels
 blood pkg fetch            # once per clone: fetches the locked dependencies
 blood build bcpp.main --release -o blood_cpp
 blood build llama_blood_server.main --release -o llama-blood-server
 ```
+
+**Windows x64 with an NVIDIA GPU (experimental)**
+
+1. Install Blood 0.0.22, Git for Windows, Visual Studio C++ Build Tools with Clang and the Windows SDK, and a compatible CUDA Toolkit.
+2. Open Git Bash from an x64 Native Tools Command Prompt. Run `which cl.exe clang.exe lld-link.exe nvcc.exe xxd` to check that Bash can find the build tools.
+3. Run the commands above with `-o blood_cpp.exe` and `-o llama-blood-server.exe`. Run `./blood_cpp.exe selfcheck` to check the NVIDIA driver and kernels.
+
+Tested on an RTX 4090 with CUDA 13.4. Inkling 2 models do not run on Windows yet. The server can share prompts in memory. It refuses `--kv-cache-dir` on Windows because the current file permission checks cannot confirm that saved prompts are private.
+
+The Windows CLI built with Blood 0.0.22 imports one Winsock function, `closesocket` (`WS2_32.dll` ordinal 3). A minimal Blood program that reads a local file and prints it also imports this function. The CLI has no direct imports for opening sockets, connecting, sending, or receiving.
 
 **1. Chat in the terminal**
 
@@ -384,7 +394,7 @@ For an RTX 4090 alone, you can use `BC_ARCHS=89 bash tools/build_cuda.sh` in pla
 
 ## Build, test, and more commands
 
-On a Mac, add Blood to your path with `export PATH="$HOME/.blood/bin:$PATH"`. On Linux, run `bash tools/build_cuda.sh` before each build that follows a kernel change. `bench/modal_cuda.py` has the full list of Linux packages.
+On a Mac, add Blood to your path with `export PATH="$HOME/.blood/bin:$PATH"`. On Linux and Windows, run `bash tools/build_cuda.sh` before each build that follows a kernel change. `bench/modal_cuda.py` has the full list of Linux packages.
 
 ```sh
 # More models. `blood test` needs this 1B file and the 3B file from the quick start.
@@ -511,12 +521,12 @@ Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request)
 
 ## v1 scope and contributing
 
-v1 runs on **Apple Silicon (Metal)** and **x86-64 Linux with an NVIDIA GPU (CUDA)**. The CUDA build targets the A100, L4, and H100 generations, and we tested it on the L4, H100, and RTX 4090. Checked models are Llama 3.2 (`1B`, `3B`), Llama 3.1 (`8B`), Qwen3 (`0.6B` and `4B`, and `32B` on CUDA), and Mistral Nemo (`12B`). It has an FP16 KV cache, greedy or sampled decoding, Llama 3, Qwen3, and Mistral Nemo chat templates, and up to 16 agents on one prefix.
+v1 runs on **Apple Silicon (Metal)** and **x86-64 Linux or Windows with an NVIDIA GPU (CUDA)**. Windows support is experimental. The CUDA build targets the A100, L4, and H100 generations, and we tested it on the L4, H100, and RTX 4090. Checked models are Llama 3.2 (`1B`, `3B`), Llama 3.1 (`8B`), Qwen3 (`0.6B` and `4B`, and `32B` on CUDA), and Mistral Nemo (`12B`). It has an FP16 KV cache, greedy or sampled decoding, Llama 3, Qwen3, and Mistral Nemo chat templates, and up to 16 agents on one prefix.
 
 The code base is small, so it is easy to fork and extend. We welcome PRs for:
 
 - More models, such as Gemma, and Mistral files with a SentencePiece tokenizer.
-- Windows, Vulkan, and CPU backends.
+- Vulkan and CPU backends.
 - Faster prompt reading, and an 8-bit KV cache.
 - Benchmark reports from bigger Macs (`bench/run_bench.py`).
 
