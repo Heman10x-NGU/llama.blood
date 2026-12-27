@@ -157,19 +157,13 @@ pub fn kv_header(s: KvShape, key: [u8; 32], version: u32, payload: [u8]) -> Vec<
     b
 }
 
-priv fn same(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
-    true
-}
-
 /// Why `header` is not the header `want` (the first 64 bytes `kv_head` gives) asks for, or `.None`.
 pub fn kv_check_head(want: [u8], header: [u8]) -> Option<str> {
     if header.len() != KV_HEADER { return .Some("short header") }
-    if !same(header[0..8], want[0..8]) { return .Some("wrong magic") }
-    if !same(header[8..12], want[8..12]) { return .Some("wrong version") }
-    if !same(header[12..32], want[12..32]) { return .Some("wrong shape") }
-    if !same(header[32..64], want[32..64]) { return .Some("wrong key") }
+    if !std.bytes.eq(header[0..8], want[0..8]) { return .Some("wrong magic") }
+    if !std.bytes.eq(header[8..12], want[8..12]) { return .Some("wrong version") }
+    if !std.bytes.eq(header[12..32], want[12..32]) { return .Some("wrong shape") }
+    if !std.bytes.eq(header[32..64], want[32..64]) { return .Some("wrong key") }
     for i in 96u64..128u64 { if header[i] != 0 { return .Some("bad padding") } }
     .None
 }
@@ -177,7 +171,7 @@ pub fn kv_check_head(want: [u8], header: [u8]) -> Option<str> {
 /// Why `payload` does not belong to `header`, or `.None`.
 pub fn kv_check_data(header: [u8], payload: [u8]) -> Option<str> {
     let d = kv_digest(header, payload)
-    if !same(d, header[64..96]) { return .Some("bad digest") }
+    if !std.bytes.eq(d, header[64..96]) { return .Some("bad digest") }
     .None
 }
 

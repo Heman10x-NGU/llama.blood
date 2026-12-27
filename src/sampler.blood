@@ -114,6 +114,22 @@ priv fn softmax(mut c: Vec<Cand>, temperature: f32) {
     for i in 0u64..c.len() { c[i].p = (e[i] / sum).to_f32() }
 }
 
+/// Applies the repetition penalty once to each distinct recent token in `logits`.
+priv fn apply_repeat_penalty(recent: [u32], penalty: f32, mut logits: Vec<f32>) {
+    let n = logits.len()
+    for i in 0u64..recent.len() {
+        let id = recent[i]
+        // Unknown IDs have no logit, and a banned token stays banned.
+        if id.to_u64() >= n { continue }
+        let seen = for j in 0u64..i { if recent[j] == id { break true } } else { false }
+        if seen { continue }
+        let v = logits[id.to_u64()]
+        if banned(v) { continue }
+        let w = if v <= 0.0f32 { v * penalty } else { v / penalty }
+        logits[id.to_u64()] = if w > std.f32.MAX { std.f32.MAX } else { w }
+    }
+}
+
 /// The tokens that survive every filter, best first, with probabilities above 0 that sum to 1.
 pub fn Sampler.dist(s: Sampler, mut logits: Vec<f32>) -> Vec<Cand> fails { GpuError } {
     let p = s.params
@@ -124,18 +140,7 @@ pub fn Sampler.dist(s: Sampler, mut logits: Vec<f32>) -> Vec<Cand> fails { GpuEr
         if std.f32.is_nan(x) || x > std.f32.MAX { fail GpuError { message: "the logit of token $i is not finite: $x" } }
     }
     if p.repeat_penalty != 1.0f32 {
-        // A set, since a triangular "seen before" loop can miscompile on Blood 0.0.22 (#4872).
-        let done: Map<u32, bool> = Map.new()
-        for i in 0u64..s.recent.len() {
-            let id = s.recent[i]
-            // Unknown IDs have no logit, and a banned token stays banned.
-            if id.to_u64() >= n || done.contains(id) { continue }
-            done.insert(id, true)
-            let v = logits[id.to_u64()]
-            if banned(v) { continue }
-            let w = if v <= 0.0f32 { v * p.repeat_penalty } else { v / p.repeat_penalty }
-            logits[id.to_u64()] = if w > std.f32.MAX { std.f32.MAX } else { w }
-        }
+        apply_repeat_penalty(s.recent, p.repeat_penalty, mut logits)
     }
     if p.temperature <= 0.0f32 {
         let one = top(logits, 1)
