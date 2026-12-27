@@ -97,7 +97,11 @@ kernel void attn_tail(
     uint lane [[thread_index_in_simdgroup]])
 {
     const uint g = tg.x, a = tg.y;
-    const uint len = tail_len[a];
+    // Low 27 bits: tokens to attend. High 5 bits: 1 + the row whose tail cache to read, or 0 for
+    // this row's own (draft rows of a request read its cache, see Graph.decode_step_shared).
+    const uint word = tail_len[a];
+    const uint len = word & 0x07FFFFFFu;
+    const uint owner = (word >> 27) != 0 ? (word >> 27) - 1 : a;
     const uint row = a * FC_HEADS + g * R;
     const ulong out_row = ulong(p.n_prefix_parts) * B * FC_HEADS + row;
     if (len == 0) {
@@ -107,7 +111,7 @@ kernel void attn_tail(
     }
     threadgroup float o[ATTN_TAIL_SG * R * D];
     threadgroup float2 mz[ATTN_TAIL_SG * R];
-    const ulong base = ulong(a) * p.agent_stride + ulong(g) * p.tail_cap * D;
+    const ulong base = ulong(owner) * p.agent_stride + ulong(g) * p.tail_cap * D;
     attn_stream_n<R, D, ATTN_TAIL_SG>(q + ulong(row) * D, k + base, v + base, len, p.scale, o, mz, tid, sg, lane);
     for (uint i = tid; i < R * D; i += ATTN_TAIL_SG * ATTN_TAIL_LANES) part_o[out_row * D + i] = o[i];
     if (tid < R) {

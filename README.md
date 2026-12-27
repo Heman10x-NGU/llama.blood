@@ -472,7 +472,7 @@ Any API key works. [Use it from your tools](#use-it-from-your-tools) has the set
 | `POST /v1/messages/count_tokens` | Prompt size in tokens |
 | `GET /v1/models`, `GET /health` | The loaded model, and the number of running and waiting requests |
 
-Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request), `--agents 16` (requests that run at once, up to 64 for Inkling 2), `--chat-template`, `--no-think`, `--allow-origin URL`, and `--kv-cache-dir DIR` with `--kv-cache-size GB` (below).
+Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request), `--agents 16` (requests that run at once, up to 64 for Inkling 2), `--chat-template`, `--no-think`, `--allow-origin URL`, `--kv-cache-dir DIR` with `--kv-cache-size GB`, and `--draft N` for GGUF models (both below).
 
 **How requests share the GPU.** Requests that arrive within 5 ms of each other and start with the same tokens run together, and read the shared part together, up to 8 requests per read. A later request joins them when it starts with the same shared part and has at most 256 tokens after it. Every other request waits for the running group to end. Two cases to know:
 
@@ -493,6 +493,24 @@ Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request)
 
 - Each file is tied to the exact bytes of the model file (a BLAKE3 hash of the whole file, made at startup) and to every token before it. A file that is cut short, changed, renamed, or made by another model or version is deleted and its tokens are read again.
 - Cached values can reveal the prompts. The server makes `DIR` and its subdirectories with mode `0700` and each file with mode `0600`, and warns when an existing `DIR` is open to other users. Delete `DIR` to forget every cached prompt.
+
+**Draft tokens.** With `--draft N` (0 to 15, off by default), a greedy request looks up the last 2 to 4 tokens of its prompt and reply in those same tokens, and proposes the up to `N` tokens that followed the latest match. Replies that repeat their prompt gain the most: code under review or to edit, a document to rewrite, a JSON shape to fill. No second model is needed. The proposals run on rows that no request holds, as extra rows of the same decode step: they share the request's tail cache, and each row sees the tokens of the rows before it. The model keeps the proposals up to the first one it disagrees with, and adds its own next token. Spare rows also read up to `N + 1` prompt tokens after the shared part per step, for every request, sampled ones too.
+
+- Greedy replies stay the same text. The rows compute the same bits as one row alone, except `Q4_0` and `Q4_1` with 2 to 8 rows (see [Verification](#verification)), where a near tie can flip. `tests/check_spec.py` checks it.
+- Drafts need free rows: none run while 16 requests do. When `--agents` is below `N + 1`, the server opens `N + 1` rows, and the tail caches grow with them.
+- Sampled requests (`temperature` above 0) do not draft.
+- Each finished request logs `draft: T tokens in S steps, D of them drafts`, with no prompt text.
+
+Measured with `tests/check_spec.py` (96 tokens of a reply that copies a 13-line function, one request, `--draft 7` against `--draft 0`):
+
+| Machine | Model | Tokens per step | `--draft 0` | `--draft 7` |
+|---|---|---:|---:|---:|
+| Apple M5 | Llama 3.2 3B `Q4_0` | 3.31 | 3.29 s | 1.39 s |
+| Apple M5 | Qwen3 0.6B `Q4_K_M` | 3.56 | 0.89 s | 0.38 s |
+| NVIDIA L4 | Llama 3.2 3B `Q4_0` | 3.31 | 1.04 s | 0.38 s |
+| NVIDIA L4 | Qwen3 0.6B `Q4_K_M` | 3.56 | 0.30 s | 0.10 s |
+
+One run each, wall time of the HTTP request. On replies that copy nothing (a poem, an explanation, a story, 3B on the Mac, two runs), the times stayed within 3% of `--draft 0`.
 
 ---
 

@@ -1,0 +1,47 @@
+/// Draft tokens for speculative decoding, found in the request's own tokens (prompt lookup).
+/// Replies often repeat their prompt: code under review, a document to edit, a JSON shape to
+/// fill. No second model is needed, and greedy output does not change: the engine checks every
+/// draft token against the model in the same step (`Graph.decode_step_shared`).
+namespace llama_blood_server
+
+/// Longest and shortest suffix of the context to look up. One token matches too often to pay.
+pub const DRAFT_NGRAM_MAX: u64 = 4
+pub const DRAFT_NGRAM_MIN: u64 = 2
+
+/// Up to `k` tokens that followed the latest earlier match of the longest suffix of `ctx`, from
+/// `DRAFT_NGRAM_MAX` down to `DRAFT_NGRAM_MIN` tokens. Empty when nothing matches.
+pub fn draft_from_context(ctx: [u32], k: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let len = ctx.len()
+    if k == 0 || len <= DRAFT_NGRAM_MIN { return out }
+    let n = std.num.min(DRAFT_NGRAM_MAX, len - 1)
+    while n >= DRAFT_NGRAM_MIN {
+        let tail = len - n
+        // Latest match first: recent text predicts the next tokens best.
+        let j = tail
+        while j > 0 {
+            j -= 1
+            if ngram_at(ctx, j, tail, n) {
+                let end = std.num.min(len, j + n + k)
+                for t in (j + n)..end { out.push(ctx[t]) }
+                return out
+            }
+        }
+        n -= 1
+    }
+    out
+}
+
+priv fn ngram_at(ctx: [u32], j: u64, tail: u64, n: u64) -> bool {
+    for i in 0u64..n { if ctx[j + i] != ctx[tail + i] { return false } }
+    true
+}
+
+/// How many draft tokens the model confirmed: `best[i]` is the model's token after feeding
+/// `fed[i]`, so draft `fed[i + 1]` holds while it equals `best[i]`. The reply gains this many
+/// drafts plus the model's own token after the last of them.
+pub fn accepted_drafts(fed: [u32], best: [u32]) -> u64 {
+    let n: u64 = 0
+    while n + 1 < fed.len() && n < best.len() && best[n] == fed[n + 1] { n += 1 }
+    n
+}

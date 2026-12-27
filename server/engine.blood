@@ -32,6 +32,11 @@ pub struct Gen {
     pub fed: u32
     /// The token made last.
     pub last: u32
+    /// Every token made so far, which drafts are looked up in along with the prompt.
+    pub made: Vec<u32>
+    /// Decode steps this request ran in, and the draft tokens they confirmed.
+    pub steps: u64
+    pub drafted: u64
     pub sampler: Option<bcpp.Sampler>
     pub sp: bcpp.SampleParams
     pub dec: bcpp.Utf8Decoder
@@ -71,10 +76,17 @@ pub struct Engine {
     pub kv_saved: u64
     /// The cache was asked for this group's blocks already.
     pub kv_probed: bool
+    /// Most draft tokens a request may check per step, on rows no request uses. 0 turns drafts off.
+    pub draft: u32
+    /// Rows of the decode step: the request slots, plus any rows opened only for drafts.
+    pub rows_max: u64
 }
 
-/// What a decode step feeds one row.
-priv struct Feed { tok: Vec<u32>, pos: Vec<u32>, tail: Vec<u32> }
+/// What a decode step feeds each row, and whose tail cache the row uses.
+priv struct Feed { tok: Vec<u32>, pos: Vec<u32>, tail: Vec<u32>, owner: Vec<u32> }
+
+/// The tokens one request feeds in a step, and the rows they run on. The first row is its slot.
+priv struct Lane { gen: u64, seq: Vec<u32>, rows: Vec<u64> }
 
 pub fn common_prefix(a: [u32], b: [u32]) -> u64 {
     let n = std.num.min(a.len(), b.len())
@@ -149,7 +161,7 @@ pub fn Engine.add(mut en: Engine, id: u64, api: Api, move a: Ask, created: i64) 
         id: id, phase: Phase.Waiting,
         limit: limit,
         prompt: a.prompt.clone(),
-        arrived: std.perf.now_ns(), slot: 0, fed: 0, last: 0, sampler: move sampler, sp: a.sp, dec: bcpp.Utf8Decoder.new(), reader: InkReader.new(), ignore_eos: a.ignore_eos && en.ink.len() > 0,
+        arrived: std.perf.now_ns(), slot: 0, fed: 0, last: 0, made: [], steps: 0, drafted: 0, sampler: move sampler, sp: a.sp, dec: bcpp.Utf8Decoder.new(), reader: InkReader.new(), ignore_eos: a.ignore_eos && en.ink.len() > 0,
         filter: Filter.new(a.stops.clone(), a.tools, a.names.clone()), reply: move reply, sent: 0, seen: 0,
     })
 }
@@ -269,29 +281,44 @@ priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.
     for s in 0u64..en.slots.len() { if en.slots[s] != 0 { rows = s + 1 } }
     if rows == 0 { return }
     let base = en.shared.len()
+    let lanes = en.plan_lanes(base)
+    for l in lanes { for r in l.rows { rows = std.num.max(rows, r + 1) } }
     // A free row between two busy ones runs a dummy token at the start of its own tail.
-    let f = Feed { tok: Vec.filled(rows, 0u32), pos: Vec.filled(rows, base.to_u32()), tail: Vec.filled(rows, 1u32) }
-    for g in en.gens {
-        if g.phase != Phase.Running { continue }
-        let at = base + g.fed.to_u64()
-        f.tok[g.slot] = if at < g.prompt.len() { g.prompt[at] } else { g.last }
-        f.pos[g.slot] = at.to_u32()
-        f.tail[g.slot] = g.fed + 1
+    let f = Feed { tok: Vec.filled(rows, 0u32), pos: Vec.filled(rows, base.to_u32()), tail: Vec.filled(rows, 1u32), owner: [r.to_u32() for r in 0u64..rows] }
+    for l in lanes {
+        let g = en.gens[l.gen]
+        for j in 0u64..l.seq.len() {
+            let r = l.rows[j]
+            f.tok[r] = l.seq[j]
+            f.pos[r] = (base + g.fed.to_u64() + j).to_u32()
+            f.tail[r] = g.fed + j.to_u32() + 1
+            f.owner[r] = g.slot.to_u32()
+        }
     }
     en.gr[0].set_rows(rows.to_u32())?
-    let best = en.gr[0].decode_step(f.tok, f.pos, f.tail, rows.to_u32())?
-    for i in 0u64..en.gens.len() {
-        if en.gens[i].phase != Phase.Running { continue }
-        en.gens[i].fed += 1
-        // Outputs before the last prompt token are still reading the prompt.
-        if base + en.gens[i].fed.to_u64() < en.gens[i].prompt.len() { continue }
-        let slot = en.gens[i].slot
-        let t = best[slot]
-        if en.gens[i].sampler is .Some(_) {
-            let row = en.gr[0].logits_row(slot.to_u32())?
-            t = draw(mut en.gens[i], mut row)?
+    let best = en.gr[0].decode_step_shared(f.tok, f.pos, f.tail, f.owner, rows.to_u32())?
+    for l in lanes {
+        let i = l.gen
+        en.gens[i].steps += 1
+        let at = base + en.gens[i].fed.to_u64()
+        if at < en.gens[i].prompt.len() {
+            // Prompt tokens need no check. Outputs before the last one are still reading the prompt.
+            en.gens[i].fed += l.seq.len().to_u32()
+            if base + en.gens[i].fed.to_u64() < en.gens[i].prompt.len() { continue }
+            let r = l.rows[l.rows.len() - 1]
+            en.take(i, r, best[r])?
+            en.note_drafts(i)
+            continue
         }
-        en.accept(i, t)
+        let outs: Vec<u32> = [best[r] for r in l.rows]
+        let ok = accepted_drafts(l.seq, outs)
+        for j in 0u64..(ok + 1) {
+            en.gens[i].fed += 1
+            if j > 0 { en.gens[i].drafted += 1 }
+            en.take(i, l.rows[j], outs[j])?
+            if en.gens[i].phase != Phase.Running { break }
+        }
+        en.note_drafts(i)
     }
 }
 
@@ -327,6 +354,65 @@ priv fn Engine.ink_compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.
 /// Keeps the prompt on the SSD once nobody waits.
 pub fn Engine.idle(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } { if en.ink.len() > 0 && en.gens.is_empty() { en.ink[0].save() } }
 
+/// With drafts on, says how many steps a finished request took. Prompts are never logged.
+priv fn Engine.note_drafts(en: Engine, i: u64) needs { std.sys.Stdio } {
+    let g = en.gens[i]
+    if en.draft == 0 || g.phase != Phase.Done { return }
+    std.sys.Stdio.eprintln("draft: ${g.made.len()} tokens in ${g.steps} steps, ${g.drafted} of them drafts")
+}
+
+/// The tokens each running request feeds in this step. Its slot's row feeds the next token. Rows
+/// that no request holds take further prompt tokens, which need no check, or drafts of a greedy
+/// request, up to `en.draft` per request, oldest request first.
+priv fn Engine.plan_lanes(en: Engine, base: u64) -> Vec<Lane> {
+    let free: Vec<u64> = []
+    for r in 0u64..en.rows_max {
+        if r >= en.slots.len() || en.slots[r] == 0 { free.push(r) }
+    }
+    let next_free: u64 = 0
+    let lanes: Vec<Lane> = []
+    for i in 0u64..en.gens.len() {
+        let g = en.gens[i]
+        if g.phase != Phase.Running { continue }
+        let at = base + g.fed.to_u64()
+        // Tail entries left after this token, and rows left to give.
+        let tail_left = en.tail.to_u64() - std.num.min(en.tail.to_u64(), g.fed.to_u64() + 1)
+        let room = std.num.min(std.num.min(en.draft.to_u64(), free.len() - next_free), tail_left)
+        let seq: Vec<u32> = []
+        if at < g.prompt.len() {
+            let end = std.num.min(g.prompt.len(), at + 1 + room)
+            for t in at..end { seq.push(g.prompt[t]) }
+        } else {
+            seq.push(g.last)
+            // Drafts past the reply's limit would be thrown away.
+            let left = g.limit.to_u64() - std.num.min(g.limit.to_u64(), g.reply.made)
+            let k = if left > 1 { std.num.min(room, left - 1) } else { 0u64 }
+            if k > 0 && g.sampler is .None {
+                let ctx = g.prompt.clone()
+                for t in g.made { ctx.push(t) }
+                for t in draft_from_context(ctx, k) { seq.push(t) }
+            }
+        }
+        let rows: Vec<u64> = [g.slot]
+        while rows.len() < seq.len() {
+            rows.push(free[next_free])
+            next_free += 1
+        }
+        lanes.push(Lane { gen: i, seq: move seq, rows: move rows })
+    }
+    lanes
+}
+
+/// Adds the token row `r` made to request `i`, drawn from the row's logits when it samples.
+priv fn Engine.take(mut en: Engine, i: u64, r: u64, best: u32) needs { bcpp.GpuSys } fails { bcpp.GpuError } {
+    let t = best
+    if en.gens[i].sampler is .Some(_) {
+        let row = en.gr[0].logits_row(r.to_u32())?
+        t = draw(mut en.gens[i], mut row)?
+    }
+    en.accept(i, t)
+}
+
 priv fn draw(mut g: Gen, mut row: Vec<f32>) -> u32 fails { bcpp.GpuError } {
     let t: u32 = 0
     if std.mem.take(mut g.sampler) is .Some(s) {
@@ -344,6 +430,7 @@ priv fn Engine.accept(mut en: Engine, i: u64, t: u32) {
         return
     }
     en.gens[i].last = t
+    en.gens[i].made.push(t)
     en.gens[i].reply.made += 1
     let evs: Vec<Ev> = []
     if en.ink.len() > 0 && en.host.tok.special.contains(t) {
