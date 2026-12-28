@@ -234,14 +234,7 @@ pub fn DFlashPipes.open(g: Gpu, s: Shape) -> DFlashPipes needs { GpuSys } fails 
 
 /// All query positions can see the entire noise block; preceding context is windowed.
 pub fn DFlashPipes.enc_attn(p: DFlashPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, out: At, n: u32) needs { GpuSys } fails { GpuError } {
-    e.pipe(p.attn)?
-    e.buf(0, q.buf, q.off)?
-    e.buf(1, k.buf, k.off)?
-    e.buf(2, v.buf, v.off)?
-    e.buf(3, out.buf, out.off)?
-    a.bind(e, 4)?
-    e.params(5, [n])?
-    e.dispatch([s.kv_heads, (n + 7) / 8, 1u32], [s.head_dim, 1u32, 1u32])?
+    p.attn.enc_prefill_attention(e, s, a, q, k, v, out, n)?
 }
 
 /// Copies `[n_rows, n_embd]` from `src` into tap slot `tap_idx` of `dst` (`[n_rows, n_taps * n_embd]`).
