@@ -17,3 +17,12 @@ blood build llama_blood_server.main --release -o llama-blood-server
 With the generated `src/kernels/vulkan/kernels_spv.h` present, Linux builds select Vulkan. For CUDA, use a separate checkout or remove that generated header before building with `tools/build_cuda.sh`.
 
 The driver must support buffer device addresses, scalar block layout, FP16 and INT8 shader arithmetic, and storage-buffer access for 8- and 16-bit types. Cooperative matmuls additionally need a subgroup size of 16 and the `8×16×16` subgroup FP16-input, FP32-accumulator operation. Devices without that operation use scalar matmuls. Set `LLAMA_BLOOD_NO_COOPMAT=1` to force the scalar path.
+
+## Kernel checks
+
+```sh
+blood build gate0.main --release -o gate0_run
+blood build gate1.main --release -o gate1_run
+uv run --with numpy --with gguf python3 tests/kernel_cases_v2.py
+LLAMA_BLOOD_NO_COOPMAT=1 uv run --with numpy --with gguf python3 tests/kernel_cases_v2.py
+```
