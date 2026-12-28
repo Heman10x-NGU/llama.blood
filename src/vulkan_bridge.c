@@ -510,8 +510,9 @@ int32_t bc_buffer_read(uint64_t buf, uint64_t off, uint8_t *dst, size_t len) {
 
 int32_t bc_buffer_copy(uint64_t dst, uint64_t doff, uint64_t src, uint64_t soff, uint64_t len) {
     bc_buf *db = bc_get(dst, BC_BUF), *sb = bc_get(src, BC_BUF);
-    if (!db || !sb || doff > db->len || len > db->len - doff || soff > sb->len || len > sb->len - soff)
-        return bc_fail("buffer copy out of range");
+    if (!db || !sb) return bc_fail("buffer copy without a buffer");
+    if (doff > db->len || len > db->len - doff) return bc_fail("buffer copy out of range of the destination");
+    if (soff > sb->len || len > sb->len - soff) return bc_fail("buffer copy out of range of the source");
     if (len) memmove((uint8_t *)db->mapped + doff, (const uint8_t *)sb->mapped + soff, len);
     return 0;
 }
