@@ -23,6 +23,8 @@ layout(push_constant, scalar) uniform PC {
     uint n_parts;
     uint scale_bits;
     uint pos0;
+    uint swa_window;
+    uint64_t pos_buf;
 } pc;
 
 shared float sm_dot[8][gl_WorkGroupSize.x];
@@ -50,21 +52,37 @@ void main() {
         float o[8];
         float m[8];
         float z[8];
+        uint qpos[8];
         for (uint j = 0u; j < 8u; j++) {
             o[j] = 0.0;
             m[j] = -3.402823466e+38;
             z[j] = 0.0;
+            qpos[j] = 0u;
             if (j < cnt) {
                 uint r = r0 + j;
                 uint a = b0 + (r % B_SLICE);
                 uint h = g * R + (r / B_SLICE);
                 qr[j] = F32Buf(pc.q + ((uint64_t(a) * uint64_t(C_HEADS) + uint64_t(h)) * uint64_t(C_HEAD_DIM) + uint64_t(d)) * 4ul).d[0];
+                if (pc.swa_window > 0u && pc.pos_buf != 0ul) {
+                    qpos[j] = U32Buf(pc.pos_buf).d[a];
+                }
             } else {
                 qr[j] = 0.0;
             }
         }
 
-        for (uint t = t_start; t < t_end; t++) {
+        // Compute tightest [lo, hi) over the tile for SWA skip.
+        uint lo = t_start;
+        if (pc.swa_window > 0u && pc.pos_buf != 0ul) {
+            uint min_lo = t_end;
+            for (uint j = 0u; j < cnt; j++) {
+                uint wlo = (qpos[j] + 1u > pc.swa_window) ? (qpos[j] + 1u - pc.swa_window) : 0u;
+                min_lo = min(min_lo, wlo);
+            }
+            lo = max(lo, min_lo);
+        }
+
+        for (uint t = lo; t < t_end; t++) {
             uint64_t kv_bytes = (uint64_t(t) * uint64_t(C_HEAD_DIM) + uint64_t(d)) * 2ul;
             float kt = float(F16Buf(k_head + kv_bytes).d[0]);
             float vt = float(F16Buf(v_head + kv_bytes).d[0]);
@@ -76,6 +94,9 @@ void main() {
             barrier();
 
             for (uint j = 0u; j < cnt; j++) {
+                if (pc.swa_window > 0u && pc.pos_buf != 0ul) {
+                    if (t > qpos[j] || (qpos[j] - t) >= pc.swa_window) continue;
+                }
                 float dot_val = 0.0;
                 for (uint sg = 0u; sg < gl_NumSubgroups; sg++) dot_val += sm_dot[j][sg];
                 float score = dot_val * scale;

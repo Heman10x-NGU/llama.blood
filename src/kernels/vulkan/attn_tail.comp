@@ -22,6 +22,7 @@ layout(push_constant, scalar) uniform PC {
     uint n_parts;
     uint scale_bits;
     uint pos0;
+    uint swa_window;
     uint64_t tail_len;
 } pc;
 
@@ -42,6 +43,9 @@ void main() {
 
     uint64_t out_base = (uint64_t(pc.n_prefix_parts) * uint64_t(C_ROWS) + uint64_t(a)) * uint64_t(C_HEADS);
 
+    // The private tail includes this query and is contiguous in position order.
+    uint t_start = pc.swa_window > 0u && n > pc.swa_window ? n - pc.swa_window : 0u;
+
     for (uint r0 = 0u; r0 < R; r0 += 8u) {
         uint cnt = min(8u, R - r0);
         float qr[8];
@@ -60,7 +64,7 @@ void main() {
             }
         }
 
-        for (uint t = 0u; t < n; t++) {
+        for (uint t = t_start; t < n; t++) {
             float kt = 0.0;
             float vt = 0.0;
             if (active_d) {

@@ -1,4 +1,4 @@
-/// Reads a GGUF header out of the mapped model buffer and turns it into a Llama or Qwen3 config and weight table.
+/// Reads a GGUF header out of the mapped model buffer and validates its config and weight table.
 namespace bcpp
 
 priv const FIRST_HEAD_BYTES: u64 = 16_777_216
@@ -120,24 +120,23 @@ priv fn check_no_overlaps(names: [str], starts: [u64], ends: [u64]) -> () fails 
     }
 }
 
-/// Validates a GGUF header held in `head` and builds the config and weight table.
-/// `file_len` is the real file size, so a file cut short fails here.
-pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
-    let info = gguf.inspect(head, file_len)
-    if !info.is_ok() {
-        let why = match info.status {
-            gguf.Status.BadMagic => "not a GGUF file (bad magic)",
-            gguf.Status.TruncatedFile => "truncated GGUF file",
-            gguf.Status.NeedMoreBytes => "truncated GGUF file",
-            _ => "invalid GGUF header",
-        }
-        fail GpuError { message: "$why: ${std.text.show(info.status)}" }
+/// The bool array selects local attention and RoPE per layer. Older files omit it.
+priv fn read_swa_pattern(head: [u8], arch: str, n_layers: u32) -> Vec<bool> fails { GpuError } {
+    let key = "$arch.attention.sliding_window_pattern"
+    if gguf.find_kv(head, key) is .None {
+        return [(l % 4) < 3 for l in 0u32..n_layers]
     }
-    let .Some(arch) = gguf.get_str(head, "general.architecture") else {
-        fail GpuError { message: "missing GGUF key general.architecture" }
+    let .Some(pat) = gguf.get_array_info(head, key) else {
+        fail GpuError { message: "invalid $key: want one bool per layer" }
     }
-    if arch != "llama" && arch != "qwen3" { fail GpuError { message: "unsupported architecture $arch, want llama or qwen3" } }
+    if pat.elem_type != gguf.ValueType.Bool || pat.count != n_layers.to_u64() || pat.count > head.len() || pat.data_offset > head.len() - pat.count {
+        fail GpuError { message: "invalid $key: want one bool per layer" }
+    }
+    [head[pat.data_offset + l] != 0 for l in 0u64..pat.count]
+}
 
+/// Validates the tensor table and indexes the references in file order.
+priv fn read_tensor_table(head: [u8], info: gguf.Info, file_len: u64) -> (Vec<str>, Map<str, u64>, Vec<TensorRef>) fails { GpuError } {
     let names: Vec<str> = []
     // Tensor name to its place in `refs`.
     let index: Map<str, u64> = Map.new()
@@ -169,6 +168,32 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
         ends.push(end)
     }
     if names.len() != info.tensor_count { fail GpuError { message: "tensor table ended early" } }
+    check_no_overlaps(names, starts, ends)?
+    (names, index, refs)
+}
+
+/// Validates a GGUF header held in `head` and builds the config and weight table.
+/// `file_len` is the real file size, so a file cut short fails here.
+pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
+    let info = gguf.inspect(head, file_len)
+    if !info.is_ok() {
+        let why = match info.status {
+            gguf.Status.BadMagic => "not a GGUF file (bad magic)",
+            gguf.Status.TruncatedFile => "truncated GGUF file",
+            gguf.Status.NeedMoreBytes => "truncated GGUF file",
+            _ => "invalid GGUF header",
+        }
+        fail GpuError { message: "$why: ${std.text.show(info.status)}" }
+    }
+    let .Some(arch) = gguf.get_str(head, "general.architecture") else {
+        fail GpuError { message: "missing GGUF key general.architecture" }
+    }
+    if arch != "llama" && arch != "qwen3" && arch != "muse-glimmer" {
+        fail GpuError { message: "unsupported architecture $arch, want llama, qwen3, or muse-glimmer" }
+    }
+    let is_glimmer = arch == "muse-glimmer"
+
+    let (names, index, refs) = read_tensor_table(head, info, file_len)?
     if index.contains("blk.0.attn_q.bias") { fail GpuError { message: "attention bias is not supported" } }
 
     if (gguf.get_u32(head, "$arch.expert_count") ?? 0) > 0 { fail GpuError { message: "mixture-of-experts $arch models are not supported" } }
@@ -187,12 +212,16 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let context = gguf.get_u32(head, "$arch.context_length") ?? 0
     // A window as long as the context never drops a token.
     let window = gguf.get_u32(head, "$arch.attention.sliding_window") ?? 0
-    if window > 0 && (context == 0 || window < context) {
+    if !is_glimmer && window > 0 && (context == 0 || window < context) {
         fail GpuError { message: "sliding-window attention ($window tokens) is not supported" }
     }
     let head_dim = gguf.get_u32(head, "$arch.attention.key_length") ?? (n_embd / heads)
     if head_dim == 0 || head_dim % 2 != 0 {
         fail GpuError { message: "invalid head_dim $head_dim in GGUF metadata" }
+    }
+    if is_glimmer && (window == 0 || head_dim > 256 || head_dim % 4 != 0 ||
+        (gguf.get_u32(head, "$arch.attention.value_length") ?? head_dim) != head_dim) {
+        fail GpuError { message: "Muse Glimmer needs a sliding window and equal key/value lengths divisible by 4 and at most 256" }
     }
     let q_dim_u64 = heads.to_u64() * head_dim.to_u64()
     let kv_dim_u64 = kv_heads.to_u64() * head_dim.to_u64()
@@ -212,6 +241,7 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     }
     let n_vocab = token_embd.n_out
     let rope_base = need_f32(head, "$arch.rope.freq_base")?
+    if is_glimmer { rope_base = gguf.get_f32(head, "$arch.rope.freq_base_swa") ?? rope_base }
     let none = TensorRef { off: 0, ggml_type: 0, n_in: 0, n_out: 0, row_bytes: 0 }
     let rope_freqs = if index.contains("rope_freqs.weight") || needs_rope_freqs(head, arch, rope_base) {
         need_vector(index, refs, "rope_freqs.weight", head_dim / 2)?
@@ -219,25 +249,32 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let output_norm = need_vector(index, refs, "output_norm.weight", n_embd)?
     let output = if index.contains("output.weight") { need_weight(index, refs, "output.weight", n_embd, n_vocab)? } else { token_embd }
 
+    let swa_pattern = if is_glimmer { read_swa_pattern(head, arch, n_layers)? } else { [] }
+    let has_qk = arch == "qwen3" || is_glimmer
     let layers: Vec<Layer> = []
     for l in 0u32..n_layers {
         let p = "blk.$l."
+        let layer_swa = is_glimmer && swa_pattern[l.to_u64()]
         layers.push(Layer {
             attn_norm: need_vector(index, refs, "${p}attn_norm.weight", n_embd)?,
-            attn_q_norm: if arch == "qwen3" { need_vector(index, refs, "${p}attn_q_norm.weight", head_dim)? } else { none },
-            attn_k_norm: if arch == "qwen3" { need_vector(index, refs, "${p}attn_k_norm.weight", head_dim)? } else { none },
+            attn_q_norm: if has_qk { need_vector(index, refs, "${p}attn_q_norm.weight", head_dim)? } else { none },
+            attn_k_norm: if has_qk { need_vector(index, refs, "${p}attn_k_norm.weight", head_dim)? } else { none },
             attn_q: need_weight(index, refs, "${p}attn_q.weight", n_embd, q_dim)?,
             attn_k: need_weight(index, refs, "${p}attn_k.weight", n_embd, kv_dim)?,
             attn_v: need_weight(index, refs, "${p}attn_v.weight", n_embd, kv_dim)?,
+            attn_gate: if is_glimmer { need_weight(index, refs, "${p}attn_gate.weight", n_embd, q_dim)? } else { none },
             attn_output: need_weight(index, refs, "${p}attn_output.weight", q_dim, n_embd)?,
+            attn_post_norm: if is_glimmer { need_vector(index, refs, "${p}post_attention_norm.weight", n_embd)? } else { none },
             ffn_norm: need_vector(index, refs, "${p}ffn_norm.weight", n_embd)?,
             ffn_gate: need_weight(index, refs, "${p}ffn_gate.weight", n_embd, n_ff)?,
             ffn_up: need_weight(index, refs, "${p}ffn_up.weight", n_embd, n_ff)?,
             ffn_down: need_weight(index, refs, "${p}ffn_down.weight", n_ff, n_embd)?,
+            ffn_post_norm: if is_glimmer { need_vector(index, refs, "${p}post_ffw_norm.weight", n_embd)? } else { none },
+            is_swa: layer_swa,
+            // Global Glimmer layers have no positional rotation.
+            has_rope: !is_glimmer || layer_swa,
         })
     }
-
-    check_no_overlaps(names, starts, ends)?
 
     // A file that never adds BOS may leave its ID out (some Qwen3 files do). EOS then fills the unused field.
     let eos = need_u32(head, "tokenizer.ggml.eos_token_id")?
@@ -256,6 +293,11 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
         norm_eps: need_f32(head, "$arch.attention.layer_norm_rms_epsilon")?,
         data_offset: info.data_offset,
         context_length: context,
+        embd_rms_norm: is_glimmer,
+        post_norm_eps: if is_glimmer { 1.0e-8f32 } else { 0.0f32 },
+        swa_window: if is_glimmer { window } else { 0u32 },
+        logit_scale: if is_glimmer { gguf.get_f32(head, "$arch.logit_scale") ?? 1.0f32 } else { 1.0f32 },
+        final_logit_softcapping: if is_glimmer { gguf.get_f32(head, "$arch.final_logit_softcapping") ?? 0.0f32 } else { 0.0f32 },
     }
     Meta {
         config: config,

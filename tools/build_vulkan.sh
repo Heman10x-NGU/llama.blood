@@ -35,8 +35,11 @@ compile_spv rope_q          rope_q.comp -DSPLIT=0
 compile_spv rope_q_split    rope_q.comp -DSPLIT=1
 compile_spv kv_store        kv_store.comp -DSPLIT=0
 compile_spv kv_store_split  kv_store.comp -DSPLIT=1
+compile_spv kv_store_nope   kv_store.comp -DSPLIT=0 -DNOPE=1
 compile_spv swiglu          elem.comp -DOP=1
 compile_spv add             elem.comp -DOP=0
+compile_spv sigmoid_mul     elem.comp -DOP=2
+compile_spv logit_softcap   logit_softcap.comp
 compile_spv argmax          argmax.comp
 
 # Matmul decode & prefill for each quant type

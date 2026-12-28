@@ -618,11 +618,12 @@ static int find_spv(const char *name) {
     return -1;
 }
 
-// Push-constant slot signature: 'p'=ptr, '1'..'9'=N u32s.
+// Push-constant slots: 'p'=ptr, 'o'=optional ptr, '1'..'9'=N u32s, 'A'=8 or 9 attention words.
 static const struct { const char *name, *sig; uint32_t lx; } k_fixed[] = {
-    { "rms_norm", "ppp3", 256 }, { "swiglu", "ppp3", 256 }, { "add", "ppp3", 256 },
+    { "rms_norm", "pop3", 256 }, { "swiglu", "ppp3", 256 }, { "add", "ppp3", 256 },
     { "add_rms_norm", "pppp3", 256 }, { "rope_q", "pppp4", 64 }, { "rope_q_split", "pppp4", 64 },
     { "kv_store", "ppppppp41", 64 }, { "kv_store_split", "ppppppp41", 64 }, { "argmax", "pp3", 256 },
+    { "kv_store_nope", "ppppppp41", 64 }, { "sigmoid_mul", "ppp3", 256 }, { "logit_softcap", "p3", 256 },
 };
 
 int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t name_len,
@@ -672,13 +673,13 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
         uint32_t b_arg = 1, r_gqa = 1, dim = cvals[3];
         for (uint32_t i = 0; i < 5; i++) ADD_SPEC(i, cvals[i]);
         if (sscanf(kname, "attn_prefix_b%u_r%u_d%u", &b_arg, &r_gqa, &dim) == 3) {
-            mod_name = "attn_prefix"; ADD_SPEC(5, dim); ADD_SPEC(6, b_arg); local_x = dim; sig = "ppppp8";
+            mod_name = "attn_prefix"; ADD_SPEC(5, dim); ADD_SPEC(6, b_arg); local_x = dim; sig = "pppppAo";
             shared_bytes = 8ULL * local_x * sizeof(float);
         } else if (sscanf(kname, "attn_tail_b%u_r%u_d%u", &b_arg, &r_gqa, &dim) == 3) {
-            mod_name = "attn_tail"; ADD_SPEC(5, dim); local_x = dim; sig = "ppppp8p";
+            mod_name = "attn_tail"; ADD_SPEC(5, dim); local_x = dim; sig = "pppppAp";
             shared_bytes = 8ULL * local_x * sizeof(float);
         } else if (sscanf(kname, "attn_prefill_r%u_d%u", &r_gqa, &dim) == 2) {
-            mod_name = "attn_prefill"; ADD_SPEC(5, dim); local_x = dim; sig = "pppp81";
+            mod_name = "attn_prefill"; ADD_SPEC(5, dim); local_x = dim; sig = "ppppA1";
             shared_bytes = 8ULL * local_x * sizeof(float);
         } else if (strcmp(kname, "attn_merge") == 0) {
             uint32_t lx = dim / 4u;
@@ -836,12 +837,16 @@ int32_t bc_enc_dispatch(uint64_t enc, uint32_t gx, uint32_t gy, uint32_t gz, uin
     for (uint32_t i = 0; p->sig[i]; i++) {
         char k = p->sig[i];
         bc_slot bs = e->slots[i];
-        if (k == 'p') {
-            if (!bs.set || !bs.is_buf) return bc_fail("slot %u expects buffer", i);
-            uint64_t addr = bs.addr;
+        if (k == 'p' || k == 'o') {
+            if ((k == 'p' && !bs.set) || (bs.set && !bs.is_buf)) return bc_fail("slot %u expects buffer", i);
+            uint64_t addr = bs.set ? bs.addr : 0;
             off = (off + 7u) & ~7u;
             memcpy(pc + off, &addr, 8);
             off += 8;
+        } else if (k == 'A') {
+            if (!bs.set || bs.is_buf || (bs.n_u32 != 8 && bs.n_u32 != 9)) return bc_fail("slot %u expects 8 or 9 attention words", i);
+            memcpy(pc + off, bs.u32s, bs.n_u32 * 4u);
+            off += 36;  // pc starts zeroed, so legacy encoders get a zero window.
         } else {
             uint32_t cnt = (uint32_t)(k - '0');
             if (!bs.set || bs.is_buf || bs.n_u32 != cnt) return bc_fail("slot %u expects %u u32s, got %u", i, cnt, bs.n_u32);
