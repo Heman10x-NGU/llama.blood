@@ -36,7 +36,6 @@ typedef uint64_t VkDescriptorSetLayout;
 #define VK_SUCCESS 0
 #define VK_INCOMPLETE 5
 #define VK_WHOLE_SIZE (~0ULL)
-#define VK_API_VERSION_1_2 ((1u << 22) | (2u << 12))
 #define VK_API_VERSION_1_3 ((1u << 22) | (3u << 12))
 
 enum {

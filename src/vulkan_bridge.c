@@ -259,7 +259,7 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
     for (uint32_t i = 0; i < nd; i++) {
         VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
         getProps2(pds[i], &p2);
-        if (p2.properties.apiVersion < VK_API_VERSION_1_2) continue;
+        if (p2.properties.apiVersion < VK_API_VERSION_1_3) continue;
         uint32_t nq = 0;
         getQ(pds[i], &nq, NULL);
         VkQueueFamilyProperties qp[16];
@@ -275,7 +275,7 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
                     (dt == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU) ? 1 : 0;
         if (score > best_score) { best = (int)i; best_score = score; best_qf = (uint32_t)qf; }
     }
-    if (best < 0) { bc_dev_unref(d); return bc_fail("no Vulkan 1.2+ compute device found"); }
+    if (best < 0) { bc_dev_unref(d); return bc_fail("no Vulkan 1.3+ compute device found"); }
     d->pd = pds[best];
     d->q_family = best_qf;
 
@@ -286,7 +286,7 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
     d->ts_period_ns = (double)p2.properties.limits.timestampPeriod;
     d->min_sg = ssc.minSubgroupSize;
     d->max_sg = ssc.maxSubgroupSize;
-    d->has_sg_ctrl = (p2.properties.apiVersion >= VK_API_VERSION_1_3 && (ssc.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0);
+    d->has_sg_ctrl = (ssc.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
     d->has_coopmat = has_coopmat(d, getProps2);
 
     uint32_t nq = 0;
