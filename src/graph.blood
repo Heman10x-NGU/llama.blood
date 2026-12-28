@@ -134,8 +134,9 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
     if shared_elems > 4_294_967_295u64 {
         fail GpuError { message: "prefix KV cache exceeds u32 element index limit ($cap_p tokens)" }
     }
-    if tail_elems > 4_294_967_295u64 {
-        fail GpuError { message: "tail KV cache exceeds u32 element index limit ($rows rows x $cap_t tail)" }
+    // `agent_stride` is a u32. `tail_row` then fits too: 16 agents, but rows of 64 or 128 elements.
+    if tail_elems / r > 4_294_967_295u64 {
+        fail GpuError { message: "tail KV cache of one agent exceeds u32 element index limit ($cap_t tail)" }
     }
     let shared_bytes = 2 * shared_elems
     let tail_bytes = 2 * tail_elems
@@ -280,8 +281,8 @@ priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u
         e.barrier()?
         gr.enc_qk_norm(e, ly, n)?
         gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), at(gr.inv_freq, 0), at(gr.pos, 0), n)?
-        gr.ops.enc_kv_store(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off),
-            at(gr.inv_freq, 0), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_p * c.head_dim)?
+        gr.ops.enc_kv_store_unit(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off),
+            at(gr.inv_freq, 0), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_p * c.head_dim, c.head_dim)?
         e.barrier()?
         gr.tail.enc_prefill(e, s, a, at(gr.qr, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off), at(gr.att, 0), n)?
         e.barrier()?
@@ -304,13 +305,12 @@ priv fn Graph.check_ids(gr: Graph, ids: [u32]) fails { GpuError } {
 /// Writes the inputs of one prefill chunk.
 priv fn Graph.put_prefill(mut gr: Graph, chunk: [u32], pos0: u32) needs { GpuSys } fails { GpuError } {
     gr.check_ids(chunk)?
-    let d = gr.config.head_dim
     let n = chunk.len().to_u32()
     gr.put_u32s(gr.tokens, chunk)?
     let ps: Vec<u32> = [pos0 + i for i in 0u32..n]
     gr.put_u32s(gr.pos, ps)?
-    let rb: Vec<u32> = [(pos0 + i) * d for i in 0u32..n]
-    gr.put_u32s(gr.row_base, rb)?
+    // Shared row `p` is position `p`.
+    gr.put_u32s(gr.row_base, ps)?
 }
 
 /// Runs `tokens` at positions `prefix_len..` and stores only their K and V in the shared cache.
@@ -423,6 +423,9 @@ pub fn Graph.set_rows(mut gr: Graph, n: u32) fails { GpuError } {
     fail GpuError { message: "no decode pipelines for $n rows" }
 }
 
+/// The tail cache row of the newest token of agent `a`. A row is `head_dim` elements, and each agent has `agent_rows`.
+pub fn tail_row(agent_rows: u32, a: u32, tail_len: u32) -> u32 { a * agent_rows + tail_len - 1 }
+
 /// Checks the decode inputs and writes them for all `gr.rows` rows. Idle rows copy row 0.
 priv fn Graph.put_decode(mut gr: Graph, tokens: [u32], positions: [u32], tail_lens: [u32], n_rows: u32) needs { GpuSys } fails { GpuError } {
     let c = gr.config
@@ -437,7 +440,7 @@ priv fn Graph.put_decode(mut gr: Graph, tokens: [u32], positions: [u32], tail_le
             fail GpuError { message: "tail length ${tail_lens[a]} of row $a is outside 1 to ${gr.cap_t}" }
         }
     }
-    let agent_stride = c.layers * c.kv_heads * gr.cap_t * c.head_dim
+    let agent_rows = c.layers * c.kv_heads * gr.cap_t
     let r = gr.rows
     // Zero-allocation writes directly through reused `gr.io`.
     gr.io.clear()
@@ -461,7 +464,7 @@ priv fn Graph.put_decode(mut gr: Graph, tokens: [u32], positions: [u32], tail_le
     gr.io.clear()
     for a in 0u32..r {
         let src = if a < n_rows { a.to_u64() } else { 0u64 }
-        gr.io.push_u32_le(a * agent_stride + (tail_lens[src] - 1) * c.head_dim)
+        gr.io.push_u32_le(tail_row(agent_rows, a, tail_lens[src]))
     }
     gr.row_base.write(0, gr.io)?
 }
@@ -499,8 +502,8 @@ priv fn Graph.enc_decode(gr: Graph, e: Enc, from: u64, to: u64, head: bool) need
         e.barrier()?
         gr.enc_qk_norm(e, ly, n)?
         gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), at(gr.inv_freq, 0), at(gr.pos, 0), n)?
-        gr.ops.enc_kv_store(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.tail_k, tl), at(gr.tail_v, tl),
-            at(gr.inv_freq, 0), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_t * c.head_dim)?
+        gr.ops.enc_kv_store_unit(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.tail_k, tl), at(gr.tail_v, tl),
+            at(gr.inv_freq, 0), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_t * c.head_dim, c.head_dim)?
         e.barrier()?
         gr.attn.enc_prefix(e, s, a, at(gr.qr, 0), at(gr.shared_k, sh), at(gr.shared_v, sh), at(gr.part_o, 0), at(gr.part_ms, 0))?
         gr.tail.enc_tail(e, s, a, at(gr.qr, 0), at(gr.tail_k, tl), at(gr.tail_v, tl), at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.tail_len, 0))?

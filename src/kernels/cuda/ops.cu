@@ -119,13 +119,13 @@ static __device__ __forceinline__ void rope(const float *q_in, float *q_out, con
 }
 template <bool SPLIT>
 static __device__ __forceinline__ void store(const float *k, const float *v, __half *k_cache, __half *v_cache, const float *inv_freq,
-                                             const uint32_t *pos, const uint32_t *row_base, const RopeParams &p) {
+                                             const uint32_t *pos, const uint32_t *row_base, const RopeParams &p, uint32_t row_unit) {
     const uint32_t half_d = p.head_dim / 2, x = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
     if (x >= p.n_heads * half_d) return;
     const uint32_t g = x / half_d, i = x % half_d, step = SPLIT ? half_d : 1, d = SPLIT ? i : 2 * i;
     const size_t src = ((size_t)row * p.n_heads + g) * p.head_dim + d;
     const float2 r = rot_pair(k[src], k[src + step], inv_freq[i], pos[row]);
-    const size_t dst = (size_t)row_base[row] + (size_t)g * p.head_stride + d;
+    const size_t dst = (size_t)row_base[row] * row_unit + (size_t)g * p.head_stride + d;
     k_cache[dst] = __float2half_rn(r.x);
     k_cache[dst + step] = __float2half_rn(r.y);
     v_cache[dst] = __float2half_rn(v[src]);
@@ -135,8 +135,8 @@ static __device__ __forceinline__ void store(const float *k, const float *v, __h
     extern "C" __global__ __launch_bounds__(64) void rope_q##SUFFIX(const float *q_in, float *q_out,         \
         const float *inv_freq, const uint32_t *pos, RopeParams p, Consts) { rope<SPLIT>(q_in, q_out, inv_freq, pos, p); } \
     extern "C" __global__ __launch_bounds__(64) void kv_store##SUFFIX(const float *k, const float *v, __half *k_cache, \
-        __half *v_cache, const float *inv_freq, const uint32_t *pos, const uint32_t *row_base, RopeParams p, Consts) { \
-        store<SPLIT>(k, v, k_cache, v_cache, inv_freq, pos, row_base, p); }
+        __half *v_cache, const float *inv_freq, const uint32_t *pos, const uint32_t *row_base, RopeParams p, uint32_t row_unit, Consts) { \
+        store<SPLIT>(k, v, k_cache, v_cache, inv_freq, pos, row_base, p, row_unit); }
 ROPE_KERNELS(, false)
 ROPE_KERNELS(_split, true)
 

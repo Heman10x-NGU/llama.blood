@@ -105,6 +105,11 @@ pub fn OpsPipes.enc_rope_q(p: OpsPipes, e: Enc, s: Shape, q_in: At, q_out: At, i
 /// Rotates k [n, G*D] by pos, converts k and v to half, and writes row `i`, KV head `g` at
 /// element `row_base[i] + g * head_stride` of the K and V caches.
 pub fn OpsPipes.enc_kv_store(p: OpsPipes, e: Enc, s: Shape, k: At, v: At, k_cache: At, v_cache: At, inv_freq: At, pos: At, row_base: At, n: u32, head_stride: u32) needs { GpuSys } fails { GpuError } {
+    p.enc_kv_store_unit(e, s, k, v, k_cache, v_cache, inv_freq, pos, row_base, n, head_stride, 1)?
+}
+
+/// `enc_kv_store` with `row_base` in units of `row_unit` elements, so that a u32 reaches past 2^32 elements.
+pub fn OpsPipes.enc_kv_store_unit(p: OpsPipes, e: Enc, s: Shape, k: At, v: At, k_cache: At, v_cache: At, inv_freq: At, pos: At, row_base: At, n: u32, head_stride: u32, row_unit: u32) needs { GpuSys } fails { GpuError } {
     let pairs = s.kv_heads * s.head_dim / 2
     e.pipe(p.kv_store)?
     e.buf(0, k.buf, k.off)?
@@ -115,6 +120,7 @@ pub fn OpsPipes.enc_kv_store(p: OpsPipes, e: Enc, s: Shape, k: At, v: At, k_cach
     e.buf(5, pos.buf, pos.off)?
     e.buf(6, row_base.buf, row_base.off)?
     e.params(7, [n, s.kv_heads, s.head_dim, head_stride])?
+    e.params(8, [row_unit])?
     e.dispatch([(pairs + 63) / 64, n, 1u32], [64u32, 1u32, 1u32])?
 }
 

@@ -14,7 +14,7 @@
 //   rms_norm             x w out NormParams                                         n; 256
 //   add_rms_norm         x res w out NormParams                                     n; 256
 //   rope_q[_split]       q_in q_out inv_freq pos RopeParams{.., 0}                  ceil(H*D/2/64), n; 64
-//   kv_store[_split]     k v k_cache v_cache inv_freq pos row_base RopeParams       ceil(G*D/2/64), n; 64
+//   kv_store[_split]     k v k_cache v_cache inv_freq pos row_base RopeParams u32 row_unit  ceil(G*D/2/64), n; 64
 //   swiglu, add          a b out VecParams{count, 1, 0}                             ceil(count/4/256); 256
 //   argmax               logits tokens VecParams{n_vocab, n_rows, 0}                n_rows; 1024
 //   attn_prefix_b*_r*_d* q k v part_o part_ms AttnParams                            2 if rows is 16 else 1, G, n_prefix_parts; D
