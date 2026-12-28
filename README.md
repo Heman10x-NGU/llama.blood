@@ -27,17 +27,17 @@ Reads GGUF files and raw Inkling 2 Mini checkpoints · A CLI with no network cod
 
 <p>
   <b>If you like bare-metal local inference, drop a star ⭐</b><br>
-  PRs welcome for <b>Windows</b>, <b>Vulkan</b>, <b>Gemma / Mistral</b>, and <b>bigger Macs (M1–M5 Pro/Max/Ultra)</b>.
+  PRs welcome for <b>Windows</b>, <b>Vulkan</b>, <b>Gemma</b>, and <b>bigger Macs (M1–M5 Pro/Max/Ultra)</b>.
 </p>
 
 </div>
 
 ---
 
-**`llama.blood`** is an LLM inference engine written in [Blood `0.0.22`](https://github.com/anomalyco/blood), with its own Metal and CUDA/PTX kernels (zero Python, zero PyTorch). It runs **Llama 3.2, Llama 3.1 8B, and Qwen3** from unmodified GGUFs on Apple Metal and NVIDIA CUDA (up to 16 shared-prefix agents), and **[Inkling 2 Mini](#inkling-2-mini-on-cuda) (26.4B Looped MoE, 128 experts, 163,840 context)** directly from original Hugging Face NVFP4/MXFP8 weights on NVIDIA RTX PRO 6000 Blackwell and H100 (up to **64 concurrent agents**, **`6,722 tok/s`** peak engine, **`3,640 tok/s`** over HTTP on a 32K repo, **`584 tok/s`** single-stream on H100).
+**`llama.blood`** is an LLM inference engine written in [Blood `0.0.22`](https://github.com/anomalyco/blood), with its own Metal and CUDA/PTX kernels (zero Python, zero PyTorch). It runs **Llama 3.2, Llama 3.1 8B, Qwen3, and Mistral Nemo 12B** (the last checked on CUDA only) from unmodified GGUFs on Apple Metal and NVIDIA CUDA (up to 16 shared-prefix agents), and **[Inkling 2 Mini](#inkling-2-mini-on-cuda) (26.4B Looped MoE, 128 experts, 163,840 context)** directly from original Hugging Face NVFP4/MXFP8 weights on NVIDIA RTX PRO 6000 Blackwell and H100 (up to **64 concurrent agents**, **`6,722 tok/s`** peak engine, **`3,640 tok/s`** over HTTP on a 32K repo, **`584 tok/s`** single-stream on H100).
 
 - **Two small binaries:** on macOS, the CLI is 1.3 MB (`1,331,718` bytes) with its Metal shaders inside, and the server is 2.0 MB.
-- **Unmodified GGUF files** from Hugging Face: Llama 3.2, Llama 3.1, and Qwen3, with `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `BF16` weights.
+- **Unmodified GGUF files** from Hugging Face: Llama 3.2, Llama 3.1, Qwen3, and [Mistral Nemo](#mistral), with `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `BF16` weights.
 - **A CLI with no network code:** `src/package.blood` leaves out the `.Net` capability, so the Blood compiler rejects network calls in the CLI's Blood code. It does declare `.Process`, for Ctrl-C handling, and the native GPU bridges (Objective-C and C) are outside Blood's capability checker. So `tests/check_seal.sh` also scans the compiled binary: 0 network symbols in `blood_cpp`, and 6 in `llama-blood-server`, which needs them.
 - **Checked against references:** every kernel is compared with NumPy, and greedy tokens with `llama-server b13707`. See [Verification](#verification).
 
@@ -415,7 +415,7 @@ bash tests/check_cli.sh
 #   --temp 0.8 --top-k 40 --top-p 0.95 --min-p 0.05 --repeat-penalty 1.0 --repeat-last-n 64 --seed 42
 # --temp 0 is greedy. Without --seed the seed comes from the clock and is printed to stderr.
 # --top-k 0 keeps the whole vocabulary and costs about 13 ms per token.
-# --chat-template llama3|chatml|gemma overrides the template detected from the GGUF file.
+# --chat-template llama3|chatml|gemma|mistral overrides the template detected from the GGUF file.
 ./blood_cpp generate models/l32-3b-q4_0.gguf --prompt "Once upon a time" -n 100 --temp 0.9 --seed 42
 
 # 8 (or up to 16) concurrent agents sharing one prompt (live ANSI terminal demo)
@@ -433,6 +433,8 @@ bash tests/verify_v2.sh pr1
 # Weight formats (pr2), then Qwen3 and Llama 3.1 8B (pr3a, downloads about 8.5 GB on the first run)
 bash tests/verify_v2.sh pr2
 bash tests/verify_v2.sh pr3a
+# Mistral Nemo 12B (downloads 7.5 GB on the first run)
+bash tests/verify_v2.sh mistral
 # The HTTP server (pr4a)
 bash tests/verify_v2.sh pr4a
 
@@ -444,6 +446,17 @@ bash tests/py.sh bench/http_bench.py --out results.json models/l32-3b-q4_k_m.ggu
 modal run bench/modal_cuda.py::gpu
 modal run bench/modal_bench.py::h100
 ```
+
+### Mistral
+
+```sh
+bash tests/fetch_models_v2.sh mistral   # Mistral Nemo Instruct 2407, 12B, Q4_K_M, Apache 2.0, 7.5 GB
+./blood_cpp generate models/nemo-12b-q4_k_m.gguf --chat --prompt "Name three rivers." -n 200
+```
+
+The loader goes by the file's metadata, not its name. A Mistral file runs when its architecture is `llama`, its tokenizer is Tekken (`tokenizer.ggml.pre` is `tekken`), and its weights are in a supported format. `--chat` and the server also need a template that writes `[INST]` with no space after it and has no `[SYSTEM_PROMPT]`. We checked only Mistral Nemo, and only on CUDA.
+
+These stop with an error: files with a SentencePiece tokenizer (such as Mistral 7B), sliding-window attention, mixtures of experts (Mixtral), the `mistral3` architecture, and requests with tools.
 
 ### HTTP server
 
@@ -489,11 +502,11 @@ Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request)
 
 ## v1 scope and contributing
 
-v1 runs on **Apple Silicon (Metal)** and **x86-64 Linux with an NVIDIA GPU (CUDA)**. The CUDA build targets the A100, L4, and H100 generations, and we tested it on the L4 and H100. Checked models are Llama 3.2 (`1B`, `3B`), Llama 3.1 (`8B`), and Qwen3 (`0.6B` and `4B`, and `32B` on CUDA). It has an FP16 KV cache, greedy or sampled decoding, Llama 3 and Qwen3 chat templates, and up to 16 agents on one prefix.
+v1 runs on **Apple Silicon (Metal)** and **x86-64 Linux with an NVIDIA GPU (CUDA)**. The CUDA build targets the A100, L4, and H100 generations, and we tested it on the L4 and H100. Checked models are Llama 3.2 (`1B`, `3B`), Llama 3.1 (`8B`), Qwen3 (`0.6B` and `4B`, and `32B` on CUDA), and Mistral Nemo (`12B`, on CUDA). It has an FP16 KV cache, greedy or sampled decoding, Llama 3, Qwen3, and Mistral Nemo chat templates, and up to 16 agents on one prefix.
 
 The code base is small, so it is easy to fork and extend. We welcome PRs for:
 
-- More models, such as Gemma and Mistral.
+- More models, such as Gemma, and Mistral files with a SentencePiece tokenizer.
 - Windows, Vulkan, and CPU backends.
 - Faster prompt reading, and an 8-bit KV cache.
 - Benchmark reports from bigger Macs (`bench/run_bench.py`).

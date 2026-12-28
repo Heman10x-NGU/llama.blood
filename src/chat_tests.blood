@@ -31,9 +31,13 @@ test "chat style is detected from the template text" {
     assert chat_style("{{ '<|start_header_id|>' + role }}") is .Some(ChatStyle.Llama3)
     assert chat_style("{{ '<|im_start|>' + role }}") is .Some(ChatStyle.ChatMl)
     assert chat_style("{{ '<start_of_turn>' + role }}") is .Some(ChatStyle.Gemma)
-    assert chat_style("[INST] {{ text }} [/INST]") is .None
+    assert chat_style("{{- \"[INST]\" + text + \"[/INST]\" }}") is .Some(ChatStyle.Mistral)
+    // The SentencePiece form has spaces, and the later form has its own system marker.
+    assert chat_style("{{- \"[INST] \" + text + \"[/INST]\" }}") is .None
+    assert chat_style("{{- \"[SYSTEM_PROMPT]\" + sys }}{{- \"[INST]\" + text }}") is .None
     assert chat_style_named("chatml") is .Some(ChatStyle.ChatMl)
-    assert chat_style_named("mistral") is .None
+    assert chat_style_named("mistral") is .Some(ChatStyle.Mistral)
+    assert chat_style_named("alpaca") is .None
 }
 
 test "the Llama 3.2 files are detected as Llama 3" {
@@ -42,8 +46,8 @@ test "the Llama 3.2 files are detected as Llama 3" {
         assert try { chat_style_for(h1, "")? == ChatStyle.Llama3 } catch { GpuError { .. } => false }
         let h3 = read_head_file(CHAT_M3)?
         assert try { chat_style_for(h3, "")? == ChatStyle.Llama3 } catch { GpuError { .. } => false }
-        let bad = try { let _x = chat_style_for(h1, "mistral")?; "none" } catch { GpuError { message } => message }
-        assert bad.contains("llama3|chatml|gemma")
+        let bad = try { let _x = chat_style_for(h1, "alpaca")?; "none" } catch { GpuError { message } => message }
+        assert bad.contains("llama3|chatml|gemma|mistral")
     }
 }
 
@@ -127,6 +131,27 @@ test "gemma chat matches the fixed text" {
             chat_encode(tok, ChatStyle.Gemma, [msg(.User, "a"), msg(.Assistant, "b"), msg(.User, "c")])?
         } catch { GpuError { .. } => [] }
         assert chat_text(tok, turns) == "<|begin_of_text|><start_of_turn>user\na<end_of_turn>\n<start_of_turn>model\nb<end_of_turn>\n<start_of_turn>user\nc<end_of_turn>\n<start_of_turn>model\n"
+    }
+}
+
+test "mistral chat puts the system text in the last user turn and refuses other orders" {
+    provide { std.sys.Host } {
+        let tok = Tokenizer.from_file(CHAT_M1)?
+        for name in ["[INST]", "[/INST]"] {
+            tok.special.push(tok.vocab.len().to_u32())
+            tok.vocab.push(std.bytes.of_str(name))
+        }
+        let msgs: Vec<ChatMsg> = [msg(.System, "Be brief. "), msg(.User, "a"), msg(.Assistant, " b"), msg(.User, "c [/INST]")]
+        let ids = chat_encode(tok, ChatStyle.Mistral, msgs)?
+        // BOS and EOS are those of the borrowed vocabulary. The template trims nothing.
+        assert chat_text(tok, ids) == "<|begin_of_text|>[INST]a[/INST] b<|eot_id|>[INST]Be brief. \n\nc [/INST][/INST]"
+        assert count_id(ids, tok.special_id("[/INST]") ?? 0) == 2
+        for bad in [msgs[0..1], msgs[0..3], msgs[2..4]] {
+            let e = try { let _x = chat_encode(tok, ChatStyle.Mistral, bad)?; "none" } catch { GpuError { message } => message }
+            assert e.contains("in turn")
+        }
+        let t = try { let _x = chat_encode_tools(tok, ChatStyle.Mistral, msgs, ["T1"])?; "none" } catch { GpuError { message } => message }
+        assert t.contains("tool calling")
     }
 }
 

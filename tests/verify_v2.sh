@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from the repo root: bash tests/verify_v2.sh pr1|pr2|pr3a|pr4a|pr4b|pr5a|pr5b
+# Run from the repo root: bash tests/verify_v2.sh pr1|pr2|pr3a|pr4a|pr4b|pr5a|pr5b|mistral
 # Every stage first runs the frozen `bash tests/verify.sh m5`, then the zero-network seal check,
 # then its own checks. Raw output goes to verify-output/. The last line is PASS or FAIL.
 # Run one stage at a time: two GPU jobs at once distort the speed numbers.
@@ -91,9 +91,17 @@ pr5a() {
 }
 # PR 5B changed only the CUDA side, so its Mac half is the same.
 pr5b() { pr5a; }
+mistral() {
+  run bash tests/fetch_models_v2.sh mistral
+  base
+  local m=models/nemo-12b-q4_k_m.gguf
+  py tests/check_tokenizer_v2.py "$m"
+  py tests/check_chat.py "$m" --own
+  py tests/check_parity_v2.py "$m" --bos 1
+}
 
 stage="${1:-}"
-case "$stage" in pr1|pr2|pr3a|pr4a|pr4b|pr5a|pr5b) ;; *) echo "usage: bash tests/verify_v2.sh pr1|pr2|pr3a|pr4a|pr4b|pr5a|pr5b"; exit 2 ;; esac
+case "$stage" in pr1|pr2|pr3a|pr4a|pr4b|pr5a|pr5b|mistral) ;; *) echo "usage: bash tests/verify_v2.sh pr1|pr2|pr3a|pr4a|pr4b|pr5a|pr5b|mistral"; exit 2 ;; esac
 mkdir -p verify-output
 log="verify-output/v2-$stage-$(date -u +%Y%m%dT%H%M%SZ).log"
 ( "$stage" ) 2>&1 | tee "$log"

@@ -171,6 +171,8 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     if names.len() != info.tensor_count { fail GpuError { message: "tensor table ended early" } }
     if index.contains("blk.0.attn_q.bias") { fail GpuError { message: "attention bias is not supported" } }
 
+    if (gguf.get_u32(head, "$arch.expert_count") ?? 0) > 0 { fail GpuError { message: "mixture-of-experts $arch models are not supported" } }
+
     let n_layers = need_u32(head, "$arch.block_count")?
     let n_embd = need_u32(head, "$arch.embedding_length")?
     let n_ff = need_u32(head, "$arch.feed_forward_length")?
@@ -181,6 +183,12 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     }
     if heads % kv_heads != 0 {
         fail GpuError { message: "head count $heads is not a multiple of the KV head count $kv_heads" }
+    }
+    let context = gguf.get_u32(head, "$arch.context_length") ?? 0
+    // A window as long as the context never drops a token.
+    let window = gguf.get_u32(head, "$arch.attention.sliding_window") ?? 0
+    if window > 0 && (context == 0 || window < context) {
+        fail GpuError { message: "sliding-window attention ($window tokens) is not supported" }
     }
     let head_dim = gguf.get_u32(head, "$arch.attention.key_length") ?? (n_embd / heads)
     if head_dim == 0 || head_dim % 2 != 0 {
@@ -242,7 +250,7 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
         rope_base: rope_base,
         norm_eps: need_f32(head, "$arch.attention.layer_norm_rms_epsilon")?,
         data_offset: info.data_offset,
-        context_length: gguf.get_u32(head, "$arch.context_length") ?? 0,
+        context_length: context,
     }
     Meta {
         config: config,
