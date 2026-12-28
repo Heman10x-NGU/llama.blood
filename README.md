@@ -44,14 +44,14 @@ Reads GGUF files and raw Inkling 2 Mini checkpoints · A CLI with no network cod
 ## Quick start
 > For WSL2, see the [GPU setup notes](#wsl2-with-an-nvidia-gpu) before running the Linux commands below.
 
-You need [Blood `0.0.28`](https://github.com/anomalyco/blood) and either a Mac with Apple Silicon and macOS 15 or later, or x86-64 Linux or Windows with an NVIDIA GPU and `nvcc`.
+You need [Blood `0.0.28`](https://github.com/anomalyco/blood) and either a Mac with Apple Silicon and macOS 15 or later, x86-64 Linux with CUDA or [Vulkan 1.3](docs/VULKAN.md), or Windows x64 with an NVIDIA GPU and `nvcc`.
 
 ```sh
 git clone https://github.com/Heman10x-NGU/llama.blood && cd llama.blood
 mkdir -p models && curl -L -o models/l32-3b-q4_0.gguf \
   https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_0.gguf
 
-bash tools/build_cuda.sh   # Linux and Windows: compiles the CUDA kernels
+bash tools/build_cuda.sh   # Linux/Windows CUDA; use tools/build_vulkan.sh for Linux Vulkan. Skip on macOS.
 blood pkg fetch            # once per clone: fetches the locked dependencies
 blood build bcpp.main --release -o blood_cpp
 blood build llama_blood_server.main --release -o llama-blood-server
@@ -394,7 +394,7 @@ For an RTX 4090 alone, you can use `BC_ARCHS=89 bash tools/build_cuda.sh` in pla
 
 ## Build, test, and more commands
 
-On a Mac, add Blood to your path with `export PATH="$HOME/.blood/bin:$PATH"`. On Linux and Windows, run `bash tools/build_cuda.sh` before each build that follows a kernel change. `bench/modal_cuda.py` has the full list of Linux packages.
+On a Mac, add Blood to your path with `export PATH="$HOME/.blood/bin:$PATH"`. On Linux and Windows, rerun `bash tools/build_cuda.sh` (CUDA) or `bash tools/build_vulkan.sh` (Linux Vulkan) after kernel edits, before rebuilding. `bench/modal_cuda.py` lists the Linux CUDA build dependencies.
 
 ```sh
 # More models. `blood test` needs this 1B file and the 3B file from the quick start.
