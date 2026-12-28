@@ -21,6 +21,7 @@ base() {
 pr1() {
   base
   py tests/check_sampler.py "$M1"
+  py tests/check_moe.py
   py tests/check_chat.py "$M1"
   py tests/check_parity_v2.py "$M1" --bos 128000
   py tests/check_generate.py "$M1" "$M3"

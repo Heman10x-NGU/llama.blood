@@ -105,6 +105,13 @@ priv fn needs_rope_freqs(head: [u8], arch: str, rope_base: f32) -> bool {
     arch == "llama" && rope_base == 500000.0f32 && (gguf.get_u32(head, "llama.context_length") ?? 0) > 8192
 }
 
+/// True when the header counts experts. A count that is not a u32 is one too, since reading it as 0
+/// would run the file as a dense model.
+priv fn names_experts(head: [u8], arch: str) -> bool {
+    let .Some(kv) = gguf.find_kv(head, "$arch.expert_count") else { return false }
+    (kv.as_u32(head) ?? 1) > 0
+}
+
 priv fn check_no_overlaps(names: [str], starts: [u64], ends: [u64]) -> () fails { GpuError } {
     let n = names.len()
     for i in 0u64..n {
@@ -137,6 +144,7 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
         fail GpuError { message: "missing GGUF key general.architecture" }
     }
     if arch != "llama" && arch != "qwen3" { fail GpuError { message: "unsupported architecture $arch, want llama or qwen3" } }
+    if names_experts(head, arch) { fail GpuError { message: "mixture-of-experts $arch models are not supported" } }
 
     let names: Vec<str> = []
     // Tensor name to its place in `refs`.
@@ -147,6 +155,8 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let it = gguf.TensorIter.new(info)
     while it.next(head) is .Some(t) {
         let .Some(name) = t.name.to_str(head) else { fail GpuError { message: "tensor name is not UTF-8" } }
+        // Every mixture has this router matrix, also in a file without the expert count.
+        if name.ends_with(".ffn_gate_inp.weight") { fail GpuError { message: "mixture-of-experts $arch models are not supported" } }
         if !weight_type_ok(t.elem_type) && !vector_type_ok(t.elem_type) {
             fail GpuError { message: "unsupported tensor type ${t.elem_type} (${type_name(t.elem_type)}) in $name, want F32, F16, Q4_0, Q4_1, Q8_0, Q4_K, Q6_K, or BF16" }
         }
@@ -170,8 +180,6 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     }
     if names.len() != info.tensor_count { fail GpuError { message: "tensor table ended early" } }
     if index.contains("blk.0.attn_q.bias") { fail GpuError { message: "attention bias is not supported" } }
-
-    if (gguf.get_u32(head, "$arch.expert_count") ?? 0) > 0 { fail GpuError { message: "mixture-of-experts $arch models are not supported" } }
 
     let n_layers = need_u32(head, "$arch.block_count")?
     let n_embd = need_u32(head, "$arch.embedding_length")?
