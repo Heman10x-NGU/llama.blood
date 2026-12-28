@@ -317,9 +317,10 @@ priv fn read_file(file: str) -> str needs { std.sys.Fs } fails { GpuError } {
 priv const EXIT_INTERRUPTED: u8 = 130
 
 /// Runs the agents of `suffix_file` on the shared text of `prefix_file` (M5). Returns the exit code.
-priv fn agents(model: str, prefix_file: str, suffix_file: str, n: u32, ignore_eos: bool, json: bool, demo: bool, sp: SampleParams) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Signals } fails { GpuError } {
+priv fn agents(model: str, prefix_file: str, suffix_file: str, n: u32, ignore_eos: bool, json: bool, demo: bool, tail_q8: bool, sp: SampleParams) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Signals } fails { GpuError } {
     let g = Gpu.open()?
     let m = Model.open(g, model)?
+    m.tail_q8 = tail_q8
     let tok = Tokenizer.from_head(m.head)?
     tok.check_model(m.config.n_vocab)?
     let prefix = tok.encode(read_file(prefix_file)?, tok.add_bos)
@@ -357,7 +358,7 @@ priv fn agents(model: str, prefix_file: str, suffix_file: str, n: u32, ignore_eo
 /// Parses `MODEL --prefix FILE --suffixes FILE -n N [SAMPLING] [--ignore-eos] [--json] [--demo]`, flags in any order.
 /// Agent `a` samples with seed `seed + a`.
 priv fn agents_cmd(args: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Signals } fails { GpuError } {
-    let usage = "usage: blood_cpp agents MODEL --prefix FILE --suffixes FILE -n N $SAMPLE_USAGE [--ignore-eos] [--json] [--demo]"
+    let usage = "usage: blood_cpp agents MODEL --prefix FILE --suffixes FILE -n N $SAMPLE_USAGE [--tail-q8] [--ignore-eos] [--json] [--demo]\n  --tail-q8 keeps the private tokens of each agent in an 8-bit cache, on CUDA only"
     if args.len() < 2 { fail GpuError { message: usage } }
     let prefix: str = ""
     let suffixes: str = ""
@@ -366,11 +367,12 @@ priv fn agents_cmd(args: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Stdio,
     let ignore_eos = false
     let json = false
     let demo = false
+    let tail_q8 = false
     let sf = SampleFlags.new(llama_defaults())
     let i: u64 = 2
     while i < args.len() {
         let a = args[i].clone()
-        if a == "--ignore-eos" { ignore_eos = true } else if a == "--json" { json = true } else if a == "--demo" { demo = true } else if i + 1 < args.len() {
+        if a == "--ignore-eos" { ignore_eos = true } else if a == "--json" { json = true } else if a == "--demo" { demo = true } else if a == "--tail-q8" { tail_q8 = true } else if i + 1 < args.len() {
             let v = args[i + 1].clone()
             if a == "--prefix" { prefix = v } else if a == "--suffixes" { suffixes = v } else if a == "-n" {
                 n = std.num.parse_u32(v) catch { _ => fail GpuError { message: "-n wants a number, got $v" } }
@@ -385,13 +387,13 @@ priv fn agents_cmd(args: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Stdio,
     if prefix == "" || suffixes == "" || !have_n { fail GpuError { message: usage } }
     if demo && json { fail GpuError { message: "--demo and --json cannot be used together" } }
     let sp = sf.params(false)?
-    agents(args[1].clone(), prefix, suffixes, n, ignore_eos, json, demo, sp)?
+    agents(args[1].clone(), prefix, suffixes, n, ignore_eos, json, demo, tail_q8, sp)?
 }
 
 /// The release version of both binaries.
 pub const VERSION: str = "1.0.0"
 
-priv const USAGE: str = "usage: blood_cpp COMMAND\n  selfcheck                  open the GPU and check the kernels\n  info MODEL                 print the model config and tensors\n  tokenize MODEL FILE        print the token IDs of a text file\n  generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template NAME] [--no-think] [SAMPLING] [--ignore-eos] [--json]\n  agents MODEL --prefix FILE --suffixes FILE -n N [SAMPLING] [--ignore-eos] [--json] [--demo]\n  info MODEL_DIR --inkling   the same for Inkling 2 Mini, and also:\n  tokenize MODEL_DIR FILE --inkling\n  generate MODEL_DIR (--file PROMPT | --prompt TEXT) -n N --inkling [--chat [--system TEXT] [--effort LEVEL]] [SPEC] [SAMPLING] [--kv-cache-dir DIR] [--json]\n  agents MODEL_DIR --prefix FILE --suffixes FILE -n N --inkling [SPEC] [SAMPLING] [--kv-cache-dir DIR] [--json]\n  jobs MODEL_DIR JOBS.json OUT_DIR --inkling   run checks and benchmarks on token IDs\n  -h, --help                 print this text\n  -V, --version              print the version\nSPEC (speculative decoding, for Inkling 2 Mini): $INK_SPEC_USAGE\nSAMPLING:"
+priv const USAGE: str = "usage: blood_cpp COMMAND\n  selfcheck                  open the GPU and check the kernels\n  info MODEL                 print the model config and tensors\n  tokenize MODEL FILE        print the token IDs of a text file\n  generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template NAME] [--no-think] [SAMPLING] [--ignore-eos] [--json]\n  agents MODEL --prefix FILE --suffixes FILE -n N [SAMPLING] [--tail-q8] [--ignore-eos] [--json] [--demo]\n  info MODEL_DIR --inkling   the same for Inkling 2 Mini, and also:\n  tokenize MODEL_DIR FILE --inkling\n  generate MODEL_DIR (--file PROMPT | --prompt TEXT) -n N --inkling [--chat [--system TEXT] [--effort LEVEL]] [SPEC] [SAMPLING] [--kv-cache-dir DIR] [--json]\n  agents MODEL_DIR --prefix FILE --suffixes FILE -n N --inkling [SPEC] [SAMPLING] [--kv-cache-dir DIR] [--json]\n  jobs MODEL_DIR JOBS.json OUT_DIR --inkling   run checks and benchmarks on token IDs\n  -h, --help                 print this text\n  -V, --version              print the version\nSPEC (speculative decoding, for Inkling 2 Mini): $INK_SPEC_USAGE\nSAMPLING:"
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Signals } {
     let args = std.os.args()
@@ -399,6 +401,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty,
     let command = if args.len() > 0 { args[0].clone() } else { "" }
     provide { GpuSys } {
         try {
+            if inkling && args.contains("--tail-q8") { fail GpuError { message: "--tail-q8 does not work with Inkling 2" } }
             if inkling && args.len() > 0 { return ink_main(args)? }
             match command {
                 "selfcheck" => selfcheck()?

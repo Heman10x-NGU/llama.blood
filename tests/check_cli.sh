@@ -36,4 +36,6 @@ for n in 131072 4294967295; do
   check 1 err "more than the context limit of 131072" ./blood_cpp generate "$model" --prompt hi -n "$n"
   check 1 err "more than the context limit of 131072" ./blood_cpp agents "$model" --prefix "$tmp/prefix.txt" --suffixes "$tmp/suffixes.json" -n "$n"
 done
+check 1 err "does not work with Inkling 2" ./blood_cpp agents "$tmp" --inkling --tail-q8
+check 1 err "does not work with Inkling 2" ./llama-blood-server "$tmp" --tail-q8
 if [ "$bad" -eq 0 ]; then echo PASS; else echo FAIL; exit 1; fi

@@ -1,7 +1,7 @@
 /// `llama-blood-server MODEL`: OpenAI and Anthropic chat APIs on 127.0.0.1.
 namespace llama_blood_server
 
-priv const USAGE: str = "usage: llama-blood-server MODEL [--port N] [--ctx N] [--tail N] [--agents N] [--chat-template NAME] [--no-think] [--allow-origin URL]... [--kv-cache-dir DIR] [--kv-cache-size GB]\n  --port 8080     port on 127.0.0.1, 0 picks a free one\n  --ctx 8192      most tokens in a prompt, 65536 for Inkling 2\n  --tail 1024     private tokens per request: the reply plus up to 256 tokens after the shared prefix. 8192 for Inkling 2, where\n                  half of them can come after the shared prefix\n  --agents 16     requests that run at once, 1 to 16, or up to 64 for Inkling 2\n  --no-think      Qwen3 answers without thinking first. Inkling 2 gets effort 0, but may still think\n  --allow-origin  let web pages of this origin use the server\n  --kv-cache-dir  keep the K and V of prompts in DIR, made mode 0700, to read them back after a restart\n  --kv-cache-size 20  most GB (10^9 bytes) of files in DIR; the oldest go first\n\nMODEL is a GGUF file or the directory of Inkling 2 Mini, which also takes:\n  --spec dflash2  guess tokens with the drafter in MODEL-DFlash2, or in the directory after --drafter\n  --ze-mode ze    ze keeps every token the same as without guesses, mze accepts more guesses and may change tokens,\n                  and sb:NATS gives guesses a head start of 0 to 2 nats (0.35 without :NATS)\n\n  -h, --help      print this text\n  -V, --version   print the version"
+priv const USAGE: str = "usage: llama-blood-server MODEL [--port N] [--ctx N] [--tail N] [--tail-q8] [--agents N] [--chat-template NAME] [--no-think] [--allow-origin URL]... [--kv-cache-dir DIR] [--kv-cache-size GB]\n  --port 8080     port on 127.0.0.1, 0 picks a free one\n  --ctx 8192      most tokens in a prompt, 65536 for Inkling 2\n  --tail 1024     private tokens per request: the reply plus up to 256 tokens after the shared prefix. 8192 for Inkling 2, where\n                  half of them can come after the shared prefix\n  --tail-q8       keep the private tokens in 8 bits instead of 16. CUDA only, not for Inkling 2\n  --agents 16     requests that run at once, 1 to 16, or up to 64 for Inkling 2\n  --no-think      Qwen3 answers without thinking first. Inkling 2 gets effort 0, but may still think\n  --allow-origin  let web pages of this origin use the server\n  --kv-cache-dir  keep the K and V of prompts in DIR, made mode 0700, to read them back after a restart\n  --kv-cache-size 20  most GB (10^9 bytes) of files in DIR; the oldest go first\n\nMODEL is a GGUF file or the directory of Inkling 2 Mini, which also takes:\n  --spec dflash2  guess tokens with the drafter in MODEL-DFlash2, or in the directory after --drafter\n  --ze-mode ze    ze keeps every token the same as without guesses, mze accepts more guesses and may change tokens,\n                  and sb:NATS gives guesses a head start of 0 to 2 nats (0.35 without :NATS)\n\n  -h, --help      print this text\n  -V, --version   print the version"
 /// Largest request body.
 priv const MAX_BODY: u64 = 16_777_216
 
@@ -10,6 +10,7 @@ priv struct Flags {
     port: u16
     ctx: u32
     tail: u32
+    tail_q8: bool
     agents: u32
     template: str
     no_think: bool
@@ -30,13 +31,17 @@ priv fn number(flag: str, v: str, lo: u32, hi: u32) -> u32 fails { bcpp.GpuError
 priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
     if args.len() == 0 || args[0].starts_with("-") { fail bcpp.GpuError { message: USAGE } }
     let path = args[0].clone()
-    let f = Flags { model: if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path }, port: 8080, ctx: 0, tail: 0, agents: 16, template: "", no_think: false, origins: [], kv_dir: "", kv_gb: 20, spec: "", drafter: "", ze_mode: "" }
+    let f = Flags { model: if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path }, port: 8080, ctx: 0, tail: 0, tail_q8: false, agents: 16, template: "", no_think: false, origins: [], kv_dir: "", kv_gb: 20, spec: "", drafter: "", ze_mode: "" }
     let i: u64 = 1
     while i < args.len() {
         let a = args[i].clone()
         i += 1
         if a == "--no-think" {
             f.no_think = true
+            continue
+        }
+        if a == "--tail-q8" {
+            f.tail_q8 = true
             continue
         }
         if i >= args.len() { fail bcpp.GpuError { message: USAGE } }
@@ -86,9 +91,10 @@ priv fn open_kv(g: bcpp.Gpu, m: bcpp.Model, dir: str, limit: u64, reserve: u64) 
     }
 }
 
-pub fn Engine.open(path: str, ctx: u32, tail: u32, agents: u32, template: str, no_think: bool, kv_dir: str, kv_limit: u64, kv_reserve: u64) -> Engine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+pub fn Engine.open(path: str, ctx: u32, tail: u32, tail_q8: bool, agents: u32, template: str, no_think: bool, kv_dir: str, kv_limit: u64, kv_reserve: u64) -> Engine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
     let g = bcpp.Gpu.open()?
     let m = bcpp.Model.open(g, path)?
+    m.tail_q8 = tail_q8
     let tok = bcpp.Tokenizer.from_head(m.head)?
     tok.check_model(m.config.n_vocab)?
     let style = bcpp.chat_style_for(m.head, template)?
@@ -137,7 +143,8 @@ priv fn serve(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuErro
     let reserve = if reserve_gb > 1_000_000_000 { std.u64.MAX } else { reserve_gb * 1_000_000_000 }
     let ink = is_dir(f.model)
     if !ink && f.spec != "" { fail bcpp.GpuError { message: "--spec needs the directory of Inkling 2 Mini" } }
-    let en = if ink { Engine.open_ink(f, reserve)? } else { Engine.open(f.model, if f.ctx == 0 { 8192 } else { f.ctx }, if f.tail == 0 { 1024 } else { f.tail }, f.agents, f.template, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve)? }
+    if ink && f.tail_q8 { fail bcpp.GpuError { message: "--tail-q8 does not work with Inkling 2" } }
+    let en = if ink { Engine.open_ink(f, reserve)? } else { Engine.open(f.model, if f.ctx == 0 { 8192 } else { f.ctx }, if f.tail == 0 { 1024 } else { f.tail }, f.tail_q8, f.agents, f.template, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve)? }
     let about = "${en.host.model}, context ${en.host.ctx}, ${f.agents} requests at once"
     let state = std.sync.Shared.new_mutex<Engine>(move en)
     defer std.sync.Shared.release_mutex<Engine>(move state)
