@@ -44,8 +44,16 @@ priv fn read_part(path: str, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fa
     }
 }
 
+/// The size of the file at `path`, or of the file that a symbolic link at `path` leads to.
 priv fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { GpuError } {
-    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => fail bad("cannot open $path") }
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        let r = try std.sys.Fs.stat_fd(fd)
+        std.sys.Fs.close_quiet(move fd)
+        r?.len
+    } catch {
+        std.sys.IoError { .. } => fail bad("cannot open $path"),
+    }
 }
 
 /// Parses the JSON header `text` of a safetensors file with `data` bytes after it. Every tensor must have a known type and the

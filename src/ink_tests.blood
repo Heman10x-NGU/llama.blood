@@ -19,6 +19,24 @@ test "a safetensors header must cover the data once" {
     assert header_error("{\"a\":$F32_4,\"b\":{\"dtype\":\"U8\",\"shape\":[8],\"data_offsets\":[8,16]}}") == "the tensors leave a gap or overlap at byte 16"
 }
 
+test "a safetensors file is read through a symbolic link" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("inkhead")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        // A header that is longer than the path of the link, as in a Hugging Face cache, where a snapshot links to its blobs.
+        let text = "{\"a\":$F32_4}"
+        let bytes: Vec<u8> = [text.len().to_u8(), 0, 0, 0, 0, 0, 0, 0]
+        for b in std.bytes.of_str(text) { bytes.push(b) }
+        for _i in 0u64..16 { bytes.push(0u8) }
+        let blob = tmp.join("blob")?
+        let link = tmp.join("model.safetensors")?
+        std.sys.Fs.write(blob, bytes)?
+        std.sys.Fs.symlink("blob", link)?
+        let head = file_head(link)?
+        assert head.base == 8 + text.len() && head.tensors.len() == 1
+    }
+}
+
 test "a safetensors header with a bad tensor is refused" {
     assert header_error("{\"a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,12]}}") == "tensor a has bad data offsets"
     assert header_error("{\"a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[16,0]}}") == "tensor a has bad data offsets"
