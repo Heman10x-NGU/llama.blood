@@ -188,6 +188,29 @@ static bool has_dev_ext(bc_dev *d, const char *want) {
     return ok;
 }
 
+static bool has_coopmat_shape(bc_dev *d) {
+    PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR fn =
+        (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)d->gipa(d->inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+    if (!fn) return false;
+    uint32_t n = 0;
+    VkResult r = fn(d->pd, &n, NULL);
+    if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || n == 0) return false;
+    VkCooperativeMatrixPropertiesKHR *props = calloc(n, sizeof *props);
+    if (!props) return false;
+    for (uint32_t i = 0; i < n; i++) props[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+    r = fn(d->pd, &n, props);
+    bool ok = false;
+    for (uint32_t i = 0; (r == VK_SUCCESS || r == VK_INCOMPLETE) && i < n && !ok; i++) {
+        const VkCooperativeMatrixPropertiesKHR *c = &props[i];
+        ok = c->MSize == 8 && c->NSize == 16 && c->KSize == 16 &&
+             c->AType == VK_COMPONENT_TYPE_FLOAT16_KHR && c->BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+             c->CType == VK_COMPONENT_TYPE_FLOAT32_KHR && c->ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+             c->scope == VK_SCOPE_SUBGROUP_KHR;
+    }
+    free(props);
+    return ok;
+}
+
 int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
     bc_dev *d = calloc(1, sizeof *d);
     if (!d) return bc_fail("out of memory");
@@ -253,7 +276,7 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
     d->min_sg = ssc.minSubgroupSize;
     d->max_sg = ssc.maxSubgroupSize;
     d->has_sg_ctrl = (p2.properties.apiVersion >= VK_API_VERSION_1_3 && (ssc.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0);
-    d->has_coopmat = has_dev_ext(d, "VK_KHR_cooperative_matrix");
+    d->has_coopmat = has_dev_ext(d, "VK_KHR_cooperative_matrix") && has_coopmat_shape(d);
 
     uint32_t nq = 0;
     getQ(d->pd, &nq, NULL);

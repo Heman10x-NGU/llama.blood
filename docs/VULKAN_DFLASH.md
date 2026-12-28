@@ -55,7 +55,7 @@ All GPU buffers use 64-bit `VK_KHR_buffer_device_address` pointers passed via sc
 | DFlash2 selection | `1..15` | `topk16` + `dflash_select` | Single-pass exact top-16 + GPU-resident pairwise selector walk |
 
 Runtime environment overrides:
-- `LLAMA_BLOOD_NO_COOPMAT=1` — disable `VK_KHR_cooperative_matrix` kernels and fall back to scalar shaders.
+- `LLAMA_BLOOD_NO_COOPMAT=1` — disable `VK_KHR_cooperative_matrix` kernels and fall back to scalar shaders. Cooperative-matrix kernels are enabled only when the device advertises a subgroup-scoped `M=8, N=16, K=16` FP16×FP16→FP32 shape (e.g. Arc B390); otherwise scalar shaders are used automatically.
 - `LLAMA_BLOOD_VK_MEM=cached` — prefer `HOST_CACHED` over write-combining memory for large buffers.
 
 ## Benchmarks (Intel Arc B390 iGPU)
