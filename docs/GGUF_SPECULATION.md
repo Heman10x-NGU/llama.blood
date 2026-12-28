@@ -17,6 +17,6 @@ On the [Vulkan backend](VULKAN.md), the target model verifies proposed tokens in
 
 Speculation is off by default. `--draft` accepts `0` to `15`; it defaults to `15` when a drafter path is supplied. `--draft 0` disables guesses and skips loading the drafter. `--draft-p-min` sets the DFlash2 confidence cutoff from `0` to `1` (default `0`).
 
-The server uses GGUF speculation when one greedy request can verify into shared KV. Concurrent requests use the regular engine. With a DFlash2 drafter loaded, the server prefills both models rather than restoring target-only KV from disk. Inkling 2 Mini keeps its own `--spec` and `--drafter` options.
+The server uses GGUF speculation when one greedy request can verify into shared KV. Coalesced concurrent requests use the regular engine. A later request joins only if its prompt matches the current shared prefix; otherwise it waits for its own group. With a DFlash2 drafter loaded, the server prefills both models rather than restoring target-only KV from disk. Inkling 2 Mini keeps its own `--spec` and `--drafter` options.
 
 ![On-GPU DFlash2 draft and verify loop](assets/vulkan-dflash-arch.svg)
