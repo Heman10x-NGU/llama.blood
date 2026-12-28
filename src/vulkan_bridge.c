@@ -183,7 +183,23 @@ static bool has_dev_ext(bc_dev *d, const char *want) {
     return ok;
 }
 
-static bool has_coopmat_shape(bc_dev *d) {
+static bool has_coopmat(bc_dev *d, PFN_vkGetPhysicalDeviceProperties2 get_props) {
+    const char *disabled = getenv("LLAMA_BLOOD_NO_COOPMAT");
+    if ((disabled && strcmp(disabled, "1") == 0) || !d->has_sg_ctrl || d->min_sg > 16 || d->max_sg < 16 ||
+        !has_dev_ext(d, "VK_KHR_cooperative_matrix")) return false;
+
+    PFN_vkGetPhysicalDeviceFeatures2 get_features = (PFN_vkGetPhysicalDeviceFeatures2)d->gipa(d->inst, "vkGetPhysicalDeviceFeatures2");
+    if (!get_features) return false;
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop_features = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
+    VkPhysicalDeviceFeatures2 features = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &coop_features };
+    get_features(d->pd, &features);
+    if (!coop_features.cooperativeMatrix) return false;
+
+    VkPhysicalDeviceCooperativeMatrixPropertiesKHR coop_props = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR };
+    VkPhysicalDeviceProperties2 properties = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &coop_props };
+    get_props(d->pd, &properties);
+    if (!(coop_props.cooperativeMatrixSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT)) return false;
+
     PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR fn =
         (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)d->gipa(d->inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
     if (!fn) return false;
@@ -200,7 +216,7 @@ static bool has_coopmat_shape(bc_dev *d) {
         ok = c->MSize == 8 && c->NSize == 16 && c->KSize == 16 &&
              c->AType == VK_COMPONENT_TYPE_FLOAT16_KHR && c->BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
              c->CType == VK_COMPONENT_TYPE_FLOAT32_KHR && c->ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
-             c->scope == VK_SCOPE_SUBGROUP_KHR;
+             c->scope == VK_SCOPE_SUBGROUP_KHR && !c->saturatingAccumulation;
     }
     free(props);
     return ok;
@@ -271,7 +287,7 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
     d->min_sg = ssc.minSubgroupSize;
     d->max_sg = ssc.maxSubgroupSize;
     d->has_sg_ctrl = (p2.properties.apiVersion >= VK_API_VERSION_1_3 && (ssc.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0);
-    d->has_coopmat = has_dev_ext(d, "VK_KHR_cooperative_matrix") && has_coopmat_shape(d);
+    d->has_coopmat = has_coopmat(d, getProps2);
 
     uint32_t nq = 0;
     getQ(d->pd, &nq, NULL);
@@ -549,12 +565,6 @@ static int find_spv(const char *name) {
     return -1;
 }
 
-static bool use_coopmat(const bc_dev *d) {
-    const char *no_cm = getenv("LLAMA_BLOOD_NO_COOPMAT");
-    return d->has_coopmat && d->has_sg_ctrl && d->min_sg <= 16 && d->max_sg >= 16 &&
-           !(no_cm && strcmp(no_cm, "1") == 0);
-}
-
 // Push-constant slot signature: 'p'=ptr, '1'..'9'=N u32s.
 static const struct { const char *name, *sig; uint32_t lx; } k_fixed[] = {
     { "rms_norm", "ppp3", 256 }, { "swiglu", "ppp3", 256 }, { "add", "ppp3", 256 },
@@ -585,14 +595,14 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
         sig = "ppp3";
     } else if (!sig && strncmp(kname, "mul_mm_pre_", 11) == 0) {
         sig = "ppp4";
-        if (use_coopmat(d)) { snprintf(mod_buf, sizeof mod_buf, "mul_mm_pre_coop_%s", kname + 11); mod_name = mod_buf; }
+        if (d->has_coopmat) { snprintf(mod_buf, sizeof mod_buf, "mul_mm_pre_coop_%s", kname + 11); mod_name = mod_buf; }
     } else if (!sig && strncmp(kname, "mul_mm_dec_", 11) == 0) {
         const char *rpos = strstr(kname, "_r");
         if (!rpos) return bc_fail("bad matmul_dec kernel name: %s", kname);
         size_t plen = (size_t)(rpos - kname);
         memcpy(mod_buf, kname, plen); mod_buf[plen] = '\0'; mod_name = mod_buf;
         uint32_t m_rows = (uint32_t)strtoul(rpos + 2, NULL, 10);
-        if ((strcmp(kname, "mul_mm_dec_q4_K_r8") == 0 || strcmp(kname, "mul_mm_dec_q4_K_r16") == 0) && use_coopmat(d)) {
+        if (d->has_coopmat && (strcmp(kname, "mul_mm_dec_q4_K_r8") == 0 || strcmp(kname, "mul_mm_dec_q4_K_r16") == 0)) {
             mod_name = (m_rows == 16) ? "mul_mm_dec_coop_q4_K_r16" : "mul_mm_dec_coop_q4_K_r8";
             local_x = (m_rows == 16) ? 128 : 64;
             gx_div = 2;
