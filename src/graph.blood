@@ -322,15 +322,26 @@ pub fn Graph.prefill(mut gr: Graph, tokens: [u32]) needs { GpuSys } fails { GpuE
     if gr.prefix_len.to_u64() + total > gr.cap_p.to_u64() {
         fail GpuError { message: "prefill of $total tokens overflows the shared cache (${gr.prefix_len} of ${gr.cap_p} used)" }
     }
+    let layers = gr.layers.len()
+    // Keep individual Vulkan submissions short enough for GPU hang detection.
+    let layers_per_submit = if gr.g.is_vulkan() { 13u64 } else { layers }
     let i: u64 = 0
     while i < total {
         let end = if i + PREFILL_CHUNK.to_u64() < total { i + PREFILL_CHUNK.to_u64() } else { total }
         let n = (end - i).to_u32()
         let pos0 = gr.prefix_len
         gr.put_prefill(tokens[i..end], pos0)?
-        let e = gr.g.begin()?
-        gr.enc_prefill(e, n, pos0, 0, gr.layers.len())?
-        gr.finish(e)?
+        let from: u64 = 0
+        let gpu_ns: u64 = 0
+        while from < layers {
+            let to = std.num.min(from + layers_per_submit, layers)
+            let e = gr.g.begin()?
+            gr.enc_prefill(e, n, pos0, from, to)?
+            gr.finish(e)?
+            gpu_ns += gr.last_gpu_ns
+            from = to
+        }
+        gr.last_gpu_ns = gpu_ns
         gr.prefix_len += n
         i = end
     }

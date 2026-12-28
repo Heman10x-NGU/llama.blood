@@ -353,6 +353,7 @@ uint64_t bc_device_info(uint64_t dev, uint32_t what) {
     if (what == 1) return d->working_set;
     if (what == 2) return atomic_load(&d->allocated);
     if (what == 5) return (uint64_t)sysconf(_SC_PAGESIZE);
+    if (what == 6) return 1;
     return 0;
 }
 
