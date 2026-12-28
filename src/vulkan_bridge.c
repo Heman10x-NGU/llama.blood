@@ -673,7 +673,7 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
         uint32_t b_arg = 1, r_gqa = 1, dim = cvals[3];
         for (uint32_t i = 0; i < 5; i++) ADD_SPEC(i, cvals[i]);
         if (sscanf(kname, "attn_prefix_b%u_r%u_d%u", &b_arg, &r_gqa, &dim) == 3) {
-            mod_name = "attn_prefix"; ADD_SPEC(5, dim); ADD_SPEC(6, b_arg); local_x = dim; sig = "pppppAo";
+            mod_name = "attn_prefix"; ADD_SPEC(5, dim); ADD_SPEC(6, b_arg); local_x = dim; sig = "pppppAp";
             shared_bytes = 8ULL * local_x * sizeof(float);
         } else if (sscanf(kname, "attn_tail_b%u_r%u_d%u", &b_arg, &r_gqa, &dim) == 3) {
             mod_name = "attn_tail"; ADD_SPEC(5, dim); local_x = dim; sig = "pppppAp";
