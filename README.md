@@ -79,7 +79,7 @@ The Windows CLI built with Blood 0.0.25 imports one Winsock function, `closesock
 ./llama-blood-server models/l32-3b-q4_0.gguf
 ```
 
-**3. Keep prompts on the SSD, so that a restart does not read them again**
+**3. Keep prompts on the SSD, so that a restart does not read them again** (macOS and Linux)
 
 ```sh
 ./llama-blood-server models/l32-3b-q4_0.gguf --kv-cache-dir ~/.cache/llama-blood-kv
@@ -512,7 +512,7 @@ Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request)
 
 **Safety.** The server listens on `127.0.0.1` only and has no option to change that. It refuses a foreign `Host` header, any browser `Origin` that `--allow-origin` does not name, a POST that is not `application/json`, and bodies over 16 MiB. It never logs prompts.
 
-**Prompt cache on the SSD.** With `--kv-cache-dir DIR`, the server writes the K and V of each full 256-token block of a prompt to `DIR`, and reads them back when a later prompt, also after a restart, starts with the same tokens. See [the measurements](#prompt-cache-on-the-ssd). `--kv-cache-size 20` caps `DIR` at 20 GB, and the least recently used files go first. A save never leaves less than 10 GB of disk free.
+**Prompt cache on the SSD (macOS and Linux).** With `--kv-cache-dir DIR`, the server writes the K and V of each full 256-token block of a prompt to `DIR`, and reads them back when a later prompt, also after a restart, starts with the same tokens. See [the measurements](#prompt-cache-on-the-ssd). `--kv-cache-size 20` caps `DIR` at 20 GB, and the least recently used files go first. A save never leaves less than 10 GB of disk free.
 
 - Each file is tied to the exact bytes of the model file (a BLAKE3 hash of the whole file, made at startup) and to every token before it. A file that is cut short, changed, renamed, or made by another model or version is deleted and its tokens are read again.
 - Cached values can reveal the prompts. The server makes `DIR` and its subdirectories with mode `0700` and each file with mode `0600`, and warns when an existing `DIR` is open to other users. Delete `DIR` to forget every cached prompt.

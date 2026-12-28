@@ -16,7 +16,7 @@ All 269 kernel cases match NumPy on Metal and CUDA, all 537 tokenizer texts matc
 
 ### Which models and hardware work today?
 
-Llama 3.2 1B and 3B, Llama 3.1 8B, and Qwen3 0.6B and 4B on Apple Silicon and NVIDIA, plus Qwen3 32B on NVIDIA. We tested the M4, L4, and H100. Windows x64 support is experimental and was tested on an RTX 4090. Vulkan, CPU, Gemma, and Mistral are open for pull requests. [Models](./models.html)
+Llama 3.2 1B and 3B, Llama 3.1 8B, Qwen3 0.6B and 4B, and Mistral Nemo 12B on Apple Silicon and NVIDIA, plus Qwen3 32B on NVIDIA. We tested the M4, L4, and H100. Windows x64 support is experimental and was tested on an RTX 4090. Vulkan, CPU, and Gemma are open for pull requests. [Models](./models.html)
 
 ### Can I put it into production?
 
