@@ -136,7 +136,7 @@ priv fn read_swa_pattern(head: [u8], arch: str, n_layers: u32) -> Vec<bool> fail
 }
 
 /// Validates the tensor table and indexes the references in file order.
-priv fn read_tensor_table(head: [u8], info: gguf.Info, file_len: u64) -> (Vec<str>, Map<str, u64>, Vec<TensorRef>) fails { GpuError } {
+priv fn read_tensor_table(head: [u8], info: gguf.Info, file_len: u64) -> (Vec<str>, Map<str, u64>, Vec<TensorRef>, Vec<u64>, Vec<u64>) fails { GpuError } {
     let names: Vec<str> = []
     // Tensor name to its place in `refs`.
     let index: Map<str, u64> = Map.new()
@@ -168,8 +168,7 @@ priv fn read_tensor_table(head: [u8], info: gguf.Info, file_len: u64) -> (Vec<st
         ends.push(end)
     }
     if names.len() != info.tensor_count { fail GpuError { message: "tensor table ended early" } }
-    check_no_overlaps(names, starts, ends)?
-    (names, index, refs)
+    (names, index, refs, starts, ends)
 }
 
 /// Validates a GGUF header held in `head` and builds the config and weight table.
@@ -193,7 +192,7 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     }
     let is_glimmer = arch == "muse-glimmer"
 
-    let (names, index, refs) = read_tensor_table(head, info, file_len)?
+    let (names, index, refs, starts, ends) = read_tensor_table(head, info, file_len)?
     if index.contains("blk.0.attn_q.bias") { fail GpuError { message: "attention bias is not supported" } }
 
     if (gguf.get_u32(head, "$arch.expert_count") ?? 0) > 0 { fail GpuError { message: "mixture-of-experts $arch models are not supported" } }
@@ -275,6 +274,8 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
             has_rope: !is_glimmer || layer_swa,
         })
     }
+
+    check_no_overlaps(names, starts, ends)?
 
     // A file that never adds BOS may leave its ID out (some Qwen3 files do). EOS then fills the unused field.
     let eos = need_u32(head, "tokenizer.ggml.eos_token_id")?
