@@ -182,3 +182,54 @@ test "Graph.open rejects tail KV caches that exceed u32 element indexing" {
         assert e.contains("u32 element index limit")
     }
 }
+
+/// Logits after each prompt of `rests`, whose tokens but the last are read together or one per step.
+priv fn rest_logits(mut gr: Graph, rests: [Vec<u32>], together: bool) -> Vec<Vec<f32>> needs { GpuSys } fails { GpuError } {
+    let rows = rests.len()
+    let longest: u64 = 0
+    for r in rests { longest = std.num.max(longest, r.len()) }
+    gr.set_rows(rows.to_u32())?
+    if together {
+        // In two calls, so that the second one goes on in the middle of a tail.
+        for (from, to) in [(0u64, 11u64), (11u64, longest)] {
+            let part: Vec<Rest> = []
+            for i in 0u64..rows {
+                let end = std.num.min(to, rests[i].len() - 1)
+                if from < end { part.push(Rest { row: i.to_u32(), start: from.to_u32(), toks: rests[i][from..end].to_vec() }) }
+            }
+            gr.read_rests(part)?
+        }
+    }
+    for j in (if together { longest - 1 } else { 0u64 })..longest {
+        // A row whose prompt is over feeds its last token again.
+        let last: Vec<u32> = [std.num.min(j, r.len() - 1).to_u32() for r in rests]
+        let toks: Vec<u32> = [rests[i][last[i].to_u64()] for i in 0u64..rows]
+        let _t = gr.decode_step(toks, [gr.prefix_len + n for n in last], [n + 1 for n in last], rows.to_u32())?
+    }
+    [gr.logits_row(i.to_u32())? for i in 0u64..rows]
+}
+
+test "private prompts of mixed lengths read together give the bits of one token per step" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        if g.info(6) != 1 { return }
+        for q8 in [false, true] {
+            m.tail_q8 = q8
+            let gr = Graph.open(g, m, 1024, 64, 16)?
+            gr.open_row_sizes()?
+            gr.prefill([1000 + i * 7919 % 20000 for i in 0u32..600])?
+            for rows in [1u32, 3, 12] {
+                let rests: Vec<Vec<u32>> = [[500 + (a * 104729 + i * 7919) % 20000 for i in 0u32..(2 + (a * 17 + 38) % 50)] for a in 0u32..rows]
+                let want = rest_logits(mut gr, rests, false)?
+                assert rest_logits(mut gr, rests, true)? == want
+            }
+            let ids: Vec<u32> = Vec.filled(40, 13u32)
+            let many: Vec<Rest> = [Rest { row: a, start: 0, toks: ids.clone() } for a in 0u32..13]
+            let refused: Vec<Vec<Rest>> = [[Rest { row: 0, start: 25, toks: ids.clone() }], [Rest { row: 16, start: 0, toks: ids.clone() }], [], move many]
+            for bad in refused {
+                assert (try { gr.read_rests(bad)?; "none" } catch { GpuError { message } => message }) != "none"
+            }
+        }
+    }
+}
