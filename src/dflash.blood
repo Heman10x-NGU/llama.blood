@@ -95,20 +95,7 @@ priv fn dflash_selector(index: Map<str, u64>, refs: [TensorRef], name: str, rank
     t
 }
 
-pub fn DFlashModel.open(g: Gpu, path: str, target_cfg: Config) -> DFlashModel needs { GpuSys } fails { GpuError } {
-    let file_len: u64 = 0
-    let buf = g.map_file(path, mut file_len)?
-    errdefer { buf.release() }
-    let head = read_head(buf, file_len)?
-    let info = gguf.inspect(head, file_len)
-    if !info.is_ok() { fail GpuError { message: "dflash: invalid GGUF header in $path" } }
-    let .Some(arch) = gguf.get_str(head, "general.architecture") else {
-        fail GpuError { message: "dflash: missing general.architecture" }
-    }
-    if arch != "dflash" {
-        fail GpuError { message: "dflash: expected architecture dflash, got $arch" }
-    }
-
+priv fn dflash_tensor_table(head: [u8], info: gguf.Info, file_len: u64) -> (Map<str, u64>, Vec<TensorRef>) fails { GpuError } {
     let index: Map<str, u64> = Map.new()
     let refs: Vec<TensorRef> = []
     let names: Vec<str> = []
@@ -146,8 +133,11 @@ pub fn DFlashModel.open(g: Gpu, path: str, target_cfg: Config) -> DFlashModel ne
     }
     if refs.len() != info.tensor_count { fail GpuError { message: "dflash: tensor table ended early" } }
     check_no_overlaps(names, starts, ends)?
+    (index, refs)
+}
 
-    let layers_n = gguf.get_u32(head, "dflash.block_count") ?? 0u32
+priv fn DFlashConfig.from_head(head: [u8], target_cfg: Config) -> DFlashConfig fails { GpuError } {
+    let layers = gguf.get_u32(head, "dflash.block_count") ?? 0u32
     let n_embd = gguf.get_u32(head, "dflash.embedding_length") ?? 0u32
     let n_ff = gguf.get_u32(head, "dflash.feed_forward_length") ?? 0u32
     let heads = gguf.get_u32(head, "dflash.attention.head_count") ?? 0u32
@@ -164,7 +154,7 @@ pub fn DFlashModel.open(g: Gpu, path: str, target_cfg: Config) -> DFlashModel ne
     let mask_id = need_u32(head, "tokenizer.ggml.mask_token_id")?
     let target_layers = dflash_target_layers(head, target_cfg.layers)?
 
-    if layers_n == 0 || n_ff == 0 || n_ff % 4 != 0 {
+    if layers == 0 || n_ff == 0 || n_ff % 4 != 0 {
         fail GpuError { message: "dflash: invalid layer count or FFN width" }
     }
     if heads == 0 || kv_heads == 0 || heads % kv_heads != 0 || head_dim == 0 ||
@@ -183,26 +173,67 @@ pub fn DFlashModel.open(g: Gpu, path: str, target_cfg: Config) -> DFlashModel ne
     if conv_kernel != 2 || conv_group == 0 || n_embd % conv_group != 0 {
         fail GpuError { message: "dflash: unsupported conv_kernel=$conv_kernel conv_group=$conv_group" }
     }
-    let vocab = target_cfg.n_vocab
-    if mask_id >= vocab { fail GpuError { message: "dflash: mask token $mask_id is outside target vocabulary" } }
-    if sel_rank == 0 || sel_topk == 0 || sel_topk > 16 || sel_topk > vocab {
+    let n_vocab = target_cfg.n_vocab
+    if mask_id >= n_vocab { fail GpuError { message: "dflash: mask token $mask_id is outside target vocabulary" } }
+    if sel_rank == 0 || sel_topk == 0 || sel_topk > 16 || sel_topk > n_vocab {
         fail GpuError { message: "dflash: invalid selector rank or top-k" }
     }
-    let tap_width = n_embd.to_u64() * target_layers.len()
+
+    DFlashConfig {
+        layers,
+        n_embd,
+        n_ff,
+        heads,
+        kv_heads,
+        head_dim,
+        n_vocab,
+        rope_base,
+        norm_eps,
+        swa_window,
+        block_size,
+        conv_kernel_size: conv_kernel,
+        conv_group_size: conv_group,
+        selector_rank: sel_rank,
+        selector_top_k: sel_topk,
+        mask_token_id: mask_id,
+        target_layers,
+    }
+}
+
+pub fn DFlashModel.open(g: Gpu, path: str, target_cfg: Config) -> DFlashModel needs { GpuSys } fails { GpuError } {
+    let file_len: u64 = 0
+    let buf = g.map_file(path, mut file_len)?
+    errdefer { buf.release() }
+    let head = read_head(buf, file_len)?
+    let info = gguf.inspect(head, file_len)
+    if !info.is_ok() { fail GpuError { message: "dflash: invalid GGUF header in $path" } }
+    let .Some(arch) = gguf.get_str(head, "general.architecture") else {
+        fail GpuError { message: "dflash: missing general.architecture" }
+    }
+    if arch != "dflash" {
+        fail GpuError { message: "dflash: expected architecture dflash, got $arch" }
+    }
+
+    let (index, refs) = dflash_tensor_table(head, info, file_len)?
+    let config = DFlashConfig.from_head(head, target_cfg)?
+    let n_embd = config.n_embd
+    let n_ff = config.n_ff
+    let head_dim = config.head_dim
+    let tap_width = n_embd.to_u64() * config.target_layers.len()
     if tap_width > std.u32.MAX.to_u64() { fail GpuError { message: "dflash: target tap width is too large" } }
 
     let fc = need_weight(index, refs, "fc.weight", tap_width.to_u32(), n_embd)?
     let enc_output_norm = need_vector(index, refs, "enc.output_norm.weight", n_embd)?
     let output_norm = need_vector(index, refs, "output_norm.weight", n_embd)?
-    let selector_hidden = need_weight(index, refs, "selector_hidden.weight", n_embd, sel_rank)?
-    let selector_prev = dflash_selector(index, refs, "selector_predecessor.weight", sel_rank, vocab)?
-    let selector_next = dflash_selector(index, refs, "selector_successor.weight", sel_rank, vocab)?
-    let q_dim = heads * head_dim
-    let kv_dim = kv_heads * head_dim
-    let conv_width = 4 * (n_embd / conv_group)
+    let selector_hidden = need_weight(index, refs, "selector_hidden.weight", n_embd, config.selector_rank)?
+    let selector_prev = dflash_selector(index, refs, "selector_predecessor.weight", config.selector_rank, config.n_vocab)?
+    let selector_next = dflash_selector(index, refs, "selector_successor.weight", config.selector_rank, config.n_vocab)?
+    let q_dim = config.heads * head_dim
+    let kv_dim = config.kv_heads * head_dim
+    let conv_width = 4 * (n_embd / config.conv_group_size)
 
     let layers: Vec<DFlashLayer> = []
-    for i in 0u32..layers_n {
+    for i in 0u32..config.layers {
         layers.push(DFlashLayer {
             attn_norm: need_vector(index, refs, "blk.$i.attn_norm.weight", n_embd)?,
             attn_conv_base: dflash_conv_base(index, refs, "blk.$i.attn_conv_base", n_embd)?,
@@ -223,25 +254,7 @@ pub fn DFlashModel.open(g: Gpu, path: str, target_cfg: Config) -> DFlashModel ne
     }
 
     DFlashModel {
-        config: DFlashConfig {
-            layers: layers_n,
-            n_embd: n_embd,
-            n_ff: n_ff,
-            heads: heads,
-            kv_heads: kv_heads,
-            head_dim: head_dim,
-            n_vocab: target_cfg.n_vocab,
-            rope_base: rope_base,
-            norm_eps: norm_eps,
-            swa_window: swa_window,
-            block_size: block_size,
-            conv_kernel_size: conv_kernel,
-            conv_group_size: conv_group,
-            selector_rank: sel_rank,
-            selector_top_k: sel_topk,
-            mask_token_id: mask_id,
-            target_layers: target_layers,
-        },
+        config: config,
         buf: buf,
         fc: fc,
         enc_output_norm: enc_output_norm,
