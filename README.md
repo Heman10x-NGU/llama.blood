@@ -485,12 +485,18 @@ Any API key works. [Use it from your tools](#use-it-from-your-tools) has the set
 | `POST /v1/messages/count_tokens` | Prompt size in tokens |
 | `GET /v1/models`, `GET /health` | The loaded model, and the number of running and waiting requests |
 
-Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request), `--agents 16` (requests that run at once, up to 64 for Inkling 2), `--chat-template`, `--no-think`, `--allow-origin URL`, and `--kv-cache-dir DIR` with `--kv-cache-size GB` (below).
+Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request), `--agents 16` (requests that run at once, up to 64 for Inkling 2), `--prefix-slots 1` (shared prompts kept in GPU memory, below), `--chat-template`, `--no-think`, `--allow-origin URL`, and `--kv-cache-dir DIR` with `--kv-cache-size GB` (below).
 
 **How requests share the GPU.** Requests that arrive within 5 ms of each other and start with the same tokens run together, and read the shared part together, up to 8 requests per read. A later request joins them when it starts with the same shared part and has at most 256 tokens after it. Every other request waits for the running group to end. Two cases to know:
 
 - A request that starts alone shares nearly its whole prompt with nobody, so a request with a different question waits for it, even when both have the same system prompt.
 - Agents with long private histories take turns.
+
+**Switching between prompts.** By default the GPU keeps one shared prompt, so requests that alternate between two prompts read each one again every time. `--prefix-slots N` keeps the last `N`. A new group reuses the slot with the longest match, or else replaces the least recently used one. Groups still run one at a time.
+
+- Each slot after the first takes memory for `--ctx` tokens, however short its prompt is: `ctx × layers × KV heads × head size × 4` bytes, which is 448 MiB for Llama 3.2 3B at `--ctx 4096`. The server does not start when the slots do not fit. A smaller `--ctx` makes room for more.
+- More prompts in turn than slots gain nothing, because each one is replaced before it comes back.
+- It works with `--kv-cache-dir`, and for GGUF models only.
 
 **Limits**
 
