@@ -37,6 +37,30 @@ test "bridge reports errors as text" {
     }
 }
 
+test "argmax reduces the whole vocabulary, including ties across subgroups" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let s = Shape { rows: 1, heads: 24, kv_heads: 8, head_dim: 128, chunk: 256 }
+        let ops = OpsPipes.open(g, s)?
+        let n: u32 = 4096
+        let logits = g.buffer(n.to_u64() * 4)?
+        let token = g.buffer(4)?
+        let input: Vec<u8> = []
+        for i in 0u32..n {
+            let value = if i == 513 || i == 4093 { 2.0f32 } else { 1.0f32 }
+            input.push_u32_le(value.to_bits())
+        }
+        logits.write(0, input)?
+        let e = g.begin()?
+        ops.enc_argmax(e, at(logits, 0), at(token, 0), 1, n)?
+        e.submit()?
+        let _ = e.wait()?
+        let output: [u8; 4] = [0; 4]
+        token.read(0, mut output)?
+        assert std.bytes.load_u32_le(output, 0) == 513
+    }
+}
+
 test "model file maps from the repo root" {
     provide { GpuSys } {
         let g = Gpu.open()?

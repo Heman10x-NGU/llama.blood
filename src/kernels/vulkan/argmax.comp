@@ -1,7 +1,7 @@
 #version 450
 #include "common.glsl"
 
-layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant, scalar) uniform PC {
     uint64_t logits;
@@ -11,8 +11,8 @@ layout(push_constant, scalar) uniform PC {
     uint pad;
 } pc;
 
-shared float sm_v[64];
-shared uint sm_i[64];
+shared float sm_v[gl_WorkGroupSize.x];
+shared uint sm_i[gl_WorkGroupSize.x];
 
 void main() {
     uint row = gl_WorkGroupID.x;
@@ -23,7 +23,7 @@ void main() {
 
     float bv = -3.402823466e+38;
     uint bi = 0xFFFFFFFFu;
-    for (uint i = tid; i < n4; i += 1024u) {
+    for (uint i = tid; i < n4; i += gl_WorkGroupSize.x) {
         vec4 v = z.d[i];
         uint base = i << 2;
         if (v.x > bv || (v.x == bv && base < bi)) { bv = v.x; bi = base; }
