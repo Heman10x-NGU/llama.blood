@@ -224,6 +224,7 @@ uint64_t bc_device_info(uint64_t dev, uint32_t what) {
         case 0: case 1: return d->total;
         case 2: return atomic_load(&d->allocated);
         case 5: return (uint64_t)getpagesize();
+        case 6: return 1; // mul_mm_dec takes more rows on the y axis of the grid
         default: return 0;
     }
 }

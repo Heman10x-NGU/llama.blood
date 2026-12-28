@@ -14,12 +14,15 @@ struct Run {
 // One row uses 4 warps with turns of 2 runs, because longer reads use the memory better. n_in is a multiple
 // of 256. With 256 threads or fewer, run c always goes into sum c % 8, and the 8 sums are added in order.
 // So a row gives the same bits alone as among 8 or 16 rows, and an agent the same tokens.
+// blockIdx.y counts further runs of M rows.
 template <class Q, uint32_t M, uint32_t T, uint32_t THREADS>
 static __device__ __forceinline__ void mul_mm_dec(const uint8_t *w, const float *x, float *y, const MmParams &p) {
     constexpr uint32_t N = (M + 7) / 8, V = 4 * T * N, W = THREADS / 32, TURN = M == 1 ? 2 : 1, SUMS = W * TURN;
     __shared__ float part[SUMS][32 * V];
     const uint32_t tid = threadIdx.x, lane = tid % 32, warp = tid / 32, g = lane / 4, t = lane % 4;
     const uint32_t o0 = blockIdx.x * 16 * T;
+    x += (size_t)blockIdx.y * M * p.n_in;
+    y += (size_t)blockIdx.y * M * p.n_out;
 
     const auto load = [&](Run<Q, T, N> &run, uint32_t c) {
 #pragma unroll

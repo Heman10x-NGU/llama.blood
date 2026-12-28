@@ -7,7 +7,7 @@
 // last. Grid is groups, block is threads per group.
 //
 //   kernel               arguments by index                                         grid; block
-//   mul_mm_dec_*_r{1,8,16}  w x y MmParams                                          n_out/16 (r16: n_out/32); r1 128,
+//   mul_mm_dec_*_r{1,8,16}  w x y MmParams                                          n_out/16 (r16: n_out/32), ceil(n_rows/r); r1 128,
 //                                                                                   r16 256, r8 512 for Q4_0 and Q4_1, else 256
 //   mul_mm_pre_*         w x y MmParams                                             ceil(n_out/64), ceil(n_rows/64); 256
 //   embed_*              tokens w out VecParams{n_in, n, row_bytes}                 ceil(n_in/256), n; 256
