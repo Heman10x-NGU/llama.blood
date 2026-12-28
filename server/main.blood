@@ -89,6 +89,7 @@ priv fn open_kv(g: bcpp.Gpu, m: bcpp.Model, dir: str, limit: u64, reserve: u64) 
 pub fn Engine.open(path: str, ctx: u32, tail: u32, agents: u32, template: str, no_think: bool, kv_dir: str, kv_limit: u64, kv_reserve: u64) -> Engine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
     let g = bcpp.Gpu.open()?
     let m = bcpp.Model.open(g, path)?
+    m.pack(g)?
     let tok = bcpp.Tokenizer.from_head(m.head)?
     tok.check_model(m.config.n_vocab)?
     let style = bcpp.chat_style_for(m.head, template)?

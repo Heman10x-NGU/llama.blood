@@ -96,6 +96,49 @@ pub fn Model.open(g: Gpu, path: str) -> Model needs { GpuSys } fails { GpuError 
     }
 }
 
+/// The `ggml_type` of a Q4_0 matrix that `Model.pack` has reordered. No file has it.
+pub const Q4_0_PACKED: u32 = 0x8000_0002
+
+/// Whether `t` is Q4_0 and splits into whole, aligned tiles of 8 rows by 128 inputs (kernels/cuda/matmul.cu).
+pub fn packable(t: TensorRef) -> bool { t.ggml_type == 2 && t.off % 16 == 0 && t.n_in % 128 == 0 && t.n_out % 8 == 0 }
+
+/// Reorders the Q4_0 matrices of the layers in GPU memory, in place, so that the CUDA kernels read them in
+/// aligned loads. Results keep their bits, and other tensors stay as they are. Does nothing on Metal.
+pub fn Model.pack(mut m: Model, g: Gpu) needs { GpuSys } fails { GpuError } {
+    if g.info(6) != 1 { return }
+    let pipe = g.pipeline("pack_q4_0", [])?
+    for i in 0u64..m.weights.layers.len() {
+        let ly = m.weights.layers[i]
+        ly.attn_q = pack_one(g, pipe, m.buf, ly.attn_q)?
+        ly.attn_k = pack_one(g, pipe, m.buf, ly.attn_k)?
+        ly.attn_v = pack_one(g, pipe, m.buf, ly.attn_v)?
+        ly.attn_output = pack_one(g, pipe, m.buf, ly.attn_output)?
+        ly.ffn_gate = pack_one(g, pipe, m.buf, ly.ffn_gate)?
+        ly.ffn_up = pack_one(g, pipe, m.buf, ly.ffn_up)?
+        ly.ffn_down = pack_one(g, pipe, m.buf, ly.ffn_down)?
+        m.weights.layers[i] = ly
+    }
+}
+
+priv fn pack_one(g: Gpu, pipe: Pipe, w: Buf, t: TensorRef) -> TensorRef needs { GpuSys } fails { GpuError } {
+    if !packable(t) { return t }
+    let bytes = t.n_out.to_u64() * t.row_bytes.to_u64()
+    let raw = g.buffer(bytes)?
+    defer raw.release()
+    raw.copy_from(0, w, t.off, bytes)?
+    let e = g.begin()?
+    e.pipe(pipe)?
+    e.buf(0, raw, 0)?
+    e.buf(1, w, t.off)?
+    e.params(2, [t.n_in, t.n_out, 0u32, t.row_bytes])?
+    e.dispatch([(t.n_in / 32 * t.n_out + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e.submit()?
+    let _span = e.wait()?
+    let packed = t
+    packed.ggml_type = Q4_0_PACKED
+    packed
+}
+
 /// The text `blood_cpp info` prints. Floats print as their `to_bits()` integers.
 pub fn Model.info_text(m: Model) -> str {
     let c = m.config

@@ -10,6 +10,7 @@
 //   mul_mm_dec_*_r{1,8,16}  w x y MmParams                                          n_out/16 (r16: n_out/32); r1 128,
 //                                                                                   r16 256, r8 512 for Q4_0 and Q4_1, else 256
 //   mul_mm_pre_*         w x y MmParams                                             ceil(n_out/64), ceil(n_rows/64); 256
+//   pack_q4_0            raw w MmParams                                             ceil(n_in*n_out/32/256); 256
 //   embed_*              tokens w out VecParams{n_in, n, row_bytes}                 ceil(n_in/256), n; 256
 //   rms_norm             x w out NormParams                                         n; 256
 //   add_rms_norm         x res w out NormParams                                     n; 256
