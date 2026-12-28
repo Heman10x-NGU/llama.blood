@@ -41,6 +41,10 @@ compile_spv add             elem.comp -DOP=0
 compile_spv sigmoid_mul     elem.comp -DOP=2
 compile_spv logit_softcap   logit_softcap.comp
 compile_spv argmax          argmax.comp
+compile_spv tap_copy        tap_copy.comp
+compile_spv dflash_conv     dflash_conv.comp
+compile_spv topk16          topk16.comp
+compile_spv dflash_select   dflash_select.comp
 
 # Matmul decode & prefill for each quant type
 for pair in "q4_0:2" "q4_1:3" "q4_K:12" "q6_K:14" "q8_0:8" "f16:1" "bf16:30"; do
@@ -57,6 +61,7 @@ compile_spv "mul_mm_dec_coop_q4_K_r16" matmul_dec_coop_q4k.comp -DQTYPE=12 -DBM=
 compile_spv attn_prefix  attn_prefix.comp
 compile_spv attn_tail    attn_tail.comp
 compile_spv attn_prefill attn_prefill.comp
+compile_spv attn_prefill_dflash attn_prefill.comp -DDFLASH
 compile_spv attn_merge   attn_merge.comp
 
 python3 - "$tmp" > "$tmp/kernels_spv.h" <<'PY'
