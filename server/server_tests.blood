@@ -135,6 +135,24 @@ test "a prompt goes to the slot it matches, or else to the least recently used o
     assert pick_prefix(of(3), [], of(4)) is .None
 }
 
+priv fn slot(toks: [u32]) -> Parked { Parked { toks: toks.to_vec(), used: if toks.is_empty() { 0 } else { 7 } } }
+
+test "an empty slot is used before a match that would lose a long tail" {
+    // Two agents with the same tool list: 1,300 of 2,000 tokens are shared.
+    let a: Vec<u32> = Vec.filled(2000, 1)
+    let b = a.clone()
+    for i in 1300u64..2000 { b[i] = 2 }
+    assert pick_prefix(a, [slot(of(3)), slot([])], b) is .Some(1)
+    assert pick_prefix(of(3), [slot(a), slot([])], b) is .Some(1)
+    assert pick_prefix([], [slot(a)], b) is .None
+    // Without an empty slot the longest match is reused.
+    assert pick_prefix(a, [slot(of(3))], b) is .None
+    assert pick_prefix(of(3), [slot(a)], b) is .Some(0)
+    // Losing up to REST_MAX tokens is still a match.
+    assert pick_prefix(a, [slot([])], a.view_of()[0..2000 - REST_MAX]) is .None
+    assert pick_prefix(a, [slot([])], a.view_of()[0..1999 - REST_MAX]) is .Some(0)
+}
+
 /// Queues a greedy request with 700 prompt tokens that depend on `seed`.
 priv fn queue(mut en: Engine, id: u64, seed: u32) fails { Refused } {
     let prompt: Vec<u32> = [1000 + ((i + seed) * 7919) % 20000 for i in 0u32..700]

@@ -492,11 +492,11 @@ Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request)
 - A request that starts alone shares nearly its whole prompt with nobody, so a request with a different question waits for it, even when both have the same system prompt.
 - Agents with long private histories take turns.
 
-**Switching between prompts.** By default the GPU keeps one shared prompt, so requests that alternate between two prompts read each one again every time. `--prefix-slots N` keeps the last `N`. A new group reuses the slot with the longest match, or else replaces the least recently used one. Groups still run one at a time.
+**Switching between prompts.** By default the GPU keeps one shared prompt, so requests that alternate between two prompts read each one again every time. `--prefix-slots N` keeps the last `N`. A new group reuses the slot with the longest match, or else replaces the least recently used one. When a match would drop more than 256 tokens of its slot, the group takes an empty slot instead, if there is one. Groups still run one at a time.
 
 - Each slot after the first takes memory for `--ctx` tokens, however short its prompt is: `ctx × layers × KV heads × head size × 4` bytes, which is 448 MiB for Llama 3.2 3B at `--ctx 4096`. The server does not start when the slots do not fit. A smaller `--ctx` makes room for more.
 - More prompts in turn than slots gain nothing, because each one is replaced before it comes back.
-- It works with `--kv-cache-dir`, and for GGUF models only.
+- It works with `--kv-cache-dir`, and for GGUF models only. A prompt that lost its slot may be read again on the GPU even with `--kv-cache-dir`, because blocks load from disk only when the part still in GPU memory ends at a multiple of 256 tokens.
 
 **Limits**
 

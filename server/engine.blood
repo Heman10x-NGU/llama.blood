@@ -118,17 +118,24 @@ pub fn can_join(prompt: [u32], shared: [u32], rest_max: u64) -> bool {
 }
 
 /// The parked prefix to run `want` on, or `.None` to stay on `active`: the longest match among those that
-/// lose at most half of their tokens to it, or else the least recently used one.
+/// lose at most half of their tokens to it, or else the least recently used one. An empty slot, when there
+/// is one, takes `want` instead of a match that would lose more than `REST_MAX` tokens.
 pub fn pick_prefix(active: [u32], parked: [Parked], want: [u32]) -> Option<u64> {
     let best: Option<u64> = .None
     let most = common_prefix(active, want)
+    let lost = active.len() - most
     if 2 * most < active.len() { most = 0 }
     for i in 0u64..parked.len() {
         let n = common_prefix(parked[i].toks, want)
         if n > most && 2 * n >= parked[i].toks.len() {
             best = .Some(i)
             most = n
+            lost = parked[i].toks.len() - n
         }
+    }
+    if most > 0 && lost > REST_MAX {
+        if active.is_empty() { return .None }
+        for i in 0u64..parked.len() { if parked[i].toks.is_empty() { return .Some(i) } }
     }
     if most > 0 || active.is_empty() || parked.is_empty() { return best }
     let old: u64 = 0
@@ -259,7 +266,7 @@ priv fn Engine.use_prefix(mut en: Engine, want: [u32]) {
     let held = en.shared.view_of()[0..en.gr[0].prefix_len.to_u64()].to_vec()
     let .Some(i) = pick_prefix(held, en.parked, want) else { return }
     en.shared = en.parked[i].toks.clone()
-    en.parked[i] = Parked { toks: held, used: en.steps }
+    en.parked[i] = Parked { toks: held, used: if held.is_empty() { 0 } else { en.steps } }
     en.gr[0].swap_prefix(i, en.shared.len().to_u32())
     // Blocks of this prefix that are on disk already are found there again.
     en.kv_saved = 0
