@@ -28,8 +28,8 @@ import time
 import modal
 
 CUDA_TAG = "12.9.1-devel-ubuntu24.04"
-BLOOD = "0.0.22"
-BLOOD_SHA256 = "f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b"
+BLOOD = "0.0.25"
+BLOOD_SHA256 = "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
 LLAMA_TAG = "b13707"
 LLAMA_COMMIT = "6db905fd7330a1684474c418282effaf8f418a6a"
 # The nightly image just before vLLM commit 99bbe6c20f, the reference that notes/architecture.md reads.

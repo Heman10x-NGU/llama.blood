@@ -69,7 +69,7 @@ pub fn chat_style_for(head: [u8], name: str) -> ChatStyle fails { GpuError } {
     }
     let template = gguf.get_str(head, "tokenizer.chat_template") ?? ""
     let .Some(s) = chat_style(template) else {
-        if template.contains("[INST]") { fail GpuError { message: "this version of the Mistral chat template is not supported" } }
+        if template.contains("[INST]") { fail GpuError { message: "this version of the Mistral chat template is not supported (pass --chat-template mistral to force the Tekken [INST] format)" } }
         fail GpuError { message: "cannot tell the chat template of this model, use --chat-template $CHAT_TEMPLATE_NAMES" }
     }
     s

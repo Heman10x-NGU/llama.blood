@@ -2,13 +2,13 @@
 
 # llama.blood
 
-**LLM inference written from scratch in [Blood `0.0.22`](https://github.com/anomalyco/blood), on Apple Metal and NVIDIA CUDA**
+**LLM inference written from scratch in [Blood `0.0.25`](https://github.com/anomalyco/blood), on Apple Metal and NVIDIA CUDA**
 
 Reads GGUF files and raw Inkling 2 Mini checkpoints · A CLI with no network code · An OpenAI and Anthropic API server · Up to **64 agents** on one shared prompt ([Inkling 2 Mini benchmarks](#inkling-2-mini-on-cuda))
 
 <p>
   <a href="https://github.com/Heman10x-NGU/llama.blood/stargazers"><img src="https://img.shields.io/github/stars/Heman10x-NGU/llama.blood?style=flat-square&color=E81728" alt="GitHub stars"></a>
-  <img src="https://img.shields.io/badge/Blood-0.0.22-E81728?style=flat-square" alt="Blood 0.0.22">
+  <img src="https://img.shields.io/badge/Blood-0.0.25-E81728?style=flat-square" alt="Blood 0.0.25">
   <img src="https://img.shields.io/badge/Apple_Silicon-Metal-111111?style=flat-square" alt="Apple Silicon Metal">
   <img src="https://img.shields.io/badge/NVIDIA-CUDA_PTX-111111?style=flat-square" alt="NVIDIA CUDA PTX">
   <img src="https://img.shields.io/badge/Inkling_2_Mini-26.4B_MoE-E81728?style=flat-square" alt="Inkling 2 Mini 26.4B MoE">
@@ -34,7 +34,7 @@ Reads GGUF files and raw Inkling 2 Mini checkpoints · A CLI with no network cod
 
 ---
 
-**`llama.blood`** is an LLM inference engine written in [Blood `0.0.22`](https://github.com/anomalyco/blood), with its own Metal and CUDA/PTX kernels (zero Python, zero PyTorch). It runs **Llama 3.2, Llama 3.1 8B, Qwen3, and Mistral Nemo 12B** from unmodified GGUFs on Apple Metal and NVIDIA CUDA (up to 16 shared-prefix agents), and **[Inkling 2 Mini](#inkling-2-mini-on-cuda) (26.4B Looped MoE, 128 experts, 163,840 context)** directly from original Hugging Face NVFP4/MXFP8 weights on NVIDIA RTX PRO 6000 Blackwell and H100 (up to **64 concurrent agents**, **`6,722 tok/s`** peak engine, **`3,640 tok/s`** over HTTP on a 32K repo, **`584 tok/s`** single-stream on H100).
+**`llama.blood`** is an LLM inference engine written in [Blood `0.0.25`](https://github.com/anomalyco/blood), with its own Metal and CUDA/PTX kernels (zero Python, zero PyTorch). It runs **Llama 3.2, Llama 3.1 8B, Qwen3, and Mistral Nemo 12B** from unmodified GGUFs on Apple Metal and NVIDIA CUDA (up to 16 shared-prefix agents), and **[Inkling 2 Mini](#inkling-2-mini-on-cuda) (26.4B Looped MoE, 128 experts, 163,840 context)** directly from original Hugging Face NVFP4/MXFP8 weights on NVIDIA RTX PRO 6000 Blackwell and H100 (up to **64 concurrent agents**, **`6,722 tok/s`** peak engine, **`3,640 tok/s`** over HTTP on a 32K repo, **`584 tok/s`** single-stream on H100).
 
 - **Two small binaries:** on macOS, the CLI is 1.3 MB (`1,331,718` bytes) with its Metal shaders inside, and the server is 2.0 MB.
 - **Unmodified GGUF files** from Hugging Face: Llama 3.2, Llama 3.1, Qwen3, and [Mistral Nemo](#mistral), with `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `BF16` weights.
@@ -42,8 +42,9 @@ Reads GGUF files and raw Inkling 2 Mini checkpoints · A CLI with no network cod
 - **Checked against references:** every kernel is compared with NumPy, and greedy tokens with `llama-server b13707`. See [Verification](#verification).
 
 ## Quick start
+> For WSL2, see the [GPU setup notes](#wsl2-with-an-nvidia-gpu) before running the Linux commands below.
 
-You need [Blood `0.0.22`](https://github.com/anomalyco/blood) and either a Mac with Apple Silicon and macOS 15 or later, or x86-64 Linux with an NVIDIA GPU and `nvcc`.
+You need [Blood `0.0.25`](https://github.com/anomalyco/blood) and either a Mac with Apple Silicon and macOS 15 or later, or x86-64 Linux with an NVIDIA GPU and `nvcc`.
 
 ```sh
 git clone https://github.com/Heman10x-NGU/llama.blood && cd llama.blood
@@ -373,6 +374,14 @@ Greedy tokens on CUDA are compared with `llama-server` on the same weights store
 
 ---
 
+## WSL2 with an NVIDIA GPU
+
+Run the [quick start](#quick-start) inside WSL2 with Linux builds of Blood, Clang, LLD and the CUDA Toolkit. You also need Git, a host C++ compiler and `xxd`. Check that `nvidia-smi -L` lists your GPU and `nvcc --version` reports the Linux toolkit. If the driver utility is outside your path, try `/usr/lib/wsl/lib/nvidia-smi -L`.
+
+If you cloned with Windows Git before the LF rules were added, pulling may leave CRLF in existing files. Run `git ls-files --eol tools/build_cuda.sh src/package.blood tests/expected/info_1b.txt`. If you see `w/crlf`, make a fresh clone in a separate directory and keep your original checkout until you have transferred any local work.
+
+For an RTX 4090 alone, you can use `BC_ARCHS=89 bash tools/build_cuda.sh` in place of the default kernel build. After building both binaries, run `./blood_cpp selfcheck` and `bash tests/check_seal.sh`. Use Linux paths for models, such as `/mnt/c/models/model.gguf` for a file on the Windows C drive.
+
 ## Build, test, and more commands
 
 On a Mac, add Blood to your path with `export PATH="$HOME/.blood/bin:$PATH"`. On Linux, run `bash tools/build_cuda.sh` before each build that follows a kernel change. `bench/modal_cuda.py` has the full list of Linux packages.
@@ -454,7 +463,7 @@ bash tests/fetch_models_v2.sh mistral   # Mistral Nemo Instruct 2407, 12B, Q4_K_
 ./blood_cpp generate models/nemo-12b-q4_k_m.gguf --chat --prompt "Name three rivers." -n 200
 ```
 
-The loader goes by the file's metadata, not its name. A Mistral file runs when its architecture is `llama`, its tokenizer is Tekken (`tokenizer.ggml.pre` is `tekken`), and its weights are in a supported format. `--chat` and the server also need a template that writes `[INST]` with no space after it and has no `[SYSTEM_PROMPT]`. We checked only Mistral Nemo, on Metal and CUDA.
+The loader goes by the file's metadata, not its name. A Mistral file runs when its architecture is `llama`, its tokenizer is Tekken (`tokenizer.ggml.pre` is `tekken`), and its weights are in a supported format. `--chat` and the server also need a template that writes `[INST]` with no space after it and has no `[SYSTEM_PROMPT]` (or pass `--chat-template mistral`). We checked only Mistral Nemo, on Metal (20/20 greedy parity on M1 Max) and CUDA (RTX 4090, 16/20 greedy parity against `llama-server` on the same quantized file because `llama.cpp`'s CUDA kernels round quantized products; 1,279/1,280 tokens match an exact float32 reference).
 
 These stop with an error: files with a SentencePiece tokenizer (such as Mistral 7B), sliding-window attention, mixtures of experts (Mixtral), the `mistral3` architecture, and requests with tools.
 
@@ -502,7 +511,7 @@ Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request)
 
 ## v1 scope and contributing
 
-v1 runs on **Apple Silicon (Metal)** and **x86-64 Linux with an NVIDIA GPU (CUDA)**. The CUDA build targets the A100, L4, and H100 generations, and we tested it on the L4 and H100. Checked models are Llama 3.2 (`1B`, `3B`), Llama 3.1 (`8B`), Qwen3 (`0.6B` and `4B`, and `32B` on CUDA), and Mistral Nemo (`12B`). It has an FP16 KV cache, greedy or sampled decoding, Llama 3, Qwen3, and Mistral Nemo chat templates, and up to 16 agents on one prefix.
+v1 runs on **Apple Silicon (Metal)** and **x86-64 Linux with an NVIDIA GPU (CUDA)**. The CUDA build targets the A100, L4, and H100 generations, and we tested it on the L4, H100, and RTX 4090. Checked models are Llama 3.2 (`1B`, `3B`), Llama 3.1 (`8B`), Qwen3 (`0.6B` and `4B`, and `32B` on CUDA), and Mistral Nemo (`12B`). It has an FP16 KV cache, greedy or sampled decoding, Llama 3, Qwen3, and Mistral Nemo chat templates, and up to 16 agents on one prefix.
 
 The code base is small, so it is easy to fork and extend. We welcome PRs for:
 
