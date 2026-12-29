@@ -38,6 +38,8 @@ pub struct Graph {
     priv inv_freq: Buf
     priv shared_k: Buf
     priv shared_v: Buf
+    /// K and V of each parked prefix, as large as `shared_k` and `shared_v`.
+    priv parked: Vec<(Buf, Buf)>
     priv tail_k: Buf
     priv tail_v: Buf
     priv x: Buf
@@ -169,6 +171,7 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
         inv_freq: inv_freq,
         shared_k: g.buffer(shared_bytes)?,
         shared_v: g.buffer(shared_bytes)?,
+        parked: [],
         tail_k: g.buffer(tail_bytes)?,
         tail_v: g.buffer(tail_bytes)?,
         x: g.buffer(nb * e * 4)?,
@@ -345,6 +348,30 @@ pub fn Graph.truncate(mut gr: Graph, n: u32) fails { GpuError } {
 
 /// Empties the shared cache.
 pub fn Graph.reset(mut gr: Graph) { gr.prefix_len = 0 }
+
+/// Makes `n` more shared caches, empty and parked. Fails when the GPU has no room for them.
+pub fn Graph.add_prefixes(mut gr: Graph, n: u32) needs { GpuSys } fails { GpuError } {
+    let half = gr.kv_bytes(gr.cap_p) / 2
+    let (used, most) = (gr.g.info(2), gr.g.info(1))
+    if used + 2 * n.to_u64() * half > most { fail GpuError { message: "${used / 1_000_000} of ${most / 1_000_000} MB are in use" } }
+    let made: Vec<Buf> = []
+    for _i in 0u32..n {
+        let (k, v) = (gr.g.buffer(half)?, gr.g.buffer(half)?)
+        made.push(k)
+        made.push(v)
+        gr.parked.push((k, v))
+    }
+    gr.g.resident(made)?
+}
+
+/// Parks the shared cache in place `i` and takes up the one that was there, which holds `n` tokens.
+pub fn Graph.swap_prefix(mut gr: Graph, i: u64, n: u32) {
+    let (k, v) = gr.parked[i]
+    gr.parked[i] = (gr.shared_k, gr.shared_v)
+    gr.shared_k = k
+    gr.shared_v = v
+    gr.prefix_len = n
+}
 
 /// Bytes of K and V for `n` tokens of the shared cache, as `export_block` lays them out.
 pub fn Graph.kv_bytes(gr: Graph, n: u32) -> u64 {

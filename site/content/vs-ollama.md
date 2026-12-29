@@ -10,13 +10,13 @@ llama.blood is a 2.3 MB engine with its own GPU kernels. Ollama is a 243 MB mode
 | GPU kernels | **Its own Metal and PTX Tensor Core code** | From llama.cpp and MLX |
 | Your existing GGUF | **Pass the path** | Write a Modelfile and run `ollama create` |
 | Background service | **None. It runs while you run it** | The app keeps a server running |
-| CLI without network code | **Yes, 0 network symbols** | No, the CLI calls the server |
+| CLI without network code | **Yes, 0 network symbols** ([Windows: only `closesocket`](./privacy.html)) | No, the CLI calls the server |
 | Several requests at once | Up to 16 that read one shared prompt together | Set with `OLLAMA_NUM_PARALLEL` |
-| Prompt cache after a restart | GGUF, with `--kv-cache-dir` | [MLX models](https://github.com/ollama/ollama/releases/tag/v0.40.22) |
+| Prompt cache after a restart | GGUF, with `--kv-cache-dir` on macOS and Linux | [MLX models](https://github.com/ollama/ollama/releases/tag/v0.40.22) |
 | NVIDIA on headless Linux | Yes, tested on L4 and H100 | Yes |
 | APIs | OpenAI and Anthropic | OpenAI, Anthropic, and its own |
 | First run | Build from source, then download a GGUF | **Install the app and run a model by name** |
-| Platforms | Apple Silicon, NVIDIA on Linux | **Also Windows, AMD, CPU, and Docker** |
+| Platforms | Apple Silicon, NVIDIA on Linux or Windows x64 (experimental on Windows) | **Also AMD, CPU, and Docker** |
 | Models | Llama 3.1, Llama 3.2, Qwen3 | **A large library** |
 | License | MIT | MIT |
 
@@ -34,4 +34,4 @@ Then change your client’s base URL from port 11434 to `http://127.0.0.1:8080`,
 
 ## Choose this if
 
-Choose llama.blood if you keep your own GGUF files, run [agents on a shared prompt](./agents.html), or want a small engine you can read. Choose Ollama if you want one command to pull any model, or you need Windows.
+Choose llama.blood if you keep your own GGUF files, run [agents on a shared prompt](./agents.html), or want a small engine you can read. Choose Ollama if you want one command to pull any model.

@@ -8,6 +8,7 @@ Install [Blood 0.0.25](https://github.com/anomalyco/blood) and check that `blood
 
 - On a Mac, you need Apple Silicon and macOS 15 or later.
 - On Linux, you need x86-64 with an NVIDIA GPU, CUDA driver, `nvcc`, and `xxd`. The build targets A100, L4, and H100 generations. We tested L4 and H100.
+- On Windows x64 (experimental), you need an NVIDIA GPU and the tools in the [Windows steps](./download.html#windows-x64-with-nvidia-cuda-experimental). Run every command below in the Git Bash described there, and add `.exe` to both output names.
 
 Fetch the source and packages.
 
@@ -17,7 +18,7 @@ cd llama.blood
 blood pkg fetch
 ```
 
-On Linux only, compile the CUDA kernels. Repeat this step after changing them.
+On Linux and Windows, compile the CUDA kernels. Repeat this step after changing them.
 
 ```sh
 bash tools/build_cuda.sh
@@ -61,6 +62,6 @@ This streams one reply and exits. Use `--file prompt.txt` in place of `--prompt`
 | Symptom | Check |
 | --- | --- |
 | Blood can’t verify a locked dependency | Run `blood pkg fetch` from the repository root. |
-| Linux can’t find `kernels_fatbin.h` | Check `nvcc` and `xxd`, then run `bash tools/build_cuda.sh` before rebuilding. |
+| Linux or Windows reports that the CUDA kernels are missing | Check `nvcc` and `xxd`, then run `bash tools/build_cuda.sh` before rebuilding. |
 
-The [platform instructions](./download.html) separate the Mac and Linux builds. If the model fails to load, compare its architecture with the [tested files](./models.html).
+The [platform instructions](./download.html) separate the Mac, Linux, and Windows builds. If the model fails to load, compare its architecture with the [tested files](./models.html).

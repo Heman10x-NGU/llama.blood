@@ -1,5 +1,18 @@
 namespace bcpp
 
+test "Windows rejects Inkling 2 before reading weights or looking up kernels" {
+    if std.os.target() is .Windows {
+        provide { GpuSys, std.sys.Host } {
+            let g = Gpu.open()?
+            let msg = try {
+                let _m = InkModel.open(g, "missing-inkling-model", "", false)?
+                "accepted"
+            } catch { GpuError { message } => message }
+            assert msg == "Inkling 2 models are not supported on Windows yet"
+        }
+    }
+}
+
 priv const F32_4: str = "{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]}"
 
 /// The error of a header with this text and 16 bytes of data, or empty when it is good.

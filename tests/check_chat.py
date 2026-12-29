@@ -1,13 +1,13 @@
-"""PR 1 chat template check. Usage (from the repo root): check_chat.py MODEL
+"""PR 1 chat template check. Usage (from the repo root): check_chat.py MODEL [--own]
 
-MODEL is a Llama 3 file. For each conversation below, our prompt tokens (`gate1_run chat-ids`)
-must equal llama-server b13707's `/apply-template` (with `date_string: "26 Jul 2024"`) followed
-by `/tokenize` with BOS added. The conversations are system plus user, user only, a three-turn
-chat, and text with extra spaces and newlines that the template trims.
+MODEL is a Llama 3 file, or with --own any file whose own template we support. For each
+conversation below, our prompt tokens (`gate1_run chat-ids`) must equal llama-server
+b13707's `/apply-template` (with `date_string: "26 Jul 2024"`) followed by `/tokenize` with BOS added. The conversations are system plus user, user only, a three-turn
+chat, and text with extra spaces and newlines that the Llama 3 template trims.
 
-ChatML and Gemma markers are not in a Llama vocabulary, so for those two the rendered text is
-compared instead: `gate1_run chat-text` against llama-server's built-in `chatml` and `gemma`
-templates (`--no-jinja`). Gemma's BOS comes from the tokenizer, so ours has it in front.
+Without --own, ChatML and Gemma are checked too. Their markers are not in a Llama vocabulary, so
+for those two the rendered text is compared instead: `gate1_run chat-text` against
+llama-server's built-in `chatml` and `gemma` templates (`--no-jinja`). Gemma's BOS comes from the tokenizer, so ours has it in front.
 
 Any failure exits nonzero. The last line is PASS or FAIL.
 """
@@ -73,7 +73,7 @@ def ours(cmd, model, chat, tmp, template):
     return json.loads(r.stdout.strip().splitlines()[-1])
 
 
-def check_llama3(model, tmp):
+def check_own(model, tmp):
     bad = 0
     port = free_port()
     srv = start_server(model, port, [])
@@ -83,10 +83,10 @@ def check_llama3(model, tmp):
             want = post(port, "/tokenize", {"content": text, "add_special": True, "parse_special": True})["tokens"]
             got = ours("chat-ids", model, chat, tmp, "")
             if got == want:
-                print(f"ok  llama3 {name}: {len(got)} tokens match")
+                print(f"ok  own {name}: {len(got)} tokens match")
             else:
                 i = next((k for k in range(min(len(got), len(want))) if got[k] != want[k]), min(len(got), len(want)))
-                print(f"BAD llama3 {name}: first difference at {i}: ours {got[i:i + 6]}, server {want[i:i + 6]}")
+                print(f"BAD own {name}: first difference at {i}: ours {got[i:i + 6]}, server {want[i:i + 6]}")
                 bad += 1
     finally:
         srv.terminate()
@@ -114,14 +114,16 @@ def check_text(model, tmp, template, bos):
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit("usage: check_chat.py MODEL")
+    own = sys.argv[2:] == ["--own"]
+    if len(sys.argv) != 2 and not own:
+        sys.exit("usage: check_chat.py MODEL [--own]")
     model = sys.argv[1]
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            bad = check_llama3(model, tmp)
-            bad += check_text(model, tmp, "chatml", "")
-            bad += check_text(model, tmp, "gemma", "<|begin_of_text|>")
+            bad = check_own(model, tmp)
+            if not own:
+                bad += check_text(model, tmp, "chatml", "")
+                bad += check_text(model, tmp, "gemma", "<|begin_of_text|>")
         ok = bad == 0
     except Exception as ex:
         print(f"FAIL: {ex}")

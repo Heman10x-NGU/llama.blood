@@ -76,7 +76,7 @@ To batch together, each request must have at most 256 tokens after the shared pa
 
 Stop the first server before reusing its port.
 
-The KV cache holds the model’s memory of earlier tokens. To reuse it after a restart, start the server with a private cache directory.
+The KV cache holds the model’s memory of earlier tokens. To reuse it after a restart, start the server with a private cache directory. This works on macOS and Linux. The Windows server refuses the flag.
 
 ```sh
 ./llama-blood-server models/l32-3b-q4_0.gguf \
@@ -98,7 +98,7 @@ The default limit is 20 GB. The server evicts the least recently used files firs
 | `--chat-template` | Detect from GGUF | Choose a template by name. A template alone can’t add a model architecture. |
 | `--no-think` | Off | Skip Qwen3’s thinking preamble. |
 | `--allow-origin` | None | Repeat for each browser origin you trust. |
-| `--kv-cache-dir` | Off | Enable the disk cache in this directory. |
+| `--kv-cache-dir` | Off | Enable the disk cache in this directory. macOS and Linux only. |
 | `--kv-cache-size` | 20 | Limit cache size in decimal GB. |
 
 ## Routes
