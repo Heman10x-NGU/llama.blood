@@ -117,11 +117,13 @@ static __device__ __forceinline__ void rope(const float *q_in, float *q_out, con
     q_out[at] = r.x;
     q_out[at + step] = r.y;
 }
+#define NO_ROW 0xFFFFFFFFu // the row_base of an idle row, which stores nothing
 template <bool SPLIT>
 static __device__ __forceinline__ void store(const float *k, const float *v, __half *k_cache, __half *v_cache, const float *inv_freq,
                                              const uint32_t *pos, const uint32_t *row_base, const RopeParams &p) {
     const uint32_t half_d = p.head_dim / 2, x = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
     if (x >= p.n_heads * half_d) return;
+    if (row_base[row] == NO_ROW) return;
     const uint32_t g = x / half_d, i = x % half_d, step = SPLIT ? half_d : 1, d = SPLIT ? i : 2 * i;
     const size_t src = ((size_t)row * p.n_heads + g) * p.head_dim + d;
     const float2 r = rot_pair(k[src], k[src + step], inv_freq[i], pos[row]);
@@ -157,6 +159,7 @@ static __device__ __forceinline__ void store_q8(const float *k, const float *v, 
                                                 const uint32_t *pos, const uint32_t *row_base, const RopeParams &p) {
     const uint32_t half_d = p.head_dim / 2, x = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
     if (x >= p.n_heads * half_d) return;
+    if (row_base[row] == NO_ROW) return;
     const uint32_t g = x / half_d, i = x % half_d, step = SPLIT ? half_d : 1, d = SPLIT ? i : 2 * i;
     const size_t src = ((size_t)row * p.n_heads + g) * p.head_dim + d;
     const float2 r = rot_pair(k[src], k[src + step], inv_freq[i], pos[row]);

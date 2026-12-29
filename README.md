@@ -508,6 +508,13 @@ Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request)
 - More prompts in turn than slots gain nothing, because each one is replaced before it comes back.
 - It works with `--kv-cache-dir`, and for GGUF models only. A prompt that lost its slot may be read again on the GPU even with `--kv-cache-dir`, because blocks load from disk only when the part still in GPU memory ends at a multiple of 256 tokens.
 
+**Different prompts together (`--own-prompts`, CUDA).** Requests then run at the same time even when they share almost nothing. Each prompt goes into the private tail of its row, up to three quarters of `--tail`, and stays there after the reply. The next request that starts with the same tokens reads only the new ones. New prompts are read one after another while the other requests go on.
+
+- `--ctx` must have room for the longest prompt, and `--tail` for the prompt and the reply. For example: `--agents 4 --ctx 5120 --tail 6144 --own-prompts`.
+- Memory grows with `--agents` times `--tail`. `--tail-q8` takes about half of it.
+- With more conversations than `--agents`, the least recently used prompt is dropped and read again when it comes back.
+- It does not work with `--prefix-slots` or Inkling 2. When all requests share one long prompt, leave it off.
+
 **Limits**
 
 - The prompt tokens after the shared part and the reply together fit in `--tail`, so a reply has at most 1,024 tokens by default. Longer ones end with `length` or `max_tokens`. A larger `--tail` takes more memory for each agent.

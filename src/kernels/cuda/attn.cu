@@ -259,20 +259,22 @@ static __device__ __forceinline__ void attn_prefix(const float *q, const __half 
                        StorePart{part_o + out * D, part_ms + out, B, c.heads, D});
 }
 
-// Grid: (KV heads, agents). Writes part p.n_prefix_parts.
+// Grid: (KV heads, agents, chunks of the longest tail). Writes parts p.n_prefix_parts and up. With one chunk, it holds the
+// whole tail. A tail of up to c.chunk tokens gives the same bits either way.
 #define TAIL_THREADS 128u // matches enc_attn_tail.blood
-static __device__ __forceinline__ CacheF16 tail_cache(const __half *p, size_t at, size_t) { return {p + at}; }
-static __device__ __forceinline__ CacheQ8 tail_cache(const uint8_t *p, size_t at, size_t n) {
+static __device__ __forceinline__ CacheF16 tail_cache(const __half *p, size_t at, size_t, size_t from) { return {p + at + from}; }
+static __device__ __forceinline__ CacheQ8 tail_cache(const uint8_t *p, size_t at, size_t n, size_t from) {
     p += at / 16 * 17;
-    return {p, (const __half *)(p + n)};
+    return {p + from, (const __half *)(p + n) + from / 32};
 }
 template <uint32_t R, uint32_t D, class T>
 static __device__ __forceinline__ void attn_tail(const float *q, const T *k, const T *v, float *part_o, float2 *part_ms,
                                                  const AttnParams &p, const uint32_t *tail_len, const Consts &c) {
-    const uint32_t g = blockIdx.x, a = blockIdx.y, n = tail_len[a];
-    const size_t row = (size_t)a * c.heads + g * R, out = (size_t)p.n_prefix_parts * c.rows * c.heads + row;
+    const uint32_t g = blockIdx.x, a = blockIdx.y, start = blockIdx.z * c.chunk, len = tail_len[a];
+    const uint32_t n = gridDim.z == 1 ? len : start < len ? min(c.chunk, len - start) : 0;
+    const size_t row = (size_t)a * c.heads + g * R, out = (size_t)(p.n_prefix_parts + blockIdx.z) * c.rows * c.heads + row;
     const size_t n_head = (size_t)p.tail_cap * D, kv = (size_t)a * p.agent_stride + g * n_head;
-    attend<1, R, D, TAIL_THREADS>(q + row * D, tail_cache(k, kv, n_head), tail_cache(v, kv, n_head), c.heads, n, p.scale, SeenAll{n},
+    attend<1, R, D, TAIL_THREADS>(q + row * D, tail_cache(k, kv, n_head, (size_t)start * D), tail_cache(v, kv, n_head, (size_t)start * D), c.heads, n, p.scale, SeenAll{n},
                                   StorePart{part_o + out * D, part_ms + out, 1, c.heads, D});
 }
 
