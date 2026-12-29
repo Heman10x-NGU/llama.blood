@@ -50,6 +50,14 @@ pub fn OpsPipes.split_rope(p: OpsPipes) -> OpsPipes {
     out
 }
 
+/// The same pipelines, except that `enc_kv_store` writes 8-bit codes: `head_stride` of them per KV head, then a half scale for
+/// each run of 32. `split` is for Qwen files.
+pub fn OpsPipes.store_q8(p: OpsPipes, g: Gpu, s: Shape, split: bool) -> OpsPipes needs { GpuSys } fails { GpuError } {
+    let out = p
+    out.kv_store = g.pipeline(if split { "kv_store_q8_split" } else { "kv_store_q8" }, s.consts())?
+    out
+}
+
 /// out[i] = row `tokens[i]` of the weight `t` (any `token_embd` type the loader accepts), as float [n, t.n_in].
 pub fn OpsPipes.enc_embed(p: OpsPipes, e: Enc, w: Buf, t: TensorRef, tokens: At, out: At, n: u32) needs { GpuSys } fails { GpuError } {
     let pipe = match t.ggml_type {

@@ -117,11 +117,13 @@ static __device__ __forceinline__ void rope(const float *q_in, float *q_out, con
     q_out[at] = r.x;
     q_out[at + step] = r.y;
 }
+#define NO_ROW 0xFFFFFFFFu // the row_base of an idle row, which stores nothing
 template <bool SPLIT>
 static __device__ __forceinline__ void store(const float *k, const float *v, __half *k_cache, __half *v_cache, const float *inv_freq,
                                              const uint32_t *pos, const uint32_t *row_base, const RopeParams &p) {
     const uint32_t half_d = p.head_dim / 2, x = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
     if (x >= p.n_heads * half_d) return;
+    if (row_base[row] == NO_ROW) return;
     const uint32_t g = x / half_d, i = x % half_d, step = SPLIT ? half_d : 1, d = SPLIT ? i : 2 * i;
     const size_t src = ((size_t)row * p.n_heads + g) * p.head_dim + d;
     const float2 r = rot_pair(k[src], k[src + step], inv_freq[i], pos[row]);
@@ -131,12 +133,50 @@ static __device__ __forceinline__ void store(const float *k, const float *v, __h
     v_cache[dst] = __float2half_rn(v[src]);
     v_cache[dst + step] = __float2half_rn(v[src + step]);
 }
+// a at element `at` and b at `at + step` of one KV head, as codes and one half scale per run of 32. The scales start at
+// byte `scales`. A run is 32 threads when SPLIT, else 16 with two values each.
+template <bool SPLIT>
+static __device__ __forceinline__ void put_q8(uint8_t *head, uint32_t scales, uint32_t at, uint32_t step, float a, float b) {
+    float ma = fabsf(a), mb = fabsf(b);
+    for (uint32_t o = SPLIT ? 16 : 8; o > 0; o /= 2) {
+        ma = fmaxf(ma, __shfl_xor_sync(0xFFFFFFFFu, ma, o));
+        mb = fmaxf(mb, __shfl_xor_sync(0xFFFFFFFFu, mb, o));
+    }
+    if (!SPLIT) ma = mb = fmaxf(ma, mb);
+    const float x[2] = {a, b}, top[2] = {ma, mb};
+    for (uint32_t i = 0; i < 2; i++) {
+        const uint32_t to = at + i * step;
+        const __half s = __float2half_rn(top[i] / 127.0f);
+        const float f = __half2float(s);
+        head[to] = (uint8_t)(int8_t)(f > 0.0f ? fminf(fmaxf(rintf(x[i] / f), -127.0f), 127.0f) : 0.0f);
+        if (to % 32 == 0) ((__half *)(head + scales))[to / 32] = s;
+    }
+}
+// store() for a cache of 8-bit codes. In each KV head, head_stride codes come first, then their scales, so a head takes
+// 17/16 of head_stride bytes. row_base and head_stride count elements, as for halves.
+template <bool SPLIT>
+static __device__ __forceinline__ void store_q8(const float *k, const float *v, uint8_t *k_cache, uint8_t *v_cache, const float *inv_freq,
+                                                const uint32_t *pos, const uint32_t *row_base, const RopeParams &p) {
+    const uint32_t half_d = p.head_dim / 2, x = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (x >= p.n_heads * half_d) return;
+    if (row_base[row] == NO_ROW) return;
+    const uint32_t g = x / half_d, i = x % half_d, step = SPLIT ? half_d : 1, d = SPLIT ? i : 2 * i;
+    const size_t src = ((size_t)row * p.n_heads + g) * p.head_dim + d;
+    const float2 r = rot_pair(k[src], k[src + step], inv_freq[i], pos[row]);
+    const size_t head = ((size_t)(row_base[row] / p.head_stride) + g) * (p.head_stride / 16 * 17);
+    const uint32_t at = row_base[row] % p.head_stride + d;
+    put_q8<SPLIT>(k_cache + head, p.head_stride, at, step, r.x, r.y);
+    put_q8<SPLIT>(v_cache + head, p.head_stride, at, step, v[src], v[src + step]);
+}
 #define ROPE_KERNELS(SUFFIX, SPLIT)                                                                          \
     extern "C" __global__ __launch_bounds__(64) void rope_q##SUFFIX(const float *q_in, float *q_out,         \
         const float *inv_freq, const uint32_t *pos, RopeParams p, Consts) { rope<SPLIT>(q_in, q_out, inv_freq, pos, p); } \
     extern "C" __global__ __launch_bounds__(64) void kv_store##SUFFIX(const float *k, const float *v, __half *k_cache, \
         __half *v_cache, const float *inv_freq, const uint32_t *pos, const uint32_t *row_base, RopeParams p, Consts) { \
-        store<SPLIT>(k, v, k_cache, v_cache, inv_freq, pos, row_base, p); }
+        store<SPLIT>(k, v, k_cache, v_cache, inv_freq, pos, row_base, p); }                                  \
+    extern "C" __global__ __launch_bounds__(64) void kv_store_q8##SUFFIX(const float *k, const float *v, uint8_t *k_cache, \
+        uint8_t *v_cache, const float *inv_freq, const uint32_t *pos, const uint32_t *row_base, RopeParams p, Consts) { \
+        store_q8<SPLIT>(k, v, k_cache, v_cache, inv_freq, pos, row_base, p); }
 ROPE_KERNELS(, false)
 ROPE_KERNELS(_split, true)
 

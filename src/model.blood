@@ -76,6 +76,8 @@ pub struct Model {
     pub weights: Weights
     pub names: Vec<str>
     pub refs: Vec<TensorRef>
+    /// Graphs opened from now on keep the private tails in 8 bits. CUDA only.
+    pub tail_q8: bool
 }
 
 pub fn Model.open(g: Gpu, path: str) -> Model needs { GpuSys } fails { GpuError } {
@@ -93,6 +95,7 @@ pub fn Model.open(g: Gpu, path: str) -> Model needs { GpuSys } fails { GpuError 
         weights: meta.weights,
         names: meta.names,
         refs: meta.refs,
+        tail_q8: false,
     }
 }
 

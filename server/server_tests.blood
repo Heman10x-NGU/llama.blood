@@ -17,7 +17,7 @@ test "Windows refuses persistent prompt storage before opening a model" {
     if std.os.target() is .Windows {
         provide { bcpp.GpuSys, std.sys.Host } {
             let msg = try {
-                let _en = Engine.open("missing.gguf", 512, 64, 1, "", false, "cache", 1_000_000_000, 0)?
+                let _en = Engine.open("missing.gguf", 512, 64, false, 1, "", false, "cache", 1_000_000_000, 0)?
                 "accepted"
             } catch { bcpp.GpuError { message } => message }
             assert msg.starts_with("--kv-cache-dir is unavailable")
@@ -192,8 +192,8 @@ priv fn finish(mut en: Engine, id: u64) -> (str, u64) needs { bcpp.GpuSys, std.s
 
 test "prefix slots keep the last prompts and change no reply" {
     provide { bcpp.GpuSys, std.sys.Host } {
-        let one = Engine.open(M1, 1024, 64, 2, "", false, "", 0, 0)?
-        let two = Engine.open(M1, 1024, 64, 2, "", false, "", 0, 0)?
+        let one = Engine.open(M1, 1024, 64, false, 2, "", false, "", 0, 0)?
+        let two = Engine.open(M1, 1024, 64, false, 2, "", false, "", 0, 0)?
         two.add_prefixes(1)?
         // Prompts 0 and 1 in turn. Then 2 replaces 1, and 1 replaces 2.
         let hits: Vec<bool> = []
@@ -215,7 +215,7 @@ test "prefix slots keep the last prompts and change no reply" {
 
 test "a running group keeps its slot while another prompt waits" {
     provide { bcpp.GpuSys, std.sys.Host } {
-        let en = Engine.open(M1, 1024, 64, 2, "", false, "", 0, 0)?
+        let en = Engine.open(M1, 1024, 64, false, 2, "", false, "", 0, 0)?
         en.add_prefixes(1)?
         queue(mut en, 1, 0)?
         let out = std.bytes.Bytes.new()
@@ -460,4 +460,103 @@ test "thinking is a part of its own in both APIs" {
     let s = Reply.new(Api.OpenAi, true, false, "t", "m", 7, 5)
     for e in evs { s.event(e) }
     assert text_at(stream_json(s)?[0], ["choices", "0", "delta", "reasoning_content"]) == "h"
+}
+
+/// 20 tokens that every request shares, then `rest` tokens of its own.
+priv fn rest_ask(first: u32, rest: u32) -> Ask {
+    let prompt: Vec<u32> = [if i < 20 { 1000 + i } else { first + i } for i in 0u32..(20 + rest)]
+    Ask { prompt: move prompt, max_tokens: 100, sp: bcpp.SampleParams.greedy(), stops: [], stream: true, usage: false, tools: ToolStyle.Off, names: [], ignore_eos: false, think: false }
+}
+
+priv fn fed(en: Engine) -> Vec<u32> { [g.fed for g in en.gens] }
+
+test "private prompts are read in chunks until a request is ready to reply" {
+    provide { std.sys.Host, bcpp.GpuSys } {
+        let en = Engine.open(M1, 64, 512, false, 4, "", false, "", 0, 0)?
+        if !en.gr[0].reads_rests() { return }
+        for (i, rest) in [(1u64, 250u32), (2, 250), (3, 200)] {
+            en.add(i, Api.OpenAi, rest_ask(2000 * i.to_u32(), rest), 0)?
+            en.gens[i - 1].arrived = 0
+        }
+        // The first pull only sends the head of the reply. Each one after it runs a step, and the first step reads the shared part.
+        let out = std.bytes.Bytes.new()
+        for _i in 0u32..2 { let _s = en.pull(1, mut out) }
+        assert en.shared.len() == 20 && fed(en) == [0u32, 0, 0]
+        let _s = en.pull(1, mut out)
+        let third = bcpp.PREFILL_CHUNK / 3
+        assert fed(en) == [third, third, third]
+        let _s = en.pull(1, mut out)
+        assert fed(en) == [199u32, 199, 199] && en.gens[2].reply.made == 0
+        // The shortest one replies at once.
+        let _s = en.pull(1, mut out)
+        assert fed(en) == [200u32, 200, 200] && en.gens[2].reply.made == 1 && en.gens[0].reply.made == 0
+        // A request that joins now reads one token per step.
+        en.add(4, Api.OpenAi, rest_ask(9000, 40), 0)?
+        let _s = en.pull(1, mut out)
+        assert fed(en) == [201u32, 201, 201, 1]
+    }
+}
+
+priv fn row(toks: [u32], used: u64) -> Saved { Saved { toks: toks.to_vec(), used: used } }
+
+test "a request goes to the row that holds its prompt" {
+    let saved = [row([1, 2, 3, 4], 5), row([7, 8, 9], 3), row([], 0)]
+    assert pick_row([0, 0, 0], saved, [1, 2, 3, 4, 5]) == .Some((0u64, 4u64))
+    // The last token is read again.
+    assert pick_row([0, 0, 0], saved, [7, 8, 9]) == .Some((1u64, 2u64))
+    // A short match does not cost another prompt its row, and a busy row is never taken.
+    assert pick_row([0, 0, 0], saved, [1, 9, 9, 9]) == .Some((2u64, 0u64))
+    assert pick_row([4, 0, 6], saved, [1, 2, 3, 4, 5]) == .Some((1u64, 0u64))
+    assert pick_row([4, 5, 6], saved, [1, 2]) is .None
+}
+
+/// A greedy request of `n` tokens: 20 that all share, then its own, which depend on `seed`.
+priv fn own_ask(seed: u32, n: u32) -> Ask {
+    let prompt: Vec<u32> = [if i < 20 { 1000 + i } else { 1000 + ((i + seed * 1000) * 7919) % 20000 } for i in 0u32..n]
+    Ask { prompt: move prompt, max_tokens: 24, sp: bcpp.SampleParams.greedy(), stops: [], stream: false, usage: false, tools: ToolStyle.Off, names: [], ignore_eos: false, think: false }
+}
+
+test "own prompts run together, are kept, and change no reply" {
+    provide { bcpp.GpuSys, std.sys.Host } {
+        // The same private parts, one request at a time on a fresh engine state.
+        let one = Engine.open(M1, 1024, 1024, false, 4, "", false, "", 0, 0)?
+        let own = Engine.open(M1, 1024, 1024, false, 4, "", false, "", 0, 0)?
+        if !own.gr[0].reads_rests() { return }
+        one.own_prompts()?
+        own.own_prompts()?
+        one.boot = 0
+        own.boot = 0
+        let rounds: Vec<Vec<u32>> = [[1, 2, 3, 4], [1, 2, 3, 4], [4, 1], [3, 2, 1, 5], [2, 3]]
+        for round in 0u64..rounds.len() {
+            let seeds = rounds[round].clone()
+            let want: Vec<str> = []
+            for s in seeds {
+                // Nothing is kept here, so every prompt is read from its start, after the same shared part.
+                one.shared = own_ask(s, 20).prompt.clone()
+                one.gr[0].reset()
+                one.forget_tails()
+                one.add(s.to_u64(), Api.OpenAi, own_ask(s, 300 + 60 * s + 20 * round.to_u32()), 0)?
+                let (r, _) = finish(mut one, s.to_u64())?
+                want.push(r)
+            }
+            for s in seeds {
+                own.add(s.to_u64(), Api.OpenAi, own_ask(s, 300 + 60 * s + 20 * round.to_u32()), 0)?
+                own.gens[own.gens.len() - 1].arrived = 0
+            }
+            let out = [std.bytes.Bytes.new() for _s in seeds]
+            let together: u64 = 0
+            let first = true
+            while !own.gens.is_empty() {
+                for i in 0u64..seeds.len() { if own.find(seeds[i].to_u64()) is .Some(_) { let _step = own.pull(seeds[i].to_u64(), mut out[i]) } }
+                together = std.num.max(together, own.count(Phase.Running))
+                if first && own.count(Phase.Running) > 0 {
+                    first = false
+                    // From the second round on, the prompt of the round before is still there, except for the new seed 5.
+                    if round == 1 { for g in own.gens { assert g.fed >= 300 } }
+                }
+            }
+            assert together == seeds.len()
+            for i in 0u64..seeds.len() { assert out[i].to_str()? == want[i] }
+        }
+    }
 }

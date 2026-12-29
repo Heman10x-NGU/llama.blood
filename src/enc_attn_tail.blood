@@ -15,8 +15,15 @@ pub fn AttnTailPipes.open(g: Gpu, s: Shape) -> AttnTailPipes needs { GpuSys } fa
     }
 }
 
-/// Writes part `a.n_prefix_parts` of part_o and part_ms: agent `b` attends to its first
-/// `tail_len[b]` tail tokens. k and v are bound at the layer, as in PLAN.md section 4.3.
+/// The same pipelines, reading tails that `OpsPipes.store_q8` wrote.
+pub fn AttnTailPipes.tail_q8(p: AttnTailPipes, g: Gpu, s: Shape) -> AttnTailPipes needs { GpuSys } fails { GpuError } {
+    let out = p
+    out.tail = g.pipeline("attn_tail_q8_r${s.heads / s.kv_heads}_d${s.head_dim}", s.consts())?
+    out
+}
+
+/// Writes the parts from `a.n_prefix_parts` to `a.n_parts` of part_o and part_ms, one per chunk of the longest tail: agent `b`
+/// attends to its first `tail_len[b]` tail tokens. k and v are bound at the layer, as in PLAN.md section 4.3.
 pub fn AttnTailPipes.enc_tail(p: AttnTailPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, part_o: At, part_ms: At, tail_len: At) needs { GpuSys } fails { GpuError } {
     e.pipe(p.tail)?
     e.buf(0, q.buf, q.off)?
@@ -26,7 +33,7 @@ pub fn AttnTailPipes.enc_tail(p: AttnTailPipes, e: Enc, s: Shape, a: AttnParams,
     e.buf(4, part_ms.buf, part_ms.off)?
     e.params(5, a.words())?
     e.buf(6, tail_len.buf, tail_len.off)?
-    e.dispatch([s.kv_heads, s.rows, 1u32], [ATTN_TAIL_THREADS, 1u32, 1u32])?
+    e.dispatch([s.kv_heads, s.rows, a.n_parts - a.n_prefix_parts], [ATTN_TAIL_THREADS, 1u32, 1u32])?
 }
 
 /// out [n, H*D]: query row `i` of q [n, H, D] attends to shared positions 0 to `a.pos0 + i`.
