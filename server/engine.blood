@@ -263,6 +263,7 @@ priv fn Engine.start_group(mut en: Engine, now: u64) -> bool needs { bcpp.GpuSys
 
 /// Swaps in the prefix slot that `want` runs on. Only between groups, when no row reads the shared cache.
 priv fn Engine.use_prefix(mut en: Engine, want: [u32]) {
+    if en.parked.is_empty() { return }
     let held = en.shared.view_of()[0..en.gr[0].prefix_len.to_u64()].to_vec()
     let .Some(i) = pick_prefix(held, en.parked, want) else { return }
     en.shared = en.parked[i].toks.clone()
