@@ -149,11 +149,61 @@ test "K2-Horizon refuses bad norm_groups, MoE, MoVA, and gated attention" {
     let gated = k2_tiny(4)
     gated.tensor("blk.0.attn_gate.weight", 1, [64u64, 128])
     assert k2_load_error(gated).contains("gated attention in k2-horizon models is not supported")
+    // Per-head QK-norm must reject head_dim % 4 != 0 so float4 grouped norm cannot misalign.
+    let bad_hd = K2Gg.new()
+    bad_hd.text("general.architecture", "k2-horizon")
+    bad_hd.u32s("k2-horizon.block_count", 1)
+    bad_hd.u32s("k2-horizon.embedding_length", 64)
+    bad_hd.u32s("k2-horizon.feed_forward_length", 128)
+    bad_hd.u32s("k2-horizon.attention.head_count", 4)
+    bad_hd.u32s("k2-horizon.attention.head_count_kv", 2)
+    bad_hd.u32s("k2-horizon.attention.key_length", 30)
+    bad_hd.f32s("k2-horizon.rope.freq_base", 10000000.0f32)
+    bad_hd.f32s("k2-horizon.attention.layer_norm_rms_epsilon", 0.000001f32)
+    bad_hd.u32s("k2-horizon.attention.group_norm_groups", 4)
+    bad_hd.u32s("tokenizer.ggml.bos_token_id", 0)
+    bad_hd.u32s("tokenizer.ggml.eos_token_id", 7)
+    bad_hd.flag("tokenizer.ggml.add_bos_token", true)
+    bad_hd.tensor("token_embd.weight", 1, [64u64, 300])
+    bad_hd.tensor("output_norm.weight", 0, [64u64])
+    bad_hd.tensor("output.weight", 1, [64u64, 300])
+    bad_hd.tensor("blk.0.attn_norm.weight", 0, [64u64])
+    bad_hd.tensor("blk.0.attn_q.weight", 1, [64u64, 120])
+    bad_hd.tensor("blk.0.attn_k.weight", 1, [64u64, 60])
+    bad_hd.tensor("blk.0.attn_v.weight", 1, [64u64, 60])
+    bad_hd.tensor("blk.0.attn_output.weight", 1, [120u64, 64])
+    bad_hd.tensor("blk.0.ffn_norm.weight", 0, [64u64])
+    bad_hd.tensor("blk.0.ffn_gate.weight", 1, [64u64, 128])
+    bad_hd.tensor("blk.0.ffn_up.weight", 1, [64u64, 128])
+    bad_hd.tensor("blk.0.ffn_down.weight", 1, [128u64, 64])
+    bad_hd.tensor("blk.0.attn_q_norm.weight", 0, [120u64])
+    assert k2_load_error(bad_hd).contains("requires head_dim (30) to be a multiple of 4")
+}
+
+priv fn k2_gpt2_str(raw: str) -> str {
+    let out: str = ""
+    for b in std.bytes.of_str(raw) { out.push(k2_byte_text(b.to_u32())) }
+    out
 }
 
 priv fn k2_tiny_vocab() -> Tokenizer fails { GpuError } {
     let toks: Vec<str> = [k2_byte_text(b) for b in 0u32..256]
     let types: Vec<u32> = Vec.filled(256, 1u32)
+    // Add merged tokens across mark (\u064B), ZWNJ (\u200C), and ZWJ (\u200D) so tests verify word boundaries.
+    let merges_raw: Vec<(str, str)> = [
+        ("a", "\u{064B}"),
+        ("a\u{064B}", "b"),
+        ("a", "\u{200C}"),
+        ("a\u{200C}", "b"),
+        ("a", "\u{200D}"),
+        ("a\u{200D}", "b"),
+    ]
+    let merges: Vec<str> = []
+    for (l, r) in merges_raw {
+        toks.push(k2_gpt2_str("$l$r"))
+        types.push(1u32)
+        merges.push("${k2_gpt2_str(l)} ${k2_gpt2_str(r)}")
+    }
     let specs: Vec<(str, u32)> = [
         ("<|ifm|begin_of_text|>", 3u32),
         ("<|ifm|endoftext|>", 3u32),
@@ -168,35 +218,42 @@ priv fn k2_tiny_vocab() -> Tokenizer fails { GpuError } {
     g.text("tokenizer.ggml.pre", "k2-horizon")
     g.texts("tokenizer.ggml.tokens", toks)
     g.i32s("tokenizer.ggml.token_type", types)
-    g.texts("tokenizer.ggml.merges", [])
-    g.u32s("tokenizer.ggml.bos_token_id", 256)
-    g.u32s("tokenizer.ggml.eos_token_id", 257)
+    g.texts("tokenizer.ggml.merges", merges)
+    g.u32s("tokenizer.ggml.bos_token_id", 262)
+    g.u32s("tokenizer.ggml.eos_token_id", 263)
     g.flag("tokenizer.ggml.add_bos_token", true)
     Tokenizer.from_head(g.head())?
 }
 
-test "K2-Horizon tokenizer classifies IFM EOG markers and handles Arabic diacritics and ZWNJ" {
+test "K2-Horizon tokenizer classifies IFM EOG markers and keeps marks, ZWNJ, and ZWJ in one word" {
     let tok = k2_tiny_vocab()?
     assert tok.k2_horizon && tok.max_digits == 3 && tok.add_bos
-    assert tok.eog == [257u32, 259]
+    assert tok.eog == [263u32, 265]
+    // Each sequence must merge into a single token (257, 259, 261); a split at mark/ZWNJ/ZWJ would fail.
+    assert tok.encode("a\u{064B}b", false) == [257u32]
+    assert tok.encode("a\u{200C}b", false) == [259u32]
+    assert tok.encode("a\u{200D}b", false) == [261u32]
     let ar = "مرحباً بك\u{200C}في العام 2026"
     let ids = tok.encode(ar, true)
-    assert ids[0] == 256
+    assert ids[0] == 262
     let back = std.text.from_utf8_slice(tok.decode(ids[1..ids.len()]))?
     assert back == ar
 }
 
-test "K2-Horizon chat style detection, prompt formatting, and --no-think" {
+test "K2-Horizon chat style detection, multi-turn formatting, and --no-think" {
     assert chat_style("{{- '<|ifm|im_start|>' + message.role }}") is .Some(ChatStyle.K2Horizon)
     assert chat_style_named("k2-horizon") is .Some(ChatStyle.K2Horizon)
     let tok = k2_tiny_vocab()?
     let msgs: Vec<ChatMsg> = [
         ChatMsg { role: ChatRole.System, text: "Be brief." },
         ChatMsg { role: ChatRole.User, text: "Hi" },
+        ChatMsg { role: ChatRole.Assistant, text: "Hello!", thinking: "greet" },
+        ChatMsg { role: ChatRole.User, text: "Bye" },
     ]
     let ids = chat_encode(tok, ChatStyle.K2Horizon, msgs)?
     let rendered = std.text.from_utf8_slice(tok.decode(ids))?
-    assert rendered == "<|ifm|begin_of_text|><|ifm|im_start|>system\nBe brief.<|ifm|im_end|><|ifm|im_start|>user\nHi<|ifm|im_end|><|ifm|im_start|>assistant\n<ifm|think>\n"
+    let want = "<|ifm|begin_of_text|><|ifm|im_start|>system\nBe brief.<|ifm|im_end|><|ifm|im_start|>user\nHi<|ifm|im_end|><|ifm|im_start|>assistant\n<ifm|think>\ngreet</ifm|think>Hello!<|ifm|im_end|><|ifm|im_start|>user\nBye<|ifm|im_end|><|ifm|im_start|>assistant\n<ifm|think>\n"
+    assert rendered == want
     chat_no_think(tok, ChatStyle.K2Horizon, mut ids)?
     let no_think = std.text.from_utf8_slice(tok.decode(ids))?
     assert no_think.ends_with("<|ifm|im_start|>assistant\n<ifm|think>\n</ifm|think>")

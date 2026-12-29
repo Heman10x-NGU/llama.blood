@@ -346,7 +346,7 @@ pub fn chat_encode_tools(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tool
                 let m = msgs[i]
                 if m.role == ChatRole.Assistant {
                     b.mark(tok, "<|ifm|im_start|>")?
-                    b.text("assistant")
+                    b.text("assistant\n")
                     b.mark(tok, "<ifm|think>")?
                     b.text("\n")
                     if !m.thinking.is_empty() { b.text(m.thinking) }

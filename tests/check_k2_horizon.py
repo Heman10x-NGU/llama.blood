@@ -176,10 +176,10 @@ def stage_logits(model: str) -> bool:
         k = (h @ wt(f"blk.{l}.attn_k.weight").T).reshape(len(ids), n_kv, head_dim)
         v = (h @ wt(f"blk.{l}.attn_v.weight").T).reshape(len(ids), n_kv, head_dim)
         if f"blk.{l}.attn_q_norm.weight" in tensors:
-            qw = wt(f"blk.{l}.attn_q_norm.weight")
+            qw = wt(f"blk.{l}.attn_q_norm.weight").reshape(-1)
             q = np_group_rms_norm(q.reshape(len(ids), -1), qw, n_head, eps).reshape(len(ids), n_head, head_dim) if qw.size > head_dim else (q / np.sqrt((q * q).mean(-1, keepdims=True) + eps) * qw)
         if f"blk.{l}.attn_k_norm.weight" in tensors:
-            kw = wt(f"blk.{l}.attn_k_norm.weight")
+            kw = wt(f"blk.{l}.attn_k_norm.weight").reshape(-1)
             k = np_group_rms_norm(k.reshape(len(ids), -1), kw, n_kv, eps).reshape(len(ids), n_kv, head_dim) if kw.size > head_dim else (k / np.sqrt((k * k).mean(-1, keepdims=True) + eps) * kw)
         q = np_neox_rope(q, pos, inv_freq)
         k = np_neox_rope(k, pos, inv_freq)
@@ -246,9 +246,10 @@ def stage_greedy(model: str, ref_model: str, llama_bin: str, n_predict: int = 64
     # Phase 2: launch llama-server on ref_model and compare token-for-token under the tie rule.
     ls = os.path.join(llama_bin, "llama-server")
     port = 18091
+    srv_log = tempfile.TemporaryFile()
     srv = subprocess.Popen(
         [ls, "-m", ref_model, "--host", "127.0.0.1", "--port", str(port), "--no-webui", "-ngl", "99", "-fa", "on", "-c", "4096", "-np", "1"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        stdout=subprocess.DEVNULL, stderr=srv_log,
     )
     try:
         for _ in range(300):
@@ -295,6 +296,7 @@ def stage_greedy(model: str, ref_model: str, llama_bin: str, n_predict: int = 64
             srv.wait(timeout=5)
         except Exception:
             srv.kill()
+        srv_log.close()
 
 
 def stage_agents(model: str) -> bool:

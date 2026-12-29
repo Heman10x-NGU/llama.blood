@@ -105,6 +105,9 @@ priv fn opt_qk_norm(index: Map<str, u64>, refs: [TensorRef], name: str, head_dim
     if !shared && !per_head {
         fail GpuError { message: "unexpected shape [${t.n_in}, ${t.n_out}] for $name, want [$head_dim, 1] or [${head_dim * n_heads}, 1]" }
     }
+    if per_head && head_dim % 4 != 0 {
+        fail GpuError { message: "per-head norm $name requires head_dim ($head_dim) to be a multiple of 4" }
+    }
     t
 }
 
