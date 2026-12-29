@@ -16,7 +16,7 @@ layout(push_constant, scalar) uniform PC {
     uint eps_bits;
 } pc;
 
-shared float sm_sum[32];
+shared float sm_sum[gl_WorkGroupSize.x];
 
 void main() {
     uint row = gl_WorkGroupID.x;

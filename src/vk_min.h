@@ -82,6 +82,7 @@ enum {
     VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU = 1,
     VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU = 2,
     VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU = 3,
+    VK_PHYSICAL_DEVICE_TYPE_CPU = 4,
     VK_QUEUE_COMPUTE_BIT = 0x00000002,
     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 0x00000001,
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x00000002,
@@ -121,7 +122,19 @@ typedef struct { VkDeviceSize size; VkFlags flags; } VkMemoryHeap;
 typedef struct { uint32_t memoryTypeCount; VkMemoryType memoryTypes[32]; uint32_t memoryHeapCount; VkMemoryHeap memoryHeaps[16]; } VkPhysicalDeviceMemoryProperties;
 
 // Padded to exact Vulkan 1.3 ABI sizes (verified against vulkan_core.h).
-typedef struct { uint8_t _pad0[424]; float timestampPeriod; uint8_t _pad1[76]; } VkPhysicalDeviceLimits;
+typedef struct {
+    uint8_t _pad0[216];
+    uint32_t maxComputeSharedMemorySize;
+    uint32_t maxComputeWorkGroupCount[3];
+    uint32_t maxComputeWorkGroupInvocations;
+    uint32_t maxComputeWorkGroupSize[3];
+    uint8_t _pad1[176];
+    float timestampPeriod;
+    uint8_t _pad2[76];
+} VkPhysicalDeviceLimits;
+_Static_assert(sizeof(VkPhysicalDeviceLimits) == 504, "VkPhysicalDeviceLimits size");
+_Static_assert(offsetof(VkPhysicalDeviceLimits, maxComputeSharedMemorySize) == 216, "maxComputeSharedMemorySize offset");
+_Static_assert(offsetof(VkPhysicalDeviceLimits, timestampPeriod) == 424, "timestampPeriod offset");
 typedef struct {
     uint32_t apiVersion, driverVersion, vendorID, deviceID, deviceType;
     char deviceName[256];

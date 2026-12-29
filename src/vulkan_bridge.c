@@ -97,7 +97,7 @@ typedef struct bc_dev {
     VkInstance inst;
     VkPhysicalDevice pd;
     VkDevice dev;
-    uint32_t q_family, min_sg, max_sg;
+    uint32_t q_family, min_sg, max_sg, max_wg_size_x, max_wg_invocations, max_shared_mem;
     VkQueue queue;
     VkCommandPool pool;
     VkPipelineCache pcache;
@@ -254,6 +254,9 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
     if (nd > 16) nd = 16;
     if (nd == 0 || enumDev(d->inst, &nd, pds) != VK_SUCCESS) { bc_dev_unref(d); return bc_fail("no Vulkan physical devices found"); }
 
+    const char *allow_cpu_env = getenv("LLAMA_BLOOD_VK_ALLOW_CPU");
+    bool allow_cpu = allow_cpu_env && strcmp(allow_cpu_env, "1") == 0;
+    bool saw_cpu = false;
     int best = -1, best_score = -1;
     uint32_t best_qf = 0;
     for (uint32_t i = 0; i < nd; i++) {
@@ -270,12 +273,17 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
             if (qp[q].queueFlags & VK_QUEUE_COMPUTE_BIT) qf = (int)q;
         if (qf < 0) continue;
         uint32_t dt = p2.properties.deviceType;
+        if (dt == VK_PHYSICAL_DEVICE_TYPE_CPU && !allow_cpu) { saw_cpu = true; continue; }
         int score = (dt == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 3 :
                     (dt == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ? 2 :
                     (dt == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU) ? 1 : 0;
         if (score > best_score) { best = (int)i; best_score = score; best_qf = (uint32_t)qf; }
     }
-    if (best < 0) { bc_dev_unref(d); return bc_fail("no Vulkan 1.3+ compute device found"); }
+    if (best < 0) {
+        bc_dev_unref(d);
+        if (saw_cpu) return bc_fail("no hardware Vulkan 1.3+ compute GPU found (set LLAMA_BLOOD_VK_ALLOW_CPU=1 to allow software Vulkan)");
+        return bc_fail("no Vulkan 1.3+ compute device found");
+    }
     d->pd = pds[best];
     d->q_family = best_qf;
 
@@ -284,6 +292,9 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
     VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &m3 };
     getProps2(d->pd, &p2);
     d->ts_period_ns = (double)p2.properties.limits.timestampPeriod;
+    d->max_wg_size_x = p2.properties.limits.maxComputeWorkGroupSize[0];
+    d->max_wg_invocations = p2.properties.limits.maxComputeWorkGroupInvocations;
+    d->max_shared_mem = p2.properties.limits.maxComputeSharedMemorySize;
     d->min_sg = ssc.minSubgroupSize;
     d->max_sg = ssc.maxSubgroupSize;
     d->has_sg_ctrl = (ssc.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
@@ -297,13 +308,21 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
     d->has_timestamps = (qp[d->q_family].timestampValidBits > 0 && d->ts_period_ns > 0.0);
 
     getMem(d->pd, &d->mem_props);
-    uint64_t dev_heap = 0;
-    for (uint32_t h = 0; h < d->mem_props.memoryHeapCount; h++)
+    const VkFlags vis = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint64_t dev_heap = 0, vis_heap = 0;
+    for (uint32_t h = 0; h < d->mem_props.memoryHeapCount && h < 16; h++)
         if ((d->mem_props.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && d->mem_props.memoryHeaps[h].size > dev_heap)
             dev_heap = d->mem_props.memoryHeaps[h].size;
-    d->working_set = dev_heap;
-    d->max_buf_size = m3.maxMemoryAllocationSize ? m3.maxMemoryAllocationSize : dev_heap;
-    if (dev_heap && d->max_buf_size > dev_heap) d->max_buf_size = dev_heap;
+    for (uint32_t t = 0; t < d->mem_props.memoryTypeCount && t < 32; t++) {
+        if ((d->mem_props.memoryTypes[t].propertyFlags & vis) != vis) continue;
+        uint32_t h = d->mem_props.memoryTypes[t].heapIndex;
+        if (h < d->mem_props.memoryHeapCount && h < 16 && d->mem_props.memoryHeaps[h].size > vis_heap)
+            vis_heap = d->mem_props.memoryHeaps[h].size;
+    }
+    uint64_t cap_heap = vis_heap ? vis_heap : dev_heap;
+    d->working_set = dev_heap ? dev_heap : vis_heap;
+    d->max_buf_size = m3.maxMemoryAllocationSize ? m3.maxMemoryAllocationSize : cap_heap;
+    if (cap_heap && d->max_buf_size > cap_heap) d->max_buf_size = cap_heap;
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = d->q_family, .queueCount = 1, .pQueuePriorities = &prio };
@@ -357,12 +376,18 @@ uint64_t bc_device_info(uint64_t dev, uint32_t what) {
     return 0;
 }
 
-static int find_mem(const VkPhysicalDeviceMemoryProperties *mp, uint32_t bits, VkFlags req, VkFlags forbid) {
-    for (uint32_t i = 0; i < mp->memoryTypeCount; i++) {
+static void push_mem_tier(const VkPhysicalDeviceMemoryProperties *mp, uint32_t bits, uint64_t size,
+                          VkFlags req, VkFlags forbid, uint32_t *seen, uint32_t *cands, uint32_t *n_cands) {
+    for (uint32_t i = 0; i < mp->memoryTypeCount && i < 32; i++) {
+        uint32_t mask = 1u << i;
+        if (!(bits & mask) || (*seen & mask)) continue;
         VkFlags pf = mp->memoryTypes[i].propertyFlags;
-        if ((bits & (1u << i)) && (pf & req) == req && !(pf & forbid)) return (int)i;
+        if ((pf & req) != req || (pf & forbid)) continue;
+        uint32_t h = mp->memoryTypes[i].heapIndex;
+        if (h >= mp->memoryHeapCount || h >= 16 || mp->memoryHeaps[h].size < size) continue;
+        *seen |= mask;
+        cands[(*n_cands)++] = i;
     }
-    return -1;
 }
 
 int32_t bc_upload_range(uint64_t dst, uint64_t dst_off, const uint8_t *path, size_t path_len, uint64_t file_off, uint64_t len) {
@@ -382,30 +407,50 @@ static int32_t bc_alloc_buf(bc_dev *d, uint64_t len, bool zero_init, bc_buf **ou
 
     VkMemoryRequirements mr;
     d->getBufferMemReq(d->dev, buf, &mr);
-    const VkFlags dl_vis = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const VkFlags vis = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const VkFlags dl_vis = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | vis;
     const char *pref = getenv("LLAMA_BLOOD_VK_MEM");
-    int mt = -1;
-    // Prefer uncached WC for large UMA buffers to avoid CPU cache snooping on GPU reads.
-    if (!(pref && strcmp(pref, "cached") == 0) && len >= (1ULL << 20))
-        mt = find_mem(&d->mem_props, mr.memoryTypeBits, dl_vis, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-    if (mt < 0) mt = find_mem(&d->mem_props, mr.memoryTypeBits, dl_vis | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
-    if (mt < 0) mt = find_mem(&d->mem_props, mr.memoryTypeBits, dl_vis, 0);
-    if (mt < 0) mt = find_mem(&d->mem_props, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
-    if (mt < 0) { d->destroyBuffer(d->dev, buf, NULL); return bc_fail("no host-visible Vulkan memory for %llu bytes", (unsigned long long)len); }
+    bool prefer_wc = !(pref && strcmp(pref, "cached") == 0) && len >= (1ULL << 20);
+    uint32_t seen = 0, cands[32], n_cands = 0;
+    // Prefer uncached WC for large UMA/ReBAR buffers to avoid CPU cache snooping on GPU reads,
+    // and fall back across eligible heaps when a small host-visible VRAM heap cannot fit the buffer.
+    if (prefer_wc) push_mem_tier(&d->mem_props, mr.memoryTypeBits, mr.size, dl_vis, VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &seen, cands, &n_cands);
+    push_mem_tier(&d->mem_props, mr.memoryTypeBits, mr.size, dl_vis | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0, &seen, cands, &n_cands);
+    push_mem_tier(&d->mem_props, mr.memoryTypeBits, mr.size, dl_vis, 0, &seen, cands, &n_cands);
+    if (prefer_wc) push_mem_tier(&d->mem_props, mr.memoryTypeBits, mr.size, vis, VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &seen, cands, &n_cands);
+    push_mem_tier(&d->mem_props, mr.memoryTypeBits, mr.size, vis | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0, &seen, cands, &n_cands);
+    push_mem_tier(&d->mem_props, mr.memoryTypeBits, mr.size, vis, 0, &seen, cands, &n_cands);
+    if (n_cands == 0) {
+        d->destroyBuffer(d->dev, buf, NULL);
+        return bc_fail("no host-visible Vulkan memory for %llu bytes", (unsigned long long)len);
+    }
 
     VkMemoryAllocateFlagsInfo afi = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT };
-    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &afi, .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt };
     VkDeviceMemory mem = VK_NULL_HANDLE;
     void *mapped = NULL;
-    if ((r = d->allocateMemory(d->dev, &mai, NULL, &mem)) != VK_SUCCESS) {
-        d->destroyBuffer(d->dev, buf, NULL);
-        return bc_fail("vkAllocateMemory(%llu) failed (%d)", (unsigned long long)mr.size, (int)r);
+    VkResult last_err = VK_SUCCESS;
+    for (uint32_t ci = 0; ci < n_cands; ci++) {
+        VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &afi, .allocationSize = mr.size, .memoryTypeIndex = cands[ci] };
+        VkDeviceMemory try_mem = VK_NULL_HANDLE;
+        if ((last_err = d->allocateMemory(d->dev, &mai, NULL, &try_mem)) != VK_SUCCESS) continue;
+        void *try_map = NULL;
+        if ((last_err = d->mapMemory(d->dev, try_mem, 0, VK_WHOLE_SIZE, 0, &try_map)) != VK_SUCCESS) {
+            d->freeMemory(d->dev, try_mem, NULL);
+            continue;
+        }
+        mem = try_mem;
+        mapped = try_map;
+        break;
     }
-    if ((r = d->bindBufferMemory(d->dev, buf, mem, 0)) != VK_SUCCESS ||
-        (r = d->mapMemory(d->dev, mem, 0, VK_WHOLE_SIZE, 0, &mapped)) != VK_SUCCESS) {
+    if (!mem) {
+        d->destroyBuffer(d->dev, buf, NULL);
+        return bc_fail("vkAllocateMemory(%llu) failed (%d)", (unsigned long long)mr.size, (int)last_err);
+    }
+    if ((r = d->bindBufferMemory(d->dev, buf, mem, 0)) != VK_SUCCESS) {
+        d->unmapMemory(d->dev, mem);
         d->freeMemory(d->dev, mem, NULL);
         d->destroyBuffer(d->dev, buf, NULL);
-        return bc_fail("vkBind/MapMemory failed (%d)", (int)r);
+        return bc_fail("vkBindBufferMemory failed (%d)", (int)r);
     }
     if (zero_init && len > 0) memset(mapped, 0, len);
 
@@ -585,6 +630,7 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
     kname[name_len] = '\0';
 
     uint32_t cvals[5] = { 1, 32, 8, 128, 512 }, spec_data[8], n_spec = 0, local_x = 256, gx_div = 1;
+    uint64_t shared_bytes = 0;
     for (size_t i = 0; i < n_consts && i < 5; i++) cvals[i] = consts[i];
     VkSpecializationMapEntry spec_map[8];
     const char *mod_name = kname, *sig = NULL;
@@ -621,17 +667,29 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
         for (uint32_t i = 0; i < 5; i++) ADD_SPEC(i, cvals[i]);
         if (sscanf(kname, "attn_prefix_b%u_r%u_d%u", &b_arg, &r_gqa, &dim) == 3) {
             mod_name = "attn_prefix"; ADD_SPEC(5, dim); ADD_SPEC(6, b_arg); local_x = dim; sig = "ppppp8";
+            shared_bytes = 8ULL * local_x * sizeof(float);
         } else if (sscanf(kname, "attn_tail_b%u_r%u_d%u", &b_arg, &r_gqa, &dim) == 3) {
-            mod_name = "attn_tail"; local_x = 128; sig = "ppppp8p";
+            mod_name = "attn_tail"; ADD_SPEC(5, dim); local_x = dim; sig = "ppppp8p";
+            shared_bytes = 8ULL * local_x * sizeof(float);
         } else if (sscanf(kname, "attn_prefill_r%u_d%u", &r_gqa, &dim) == 2) {
             mod_name = "attn_prefill"; ADD_SPEC(5, dim); local_x = dim; sig = "pppp81";
+            shared_bytes = 8ULL * local_x * sizeof(float);
         } else if (strcmp(kname, "attn_merge") == 0) {
-            uint32_t lx = cvals[3] / 4u; if (lx == 0) lx = 16;
+            uint32_t lx = dim / 4u;
             ADD_SPEC(5, lx); local_x = lx; sig = "ppp8";
         } else return bc_fail("unknown attn kernel: %s", kname);
+        if (dim == 0 || (dim & 3u) != 0 || dim != cvals[3])
+            return bc_fail("unsupported Vulkan attention head_dim %u (shape %u)", dim, cvals[3]);
     }
     #undef ADD_SPEC
     if (!sig) return bc_fail("unknown Vulkan kernel: %s", kname);
+    if (local_x == 0 || (d->max_wg_size_x && local_x > d->max_wg_size_x) ||
+        (d->max_wg_invocations && local_x > d->max_wg_invocations))
+        return bc_fail("Vulkan kernel %s workgroup size %u exceeds device limit (%u/%u)",
+                       kname, local_x, d->max_wg_size_x, d->max_wg_invocations);
+    if (shared_bytes && d->max_shared_mem && shared_bytes > d->max_shared_mem)
+        return bc_fail("Vulkan kernel %s shared memory %llu exceeds device limit %u",
+                       kname, (unsigned long long)shared_bytes, d->max_shared_mem);
 
     int idx = find_spv(mod_name);
     if (idx < 0) return bc_fail("missing SPIR-V module for %s (%s)", kname, mod_name);

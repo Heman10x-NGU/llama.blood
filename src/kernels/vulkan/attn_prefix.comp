@@ -25,7 +25,7 @@ layout(push_constant, scalar) uniform PC {
     uint pos0;
 } pc;
 
-shared float sm_dot[8][16];
+shared float sm_dot[8][gl_WorkGroupSize.x];
 
 void main() {
     uint d = gl_LocalInvocationID.x;
