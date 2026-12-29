@@ -1,4 +1,4 @@
-/// Loader and tokenizer rules of Qwen3 and scaled Llama files, checked on small GGUF headers built here.
+/// Loader and tokenizer rules of Qwen3, Mistral, and scaled Llama files, checked on small GGUF headers built here.
 /// The real files are checked by `tests/verify_v2.sh pr3a`, so these tests need no download.
 namespace bcpp
 
@@ -223,6 +223,20 @@ test "a scaled Llama without rope_freqs is refused, an unscaled one opens" {
     assert short.context_length == 8192
 }
 
+test "sliding windows and mixtures of experts are refused" {
+    let cases: Vec<(str, u32, str)> = [
+        ("attention.sliding_window", 4096, "sliding-window attention (4096 tokens) is not supported"),
+        ("attention.sliding_window", 8192, "none"),
+        ("attention.sliding_window", 0, "none"),
+        ("expert_count", 8, "mixture-of-experts llama models are not supported"),
+    ]
+    for (key, v, want) in cases {
+        let g = tiny_llama("short", false)
+        g.u32s("llama.$key", v)
+        assert load_error(g) == want
+    }
+}
+
 /// The GPT-2 text of byte `b`.
 priv fn byte_text(b: u32) -> str {
     let plain = (b >= 33 && b < 127) || (b >= 161 && b < 173) || (b >= 174 && b < 256)
@@ -267,7 +281,31 @@ test "the pre-tokenizer name picks the digit rule, and an unknown one is refused
     let l = try { Tokenizer.from_head(tiny_vocab("llama-bpe", ms))? } catch { GpuError { .. } => { assert false; return } }
     assert q.encode("2026", false) == [50u32, 48, 50, 54]
     assert l.encode("2026", false) == [258u32, 50, 54]
-    assert vocab_error(tiny_vocab("gpt-2", ms)).contains("unsupported pre-tokenizer gpt-2, want llama-bpe or qwen2")
+    assert vocab_error(tiny_vocab("gpt-2", ms)).contains("unsupported pre-tokenizer gpt-2, want llama-bpe, qwen2, or tekken")
+}
+
+test "tekken splits at a change to capitals, and leaves digits and contractions apart" {
+    let toks: Vec<str> = [byte_text(b) for b in 0u32..256]
+    for t in ["aB", "Ba", "a'", "20", "</s>"] { toks.push(t.clone()) }
+    let types: Vec<u32> = Vec.filled(260, 1u32)
+    types.push(3u32)
+    let cases: Vec<(str, Vec<u32>)> = [("tekken", [97u32, 257, 50, 48, 97, 39, 115]), ("llama-bpe", [256u32, 97, 259, 97, 39, 115])]
+    for (pre, want) in cases {
+        let g = Gg.new()
+        g.text("tokenizer.ggml.model", "gpt2")
+        g.text("tokenizer.ggml.pre", pre)
+        g.texts("tokenizer.ggml.tokens", toks)
+        g.i32s("tokenizer.ggml.token_type", types)
+        g.texts("tokenizer.ggml.merges", ["a B", "B a", "a '", "2 0"])
+        g.u32s("tokenizer.ggml.eos_token_id", 260)
+        g.flag("tokenizer.ggml.add_bos_token", false)
+        let t = try { Tokenizer.from_head(g.head())? } catch { GpuError { .. } => { assert false; return } }
+        assert t.encode("aBa20a's", false) == want
+        assert t.eog == [260u32]
+    }
+    let spm = Gg.new()
+    spm.text("tokenizer.ggml.model", "llama")
+    assert vocab_error(spm.head()).contains("unsupported tokenizer llama, want gpt2")
 }
 
 test "user-defined tokens match in text, unused ones do not, and BOS follows the file" {

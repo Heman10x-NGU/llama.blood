@@ -53,6 +53,8 @@ pub struct Engine {
     /// The graph of a GGUF model, or Inkling 2. One of these has one element and the other none: Blood changes an element of a
     /// Vec in place, but not what is inside an enum.
     pub gr: Vec<bcpp.Graph>
+    /// The other prefix slots, in the graph's order. Empty with one slot.
+    pub parked: Vec<Parked>
     pub ink: Vec<InkRun>
     /// Request id per row, 0 when free.
     pub slots: Vec<u64>
@@ -71,6 +73,13 @@ pub struct Engine {
     pub kv_saved: u64
     /// The cache was asked for this group's blocks already.
     pub kv_probed: bool
+}
+
+/// A shared prefix that waits in GPU memory while the group runs on another one.
+pub struct Parked {
+    pub toks: Vec<u32>
+    /// The step it was parked after, 0 when it was never used.
+    pub used: u64
 }
 
 /// What a decode step feeds one row.
@@ -106,6 +115,32 @@ pub fn plan_group(prompts: [Vec<u32>], slots: u64, rest_max: u64) -> (Vec<u64>, 
 /// True when `prompt` can join a group that already runs on `shared`.
 pub fn can_join(prompt: [u32], shared: [u32], rest_max: u64) -> bool {
     prompt.len() > shared.len() && prompt.len() - shared.len() <= rest_max && common_prefix(prompt, shared) == shared.len()
+}
+
+/// The parked prefix to run `want` on, or `.None` to stay on `active`: the longest match among those that
+/// lose at most half of their tokens to it, or else the least recently used one. An empty slot, when there
+/// is one, takes `want` instead of a match that would lose more than `REST_MAX` tokens.
+pub fn pick_prefix(active: [u32], parked: [Parked], want: [u32]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let most = common_prefix(active, want)
+    let lost = active.len() - most
+    if 2 * most < active.len() { most = 0 }
+    for i in 0u64..parked.len() {
+        let n = common_prefix(parked[i].toks, want)
+        if n > most && 2 * n >= parked[i].toks.len() {
+            best = .Some(i)
+            most = n
+            lost = parked[i].toks.len() - n
+        }
+    }
+    if most > 0 && lost > REST_MAX {
+        if active.is_empty() { return .None }
+        for i in 0u64..parked.len() { if parked[i].toks.is_empty() { return .Some(i) } }
+    }
+    if most > 0 || active.is_empty() || parked.is_empty() { return best }
+    let old: u64 = 0
+    for i in 1u64..parked.len() { if parked[i].used < parked[old].used { old = i } }
+    .Some(old)
 }
 
 pub fn Engine.find(en: Engine, id: u64) -> Option<u64> {
@@ -215,6 +250,7 @@ priv fn Engine.start_group(mut en: Engine, now: u64) -> bool needs { bcpp.GpuSys
     let (picked, share) = plan_group(prompts, en.slots.len(), en.rest_max())
     // Keep the part of the cache that this group needs too.
     if en.gr.len() > 0 {
+        en.use_prefix(prompts[0].view_of()[0..share])
         let had = en.gr[0].prefix_len.to_u64()
         let keep = std.num.min(common_prefix(en.shared, prompts[0]), std.num.min(share, had))
         en.gr[0].truncate(keep.to_u32()) ?? en.gr[0].reset()
@@ -223,6 +259,18 @@ priv fn Engine.start_group(mut en: Engine, now: u64) -> bool needs { bcpp.GpuSys
     if en.ink.len() > 0 { en.ink[0].turn(en.shared, en.slots.len()) } else { en.kv_group(en.gr[0].prefix_len.to_u64()) }
     for p in picked { en.place(waiting[p]) }
     true
+}
+
+/// Swaps in the prefix slot that `want` runs on. Only between groups, when no row reads the shared cache.
+priv fn Engine.use_prefix(mut en: Engine, want: [u32]) {
+    if en.parked.is_empty() { return }
+    let held = en.shared.view_of()[0..en.gr[0].prefix_len.to_u64()].to_vec()
+    let .Some(i) = pick_prefix(held, en.parked, want) else { return }
+    en.shared = en.parked[i].toks.clone()
+    en.parked[i] = Parked { toks: held, used: if held.is_empty() { 0 } else { en.steps } }
+    en.gr[0].swap_prefix(i, en.shared.len().to_u32())
+    // Blocks of this prefix that are on disk already are found there again.
+    en.kv_saved = 0
 }
 
 /// Of the private tokens of Inkling 2, half stay for the reply.

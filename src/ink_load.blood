@@ -307,6 +307,7 @@ pub fn ink_info(dir: str) -> str needs { std.sys.Fs } fails { GpuError } {
 /// Opens a model directory, and the one of its drafter unless `drafter` is empty. With `check`, it also compares every packed
 /// matrix with the bytes of the file.
 pub fn InkModel.open(g: Gpu, dir: str, drafter: str, check: bool) -> InkModel needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if std.os.target() is .Windows { fail bad("Inkling 2 models are not supported on Windows yet") }
     let t0 = std.perf.now_ns()
     let w = InkWeights.new()
     let s = InkScratch.new()

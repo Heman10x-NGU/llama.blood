@@ -1,19 +1,24 @@
-// CUDA driver bridge: the bc_* functions of metal_bridge.h on Linux.
-// libcuda.so.1 is opened at run time, so the build needs no CUDA SDK and a machine without an
+// CUDA driver bridge: the bc_* functions of metal_bridge.h on Linux and Windows.
+// The driver is opened at run time, so the build needs no CUDA SDK and a machine without an
 // NVIDIA driver gets a clear error. Kernels come from kernels/cuda/*.cu through tools/build_cuda.sh.
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
-#include <stdatomic.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
+#endif
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "metal_bridge.h"
 
 #if __has_include("kernels/cuda/kernels_fatbin.h")
@@ -108,17 +113,24 @@ uint64_t bc_last_error(uint8_t *buf, size_t len) {
     return n < len ? n : len;
 }
 
-// Opens libcuda.so.1 once per process. bc_err is per thread, so the text is kept for later callers.
-static pthread_once_t bc_once = PTHREAD_ONCE_INIT;
+// Loads the driver once per process. bc_err is per thread, so the text is kept for later callers.
 static char bc_driver_err[256];
 static void bc_load_driver(void) {
+#ifdef _WIN32
+    HMODULE so = LoadLibraryExW(L"nvcuda.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!so) { snprintf(bc_driver_err, sizeof bc_driver_err, "no NVIDIA driver found (cannot load nvcuda.dll)"); return; }
+#define BC_SYM GetProcAddress
+#else
     void *so = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!so) { snprintf(bc_driver_err, sizeof bc_driver_err, "no NVIDIA driver found (cannot load libcuda.so.1)"); return; }
+#define BC_SYM dlsym
+#endif
 #define X(field, symbol, args)                                                                      \
-    *(void **)&cu.field = dlsym(so, symbol);                                                        \
+    cu.field = (CUresult (*) args)BC_SYM(so, symbol);                                               \
     if (!cu.field) { snprintf(bc_driver_err, sizeof bc_driver_err, "the NVIDIA driver is too old: no %s", symbol); return; }
     BC_CUDA_API(X)
 #undef X
+#undef BC_SYM
     CUresult r = cu.cuInit(0);
     if (r != 0) {
         const char *name = NULL;
@@ -181,13 +193,45 @@ static void bc_lib_unref(bc_lib *l) {
     free(l);
 }
 static uint64_t bc_now_ns(void) {
+#ifdef _WIN32
+    LARGE_INTEGER t, freq;
+    QueryPerformanceCounter(&t);
+    QueryPerformanceFrequency(&freq);
+    uint64_t ticks = t.QuadPart, hz = freq.QuadPart;
+    return ticks / hz * 1000000000u + ticks % hz * 1000000000u / hz;
+#else
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+#endif
+}
+
+#ifdef _WIN32
+static BOOL CALLBACK bc_init_driver(PINIT_ONCE once, void *arg, void **ctx) {
+    (void)once; (void)arg; (void)ctx;
+    bc_load_driver();
+    return TRUE;
+}
+#endif
+
+static size_t bc_page_size(void) {
+#ifdef _WIN32
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    return (size_t)getpagesize();
+#endif
 }
 
 int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
-    pthread_once(&bc_once, bc_load_driver);
+#ifdef _WIN32
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, bc_init_driver, NULL, NULL);
+#else
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, bc_load_driver);
+#endif
     if (bc_driver_err[0]) return bc_fail(bc_driver_err);
     int n = 0;
     CU_TRY(cu.cuDeviceGetCount(&n), "cuDeviceGetCount");
@@ -223,7 +267,7 @@ uint64_t bc_device_info(uint64_t dev, uint32_t what) {
     switch (what) {
         case 0: case 1: return d->total;
         case 2: return atomic_load(&d->allocated);
-        case 5: return (uint64_t)getpagesize();
+        case 5: return bc_page_size();
         case 6: return 1; // mul_mm_dec takes more rows on the y axis of the grid
         default: return 0;
     }
@@ -242,9 +286,44 @@ static int32_t bc_alloc(uint64_t dev, uint64_t len, bc_buf **out) {
     *out = b;
     return 0;
 }
+#ifdef _WIN32
+static int bc_path(const uint8_t *path, size_t len, wchar_t out[4096]) {
+    if (!len || len >= 4096 || memchr(path, 0, len)) return bc_fail("invalid path");
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path, (int)len, out, 4095);
+    if (!n) return bc_fail("invalid UTF-8 path");
+    out[n] = 0;
+    return 0;
+}
+#endif
+
+static void bc_unmap(void *p, size_t len) {
+#ifdef _WIN32
+    (void)len;
+    UnmapViewOfFile(p);
+#else
+    munmap(p, len);
+#endif
+}
+
 // Uploads the file through one pinned staging block. The mapping stays, so the header reads that
 // follow need no GPU copy. bc_release drops both.
 int32_t bc_map_file(uint64_t dev, const uint8_t *path, size_t path_len, uint64_t *out_buf, uint64_t *out_file_len) {
+#ifdef _WIN32
+    wchar_t p[4096];
+    if (bc_path(path, path_len, p) != 0) return -1;
+    HANDLE file = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return bc_fail("cannot open model file");
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0) { CloseHandle(file); return bc_fail("cannot stat model file"); }
+    HANDLE mapping = CreateFileMappingW(file, NULL, PAGE_READONLY, 0, 0, NULL);
+    CloseHandle(file);
+    if (!mapping) return bc_fail("cannot create model mapping");
+    void *m = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(mapping);
+    if (!m) return bc_fail("cannot map model file");
+    size_t file_len = (size_t)size.QuadPart;
+    size_t map_len = file_len;
+#else
     char p[4096];
     if (path_len >= sizeof p) return bc_fail("path too long");
     memcpy(p, path, path_len); p[path_len] = 0;
@@ -252,14 +331,16 @@ int32_t bc_map_file(uint64_t dev, const uint8_t *path, size_t path_len, uint64_t
     if (fd < 0) return bc_fail(strerror(errno));
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return bc_fail("cannot stat model file"); }
-    size_t page = (size_t)getpagesize();
-    size_t map_len = ((size_t)st.st_size + page - 1) & ~(page - 1);
+    size_t file_len = (size_t)st.st_size;
+    size_t page = bc_page_size();
+    size_t map_len = (file_len + page - 1) & ~(page - 1);
     void *m = mmap(NULL, map_len, PROT_READ, MAP_SHARED, fd, 0);
     int map_errno = errno;
     close(fd);
     if (m == MAP_FAILED) return bc_fail(strerror(map_errno));
+#endif
     bc_buf *b = NULL;
-    if (bc_alloc(dev, map_len, &b) != 0) { munmap(m, map_len); return -1; }
+    if (bc_alloc(dev, map_len, &b) != 0) { bc_unmap(m, map_len); return -1; }
     b->map = m;
     const size_t chunk = (size_t)64 << 20;
     void *staging = NULL;
@@ -271,9 +352,15 @@ int32_t bc_map_file(uint64_t dev, const uint8_t *path, size_t path_len, uint64_t
     }
     if (staging) cu.cuMemFreeHost(staging);
     if (r != 0) { bc_fail_cu(r, "model upload"); bc_release(bc_handle(b)); return -1; }
-    *out_buf = bc_handle(b); *out_file_len = (uint64_t)st.st_size;
+    *out_buf = bc_handle(b); *out_file_len = file_len;
     return 0;
 }
+#ifdef _WIN32
+int32_t bc_upload_range(uint64_t dst, uint64_t dst_off, const uint8_t *path, size_t path_len, uint64_t file_off, uint64_t len) {
+    (void)dst; (void)dst_off; (void)path; (void)path_len; (void)file_off; (void)len;
+    return bc_fail("Inkling 2 models are not supported on Windows yet");
+}
+#else
 // Copies bytes of a file to a buffer. Several threads read, because a network volume answers one at a time slowly.
 enum { BC_READERS = 8, BC_READ_BYTES = 16 << 20 };
 typedef struct { bc_dev *dev; CUdeviceptr to; int fd; uint64_t off, len; _Atomic uint64_t next; atomic_int failed; char err[256]; } bc_upload;
@@ -321,6 +408,7 @@ int32_t bc_upload_range(uint64_t dst, uint64_t dst_off, const uint8_t *path, siz
     close(u.fd);
     return atomic_load(&u.failed) ? bc_fail(u.err) : 0;
 }
+#endif
 int32_t bc_buffer_new(uint64_t dev, uint64_t len, uint64_t *out_buf) {
     bc_buf *b = NULL;
     if (bc_alloc(dev, len, &b) != 0) return -1;
@@ -374,12 +462,20 @@ int32_t bc_buffer_copy(uint64_t dst, uint64_t doff, uint64_t src, uint64_t soff,
     return 0;
 }
 int32_t bc_disk_free(const uint8_t *path, size_t path_len, uint64_t *out_bytes) {
+#ifdef _WIN32
+    wchar_t p[4096];
+    if (bc_path(path, path_len, p) != 0) return -1;
+    ULARGE_INTEGER free_bytes;
+    if (!GetDiskFreeSpaceExW(p, &free_bytes, NULL, NULL)) return bc_fail("cannot query free disk space");
+    *out_bytes = free_bytes.QuadPart;
+#else
     char p[4096];
     if (path_len >= sizeof p) return bc_fail("path too long");
     memcpy(p, path, path_len); p[path_len] = 0;
     struct statvfs v;
     if (statvfs(p, &v) != 0) return bc_fail(strerror(errno));
     *out_bytes = (uint64_t)v.f_bavail * (uint64_t)v.f_frsize;
+#endif
     return 0;
 }
 
@@ -741,7 +837,7 @@ void bc_release(uint64_t h) {
             bc_buf *b = p;
             cu.cuCtxSetCurrent(b->dev->ctx);
             cu.cuMemFree(b->ptr);
-            if (b->map) munmap(b->map, b->len);
+            if (b->map) bc_unmap(b->map, b->len);
             atomic_fetch_sub(&b->dev->allocated, b->len);
             bc_dev_unref(b->dev);
             break;

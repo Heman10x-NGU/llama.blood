@@ -4,6 +4,27 @@ priv const M1: str = "models/l32-1b-q4_0.gguf"
 /// tokenizer.json of Inkling 2 Mini.
 priv const INK: str = "models/Inkling-2-Mini/tokenizer.json"
 
+test "model ids omit the directory on Windows and Unix" {
+    if std.os.target() is .Windows {
+        assert model_name("C:\\models\\tiny.gguf") == "tiny"
+        assert model_name("C:/models\\tiny.gguf") == "tiny"
+    }
+    assert model_name("/models/tiny.gguf") == "tiny"
+    assert model_name("tiny") == "tiny"
+}
+
+test "Windows refuses persistent prompt storage before opening a model" {
+    if std.os.target() is .Windows {
+        provide { bcpp.GpuSys, std.sys.Host } {
+            let msg = try {
+                let _en = Engine.open("missing.gguf", 512, 64, false, 1, "", false, "cache", 1_000_000_000, 0)?
+                "accepted"
+            } catch { bcpp.GpuError { message } => message }
+            assert msg.starts_with("--kv-cache-dir is unavailable")
+        }
+    }
+}
+
 priv fn seen(evs: [Ev]) -> str {
     let out: str = ""
     for e in evs {
@@ -115,6 +136,99 @@ test "a group takes only requests whose private part is short" {
     assert !can_join(near, a.view_of()[0..80], 10)
     assert !can_join(a.view_of()[0..95], a.view_of()[0..95], 10)
     assert !can_join(near, a.view_of()[0..99], 10)
+}
+
+priv fn of(x: u32) -> Vec<u32> { Vec.filled(100, x) }
+
+test "a prompt goes to the slot it matches, or else to the least recently used one" {
+    let parked = [Parked { toks: of(1), used: 7 }, Parked { toks: of(2), used: 5 }]
+    // Hits: the active slot stays, and a parked one is swapped in.
+    assert pick_prefix(of(3), parked, of(3)) is .None
+    assert pick_prefix(of(3), parked, of(1)) is .Some(0)
+    // A miss replaces the oldest, and one shared header does not make it a hit.
+    assert pick_prefix(of(3), parked, of(4)) is .Some(1)
+    let far = of(1)
+    for i in 10u64..100 { far[i] = 9 }
+    assert pick_prefix(of(3), parked, far) is .Some(1)
+    // Empty slots go first, and one slot is always the active one.
+    assert pick_prefix([], parked, of(4)) is .None
+    assert pick_prefix(of(3), [Parked { toks: of(1), used: 7 }, Parked { toks: [], used: 0 }], of(4)) is .Some(1)
+    assert pick_prefix(of(3), [], of(4)) is .None
+}
+
+priv fn slot(toks: [u32]) -> Parked { Parked { toks: toks.to_vec(), used: if toks.is_empty() { 0 } else { 7 } } }
+
+test "an empty slot is used before a match that would lose a long tail" {
+    // Two agents with the same tool list: 1,300 of 2,000 tokens are shared.
+    let a: Vec<u32> = Vec.filled(2000, 1)
+    let b = a.clone()
+    for i in 1300u64..2000 { b[i] = 2 }
+    assert pick_prefix(a, [slot(of(3)), slot([])], b) is .Some(1)
+    assert pick_prefix(of(3), [slot(a), slot([])], b) is .Some(1)
+    assert pick_prefix([], [slot(a)], b) is .None
+    // Without an empty slot the longest match is reused.
+    assert pick_prefix(a, [slot(of(3))], b) is .None
+    assert pick_prefix(of(3), [slot(a)], b) is .Some(0)
+    // Losing up to REST_MAX tokens is still a match.
+    assert pick_prefix(a, [slot([])], a.view_of()[0..2000 - REST_MAX]) is .None
+    assert pick_prefix(a, [slot([])], a.view_of()[0..1999 - REST_MAX]) is .Some(0)
+}
+
+/// Queues a greedy request with 700 prompt tokens that depend on `seed`.
+priv fn queue(mut en: Engine, id: u64, seed: u32) fails { Refused } {
+    let prompt: Vec<u32> = [1000 + ((i + seed) * 7919) % 20000 for i in 0u32..700]
+    // The same reply id in every engine.
+    en.boot = 0
+    en.add(id, Api.OpenAi, Ask { prompt: prompt, max_tokens: 8, sp: bcpp.SampleParams.greedy(), stops: [], stream: false, usage: false, tools: ToolStyle.Off, names: [], ignore_eos: false, think: false }, 0)?
+}
+
+/// Pulls request `id` to its end. Returns its reply and how many steps the engine took.
+priv fn finish(mut en: Engine, id: u64) -> (str, u64) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let from = en.steps
+    while en.find(id) is .Some(_) { let _step = en.pull(id, mut out) }
+    (out.to_str()?, en.steps - from)
+}
+
+test "prefix slots keep the last prompts and change no reply" {
+    provide { bcpp.GpuSys, std.sys.Host } {
+        let one = Engine.open(M1, 1024, 64, false, 2, "", false, "", 0, 0)?
+        let two = Engine.open(M1, 1024, 64, false, 2, "", false, "", 0, 0)?
+        two.add_prefixes(1)?
+        // Prompts 0 and 1 in turn. Then 2 replaces 1, and 1 replaces 2.
+        let hits: Vec<bool> = []
+        for seed in [0u32, 1, 0, 1, 0, 2, 0, 1] {
+            queue(mut one, 1, seed)?
+            queue(mut two, 1, seed)?
+            let (a, x) = finish(mut one, 1)?
+            let (b, y) = finish(mut two, 1)?
+            assert a == b
+            // A hit skips the two steps that read the prompt.
+            assert y == x || y + 2 == x
+            hits.push(y < x)
+        }
+        assert hits == [false, false, true, true, true, false, true, false]
+        let big = try { two.add_prefixes(1_000_000)?; "none" } catch { bcpp.GpuError { message } => message }
+        assert big.contains("does not fit in GPU memory")
+    }
+}
+
+test "a running group keeps its slot while another prompt waits" {
+    provide { bcpp.GpuSys, std.sys.Host } {
+        let en = Engine.open(M1, 1024, 64, false, 2, "", false, "", 0, 0)?
+        en.add_prefixes(1)?
+        queue(mut en, 1, 0)?
+        let out = std.bytes.Bytes.new()
+        while en.count(Phase.Running) == 0 { let _step = en.pull(1, mut out) }
+        let first = en.shared.clone()
+        queue(mut en, 2, 1)?
+        while en.count(Phase.Running) > 0 {
+            assert en.shared == first && en.gens[1].phase == Phase.Waiting
+            let _step = en.pull(1, mut out)
+        }
+        let _reply = finish(mut en, 2)?
+        assert en.shared != first && en.parked[0].toks == first
+    }
 }
 
 priv fn verdict(host: Option<str>, origin: Option<str>, post: bool, ct: Option<str>) -> u16 {

@@ -42,7 +42,7 @@ MAX_TIES = 2
 # Texts of end-of-generation tokens, as in src/tokenizer.blood.
 EOG_TEXTS = {
     "<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>",
-    "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<end_of_turn>", "<eos>",
+    "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<end_of_turn>", "<eos>", "</s>",
 }
 
 

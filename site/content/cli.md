@@ -52,7 +52,7 @@ The prefix file holds the common text. The suffixes file holds a JSON array of s
 
 ## Check the executables
 
-The CLI package omits `.Net`, so the Blood compiler rejects network calls in its code. The seal check then scans the binary’s imported symbols and linked libraries: 0 network symbols in `blood_cpp`, and 6 in the server, which needs them. The CLI retains `.Process`, which permits child processes, and Blood’s capability checks don’t cover native bridge code. Use an OS sandbox if you need network isolation.
+The CLI package omits `.Net`, so the Blood compiler rejects network calls in its code. On macOS and Linux, the seal check scans the binary’s imported symbols and linked libraries: 0 network symbols in `blood_cpp`, and 6 in the server, which needs them. On Windows, the [only Winsock import](./privacy.html) is `closesocket`. The CLI retains `.Process`, which permits child processes, and Blood’s capability checks don’t cover native bridge code. Use an OS sandbox if you need network isolation.
 
 ```sh
 bash tests/check_seal.sh llama-blood-server
