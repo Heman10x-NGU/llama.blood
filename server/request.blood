@@ -234,7 +234,7 @@ pub fn build_prompt(mut h: Host, msgs: [bcpp.ChatMsg], tools: [std.json.Value], 
     let ids = try {
         if ink { bcpp.ink_chat_encode_after(h.tok, mut h.last, msgs, if texts.len() > 0 { "[${std.text.join(texts, ",")}]" } else { "" }, if effort == "" && no_think { "none" } else { effort })? } else { bcpp.chat_encode_tools(h.tok, h.style, msgs, texts)? }
     } catch { bcpp.GpuError { message } => fail bad(message) }
-    if no_think && h.style == bcpp.ChatStyle.ChatMl {
+    if no_think && (h.style == bcpp.ChatStyle.ChatMl || h.style == bcpp.ChatStyle.K2Horizon) {
         bcpp.chat_no_think(h.tok, h.style, mut ids) catch { bcpp.GpuError { message } => fail bad(message) }
     }
     if ids.len() > h.ctx.to_u64() { fail bad("the prompt has ${ids.len()} tokens, more than the context size of ${h.ctx}") }

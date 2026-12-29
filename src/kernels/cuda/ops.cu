@@ -43,7 +43,9 @@ static __device__ __forceinline__ float block_sum256(float v) {
     return s;
 }
 
-// One block per row, one thread per 4 values. With `res`, first adds it to x. out may be x.
+// One block per (row, group), one thread per 4 values. With `res`, first adds it to x. out may be x.
+// For standard RMSNorm, grid.y == 1 and p.n_embd is the full row width; for Grouped RMSNorm (K2-Horizon),
+// grid.y == n_groups and p.n_embd is group_size = n_embd / n_groups.
 static __device__ __forceinline__ void norm_row(const float4 *x, float4 *x_out, const float4 *res, const float *w, float *out,
                                                 const NormParams &p) {
     const uint32_t n4 = p.n_embd / 4;
@@ -59,19 +61,22 @@ static __device__ __forceinline__ void norm_row(const float4 *x, float4 *x_out, 
     }
     const float inv = 1.0f / sqrtf(block_sum256(sum) / (float)p.n_embd + p.eps);
     const float4 *wr = (const float4 *)w;
-    float4 *o = (float4 *)(out + (size_t)blockIdx.x * p.n_embd);
+    float4 *o = (float4 *)out;
     for (uint32_t i = threadIdx.x; i < n4; i += 256) {
         const float4 v = x[i], g = wr[i];
         o[i] = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z, v.w * inv * g.w);
     }
 }
 extern "C" __global__ __launch_bounds__(256) void rms_norm(const float *x, const float *w, float *out, NormParams p, Consts) {
-    norm_row((const float4 *)(x + (size_t)blockIdx.x * p.n_embd), nullptr, nullptr, w, out, p);
+    const size_t x_at = ((size_t)blockIdx.x * gridDim.y + blockIdx.y) * p.n_embd;
+    const size_t w_at = (size_t)blockIdx.y * p.n_embd;
+    norm_row((const float4 *)(x + x_at), nullptr, nullptr, w + w_at, out + x_at, p);
 }
-// x[row] += res[row]; out[row] = rms_norm(x[row]) * w.
+// x[row, grp] += res[row, grp]; out[row, grp] = rms_norm(x[row, grp]) * w[grp].
 extern "C" __global__ __launch_bounds__(256) void add_rms_norm(float *x, const float *res, const float *w, float *out, NormParams p, Consts) {
-    const size_t at = (size_t)blockIdx.x * p.n_embd;
-    norm_row((const float4 *)(x + at), (float4 *)(x + at), (const float4 *)(res + at), w, out, p);
+    const size_t x_at = ((size_t)blockIdx.x * gridDim.y + blockIdx.y) * p.n_embd;
+    const size_t w_at = (size_t)blockIdx.y * p.n_embd;
+    norm_row((const float4 *)(x + x_at), (float4 *)(x + x_at), (const float4 *)(res + x_at), w + w_at, out + x_at, p);
 }
 
 // cos and sin the way NumPy 2.3 computes them (Cody-Waite reduction, then polynomials), so a rotated K

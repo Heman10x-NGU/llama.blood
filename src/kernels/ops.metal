@@ -56,15 +56,20 @@ EMBED("f16", EmF16)
 EMBED("bf16", EmBF16)
 #undef EMBED
 
-// One threadgroup of 256 threads per row (float4 vectorized, register-resident up to n_embd=4096).
+// One threadgroup of 256 threads per (row, group) (float4 vectorized, register-resident up to group_size=4096).
+// For standard RMSNorm, ntg.y == 1 and p.n_embd is the full row width; for Grouped RMSNorm (K2-Horizon),
+// ntg.y == n_groups and p.n_embd is group_size = n_embd / n_groups.
 kernel void rms_norm(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
                      device float *out [[buffer(2)]], constant NormParams &p [[buffer(3)]],
-                     uint row [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint2 ntg [[threadgroups_per_grid]],
+                     uint t [[thread_position_in_threadgroup]],
                      uint nt [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                      uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float part[32];
     const uint n4 = p.n_embd / 4;
-    device const float4 *xr = (device const float4 *)(x + ulong(row) * p.n_embd);
+    const ulong x_at = (ulong(tg.x) * ntg.y + tg.y) * p.n_embd;
+    const ulong w_at = ulong(tg.y) * p.n_embd;
+    device const float4 *xr = (device const float4 *)(x + x_at);
     float4 reg[4];
     float sum = 0.0f;
     uint k = 0;
@@ -83,8 +88,8 @@ kernel void rms_norm(device const float *x [[buffer(0)]], device const float *w 
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv = rsqrt(part[0] / float(p.n_embd) + p.eps);
-    device const float4 *wr = (device const float4 *)w;
-    device float4 *o = (device float4 *)(out + ulong(row) * p.n_embd);
+    device const float4 *wr = (device const float4 *)(w + w_at);
+    device float4 *o = (device float4 *)(out + x_at);
     k = 0;
     for (uint i = t; i < n4; i += nt, k++) {
         float4 v = (k < 4) ? reg[k] : xr[i];
@@ -92,18 +97,21 @@ kernel void rms_norm(device const float *x [[buffer(0)]], device const float *w 
     }
 }
 
-// Fused residual add + register-resident RMS norm: x[row] += res[row]; out[row] = rms_norm(x[row]) * w.
+// Fused residual add + register-resident (grouped) RMS norm: x[row, grp] += res[row, grp]; out = rms_norm(x) * w.
 // Eliminates one dispatch, one barrier, and two full memory reads of x at every layer transition.
 kernel void add_rms_norm(device float *x [[buffer(0)]], device const float *res [[buffer(1)]],
                          device const float *w [[buffer(2)]], device float *out [[buffer(3)]],
                          constant NormParams &p [[buffer(4)]],
-                         uint row [[threadgroup_position_in_grid]], uint t [[thread_position_in_threadgroup]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint2 ntg [[threadgroups_per_grid]],
+                         uint t [[thread_position_in_threadgroup]],
                          uint nt [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                          uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float part[32];
     const uint n4 = p.n_embd / 4;
-    device float4 *xr = (device float4 *)(x + ulong(row) * p.n_embd);
-    device const float4 *rr = (device const float4 *)(res + ulong(row) * p.n_embd);
+    const ulong x_at = (ulong(tg.x) * ntg.y + tg.y) * p.n_embd;
+    const ulong w_at = ulong(tg.y) * p.n_embd;
+    device float4 *xr = (device float4 *)(x + x_at);
+    device const float4 *rr = (device const float4 *)(res + x_at);
     float4 reg[4];
     float sum = 0.0f;
     uint k = 0;
@@ -123,8 +131,8 @@ kernel void add_rms_norm(device float *x [[buffer(0)]], device const float *res 
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv = rsqrt(part[0] / float(p.n_embd) + p.eps);
-    device const float4 *wr = (device const float4 *)w;
-    device float4 *o = (device float4 *)(out + ulong(row) * p.n_embd);
+    device const float4 *wr = (device const float4 *)(w + w_at);
+    device float4 *o = (device float4 *)(out + x_at);
     k = 0;
     for (uint i = t; i < n4; i += nt, k++) {
         float4 v = (k < 4) ? reg[k] : xr[i];

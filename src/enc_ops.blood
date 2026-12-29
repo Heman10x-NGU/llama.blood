@@ -71,23 +71,33 @@ pub fn OpsPipes.enc_embed(p: OpsPipes, e: Enc, w: Buf, t: TensorRef, tokens: At,
 
 /// out [n, n_embd] = rms_norm(x [n, n_embd]) * w [n_embd].
 pub fn OpsPipes.enc_rms_norm(p: OpsPipes, e: Enc, x: At, w: At, out: At, n: u32, n_embd: u32, eps: f32) needs { GpuSys } fails { GpuError } {
+    p.enc_group_rms_norm(e, x, w, out, n, n_embd, 1u32, eps)?
+}
+
+/// Grouped RMSNorm: normalizes each of `groups` contiguous slices of `n_embd / groups` independently, then scales by `w [n_embd]`.
+pub fn OpsPipes.enc_group_rms_norm(p: OpsPipes, e: Enc, x: At, w: At, out: At, n: u32, n_embd: u32, groups: u32, eps: f32) needs { GpuSys } fails { GpuError } {
     e.pipe(p.rms_norm)?
     e.buf(0, x.buf, x.off)?
     e.buf(1, w.buf, w.off)?
     e.buf(2, out.buf, out.off)?
-    e.params(3, [n, n_embd, eps.to_bits()])?
-    e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e.params(3, [n, n_embd / groups, eps.to_bits()])?
+    e.dispatch([n, groups, 1u32], [256u32, 1u32, 1u32])?
 }
 
 /// Fused x += res; out = rms_norm(x) * w.
 pub fn OpsPipes.enc_add_rms_norm(p: OpsPipes, e: Enc, x: At, res: At, w: At, out: At, n: u32, n_embd: u32, eps: f32) needs { GpuSys } fails { GpuError } {
+    p.enc_add_group_rms_norm(e, x, res, w, out, n, n_embd, 1u32, eps)?
+}
+
+/// Fused x += res; out = group_rms_norm(x, groups) * w.
+pub fn OpsPipes.enc_add_group_rms_norm(p: OpsPipes, e: Enc, x: At, res: At, w: At, out: At, n: u32, n_embd: u32, groups: u32, eps: f32) needs { GpuSys } fails { GpuError } {
     e.pipe(p.add_rms_norm)?
     e.buf(0, x.buf, x.off)?
     e.buf(1, res.buf, res.off)?
     e.buf(2, w.buf, w.off)?
     e.buf(3, out.buf, out.off)?
-    e.params(4, [n, n_embd, eps.to_bits()])?
-    e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e.params(4, [n, n_embd / groups, eps.to_bits()])?
+    e.dispatch([n, groups, 1u32], [256u32, 1u32, 1u32])?
 }
 
 /// q_out [n, s.heads, s.head_dim] = q_in rotated by pos[i] * inv_freq, neighboring pairs unless `split_rope`.
