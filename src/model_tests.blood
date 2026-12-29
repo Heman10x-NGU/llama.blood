@@ -216,3 +216,14 @@ test "rejects a truncated file and a bad magic number on disk" {
         assert e_bad.contains("bad magic")
     }
 }
+
+test "only aligned Q4_0 matrices of whole tiles are packable" {
+    let t = TensorRef { off: 32, ggml_type: 2, n_in: 2048, n_out: 512, row_bytes: 1152 }
+    assert packable(t)
+    for bad in [
+        TensorRef { off: 34, ggml_type: 2, n_in: 2048, n_out: 512, row_bytes: 1152 },
+        TensorRef { off: 32, ggml_type: 3, n_in: 2048, n_out: 512, row_bytes: 1280 },
+        TensorRef { off: 32, ggml_type: 2, n_in: 2080, n_out: 512, row_bytes: 1170 },
+        TensorRef { off: 32, ggml_type: 2, n_in: 2048, n_out: 516, row_bytes: 1152 },
+    ] { assert !packable(bad) }
+}

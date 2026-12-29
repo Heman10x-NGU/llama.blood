@@ -206,6 +206,7 @@ priv struct GenArgs {
 priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
     let g = Gpu.open()?
     let m = Model.open(g, a.model)?
+    m.pack(g)?
     let tok = Tokenizer.from_head(m.head)?
     tok.check_model(m.config.n_vocab)?
     let text = if a.have_prompt { a.prompt.clone() } else { read_file(a.file)? }
@@ -320,6 +321,7 @@ priv const EXIT_INTERRUPTED: u8 = 130
 priv fn agents(model: str, prefix_file: str, suffix_file: str, n: u32, ignore_eos: bool, json: bool, demo: bool, sp: SampleParams) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Tty, std.sys.Signals } fails { GpuError } {
     let g = Gpu.open()?
     let m = Model.open(g, model)?
+    m.pack(g)?
     let tok = Tokenizer.from_head(m.head)?
     tok.check_model(m.config.n_vocab)?
     let prefix = tok.encode(read_file(prefix_file)?, tok.add_bos)

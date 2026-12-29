@@ -182,3 +182,26 @@ test "Graph.open rejects tail KV caches that exceed u32 element indexing" {
         assert e.contains("u32 element index limit")
     }
 }
+
+/// Logits of the last of `rows` equal rows after a prefill and one decode step.
+priv fn step_logits(g: Gpu, m: Model, rows: u32) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let ids = france()
+    let n = rows.to_u64()
+    let gr = Graph.open(g, m, 5, 2, rows)?
+    gr.prefill(ids[0..5])?
+    let _t = gr.decode_step(Vec.filled(n, ids[5]), Vec.filled(n, 5u32), Vec.filled(n, 1u32), rows)?
+    gr.logits_row(rows - 1)?
+}
+
+test "packed weights give the same bits as the file's layout, in prefill and at every row size" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let raw = Model.open(g, GM1)?
+        let packed = Model.open(g, GM1)?
+        packed.pack(g)?
+        assert (packed.weights.layers[0].attn_q.ggml_type == Q4_0_PACKED) == (g.info(6) == 1)
+        // This one is Q4_1, which is not packed.
+        assert packed.weights.layers[0].ffn_down.ggml_type == 3
+        for rows in [1u32, 8, 16] { assert step_logits(g, raw, rows)? == step_logits(g, packed, rows)? }
+    }
+}

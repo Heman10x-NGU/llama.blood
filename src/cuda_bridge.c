@@ -224,6 +224,7 @@ uint64_t bc_device_info(uint64_t dev, uint32_t what) {
         case 0: case 1: return d->total;
         case 2: return atomic_load(&d->allocated);
         case 5: return (uint64_t)getpagesize();
+        case 6: return 1;
         default: return 0;
     }
 }
@@ -422,6 +423,7 @@ static int bc_kernel_contract(const char *s, const uint32_t consts[5], uint32_t 
     *req_ty = 1; *req_tz = 1;
     for (size_t i = 0; i < sizeof bc_ink / sizeof bc_ink[0]; i++)
         if (strcmp(s, bc_ink[i].name) == 0) { *words_mask = 1u << 3; *req_tx = bc_ink[i].block; return 1; }
+    if (strcmp(s, "pack_q4_0") == 0) { *words_mask = 1u << 2; *req_tx = 256; return 1; }
     if (strncmp(s, "mul_mm_pre_", 11) == 0) { *words_mask = 1u << 3; *req_tx = 256; return 1; }
     if (strncmp(s, "mul_mm_dec_", 11) == 0) {
         *words_mask = 1u << 3;
