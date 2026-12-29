@@ -22,7 +22,7 @@ layout(push_constant, scalar) uniform PC {
     uint p_min_bits;
 } pc;
 
-shared float sm_sum[32];
+shared float sm_sum[gl_WorkGroupSize.x];
 shared float sm_scores[32];
 shared uint sm_prev;
 shared uint sm_stop;

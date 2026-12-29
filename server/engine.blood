@@ -278,6 +278,7 @@ priv fn Engine.use_prefix(mut en: Engine, want: [u32]) {
     en.shared = en.parked[i].toks.clone()
     en.parked[i] = Parked { toks: held, used: if held.is_empty() { 0 } else { en.steps } }
     en.gr[0].swap_prefix(i, en.shared.len().to_u32())
+    if en.dflash.len() > 0 { en.dflash[0].reset() }
     // Blocks of this prefix that are on disk already are found there again.
     en.kv_saved = 0
 }

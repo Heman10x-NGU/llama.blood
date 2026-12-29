@@ -164,12 +164,16 @@ priv fn serve(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuErro
     }
     if !ink && f.spec != "" { fail bcpp.GpuError { message: "--spec needs the directory of Inkling 2 Mini" } }
     if ink && f.prefixes > 1 { fail bcpp.GpuError { message: "--prefix-slots needs a GGUF model" } }
+    let req_draft = f.draft ?? (if f.draft_model.is_empty() { 0u32 } else { bcpp.SPEC_MAX_DRAFT })
+    if !ink && f.prefixes > 1 && req_draft > 0 && !f.draft_model.is_empty() {
+        fail bcpp.GpuError { message: "--prefix-slots cannot be used with --draft-model" }
+    }
     let en = if ink { Engine.open_ink(f, reserve)? } else { Engine.open(f.model, if f.ctx == 0 { 8192 } else { f.ctx }, if f.tail == 0 { 1024 } else { f.tail }, f.agents, f.template, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve)? }
     if !f.reasoning_effort.is_empty() {
         if en.host.style != bcpp.ChatStyle.Glimmer { fail bcpp.GpuError { message: "--reasoning-effort needs a Muse Glimmer model" } }
         en.host.reasoning_effort = f.reasoning_effort.clone()
     }
-    en.draft = f.draft ?? (if f.draft_model.is_empty() { 0u32 } else { bcpp.SPEC_MAX_DRAFT })
+    en.draft = req_draft
     if en.draft > 0 && !en.gr[0].supports_speculation() { fail bcpp.GpuError { message: "GGUF speculation requires the Vulkan backend" } }
     en.draft_p_min = f.draft_p_min
     if en.draft > 0 && !f.draft_model.is_empty() {
