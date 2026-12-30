@@ -256,3 +256,53 @@ test "rejects overflowing attention dimensions without trapping" {
     let h_kv = build_attn_dim_gguf(131072u32, 65536u32, 65536u32)
     assert parse_error(h_kv, h_kv.len() + 64u64).contains("attention dimension overflow")
 }
+
+priv fn push_test_gguf_f32(mut b: std.bytes.Bytes, k: str, v_bits: u32) {
+    push_test_gguf_str(mut b, k)
+    b.push_u32_le(6u32) // GGUF_TYPE_FLOAT32
+    b.push_u32_le(v_bits)
+}
+
+priv fn build_float_meta_gguf(rope_bits: u32, eps_bits: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3u32)
+    b.push_u64_le(1u64) // 1 tensor: token_embd.weight
+    b.push_u64_le(10u64)
+    push_test_gguf_str(mut b, "general.architecture")
+    b.push_u32_le(8u32)
+    push_test_gguf_str(mut b, "llama")
+    push_test_gguf_u32(mut b, "llama.block_count", 1u32)
+    push_test_gguf_u32(mut b, "llama.embedding_length", 16u32)
+    push_test_gguf_u32(mut b, "llama.feed_forward_length", 16u32)
+    push_test_gguf_u32(mut b, "llama.attention.head_count", 2u32)
+    push_test_gguf_u32(mut b, "llama.attention.head_count_kv", 2u32)
+    push_test_gguf_u32(mut b, "llama.attention.key_length", 8u32)
+    push_test_gguf_f32(mut b, "llama.rope.freq_base", rope_bits)
+    push_test_gguf_f32(mut b, "llama.attention.layer_norm_rms_epsilon", eps_bits)
+    push_test_gguf_u32(mut b, "tokenizer.ggml.eos_token_id", 0u32)
+    // token_embd.weight: [16, 1] F16 (elem_type=1, 32 bytes)
+    push_test_gguf_str(mut b, "token_embd.weight")
+    b.push_u32_le(2u32)
+    b.push_u64_le(16u64)
+    b.push_u64_le(1u64)
+    b.push_u32_le(1u32)
+    b.push_u64_le(0u64)
+    while (b.len() % 32u64) != 0u64 { b.push_byte(0u8) }
+    b.into_vec()
+}
+
+test "rejects non-positive or non-finite rope.freq_base and norm_eps" {
+    let valid_eps: u32 = 0x3727_c5acu32 // 1e-5f32
+    let h_neg_rope = build_float_meta_gguf(0xc2c8_0000u32, valid_eps) // -100.0f32
+    assert parse_error(h_neg_rope, h_neg_rope.len() + 64u64).contains("rope.freq_base")
+    let h_nan_rope = build_float_meta_gguf(0x7fc0_0000u32, valid_eps) // NaN
+    assert parse_error(h_nan_rope, h_nan_rope.len() + 64u64).contains("rope.freq_base")
+    let h_inf_rope = build_float_meta_gguf(0x7f80_0000u32, valid_eps) // +Inf
+    assert parse_error(h_inf_rope, h_inf_rope.len() + 64u64).contains("rope.freq_base")
+    let valid_rope: u32 = 0x461c_4000u32 // 10000.0f32
+    let h_zero_eps = build_float_meta_gguf(valid_rope, 0x0000_0000u32) // 0.0f32
+    assert parse_error(h_zero_eps, h_zero_eps.len() + 64u64).contains("layer_norm_rms_epsilon")
+    let h_nan_eps = build_float_meta_gguf(valid_rope, 0x7fc0_0000u32) // NaN
+    assert parse_error(h_nan_eps, h_nan_eps.len() + 64u64).contains("layer_norm_rms_epsilon")
+}

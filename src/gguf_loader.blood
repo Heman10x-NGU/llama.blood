@@ -212,6 +212,13 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     }
     let n_vocab = token_embd.n_out
     let rope_base = need_f32(head, "$arch.rope.freq_base")?
+    if !(rope_base > 0.0f32 && rope_base <= std.f32.MAX) {
+        fail GpuError { message: "$arch.rope.freq_base must be finite and greater than 0" }
+    }
+    let norm_eps = need_f32(head, "$arch.attention.layer_norm_rms_epsilon")?
+    if !(norm_eps > 0.0f32 && norm_eps <= std.f32.MAX) {
+        fail GpuError { message: "$arch.attention.layer_norm_rms_epsilon must be finite and greater than 0" }
+    }
     let none = TensorRef { off: 0, ggml_type: 0, n_in: 0, n_out: 0, row_bytes: 0 }
     let rope_freqs = if index.contains("rope_freqs.weight") || needs_rope_freqs(head, arch, rope_base) {
         need_vector(index, refs, "rope_freqs.weight", head_dim / 2)?
@@ -253,7 +260,7 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
         bos: bos_id(head, eos)?,
         eos: eos,
         rope_base: rope_base,
-        norm_eps: need_f32(head, "$arch.attention.layer_norm_rms_epsilon")?,
+        norm_eps: norm_eps,
         data_offset: info.data_offset,
         context_length: context,
     }
