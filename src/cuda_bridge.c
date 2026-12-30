@@ -48,6 +48,8 @@ typedef struct { // CUDA_KERNEL_NODE_PARAMS_v2
     CUcontext ctx;
 } bc_node_params;
 enum { CU_FUNC_MAX_THREADS = 0, CU_FUNC_SHARED_BYTES = 1, CU_FUNC_MAX_DYNAMIC_SHARED = 8 };
+enum { CU_ATTRIBUTE_CC_MAJOR = 75, CU_ATTRIBUTE_CC_MINOR = 76 }; // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_*
+enum { BC_NO_BINARY_FOR_GPU = 209 };                            // CUDA_ERROR_NO_BINARY_FOR_GPU: no code for this GPU
 
 #define BC_CUDA_API(X)                                                                              \
     X(cuInit, "cuInit", (unsigned))                                                                 \
@@ -55,6 +57,8 @@ enum { CU_FUNC_MAX_THREADS = 0, CU_FUNC_SHARED_BYTES = 1, CU_FUNC_MAX_DYNAMIC_SH
     X(cuDeviceGetCount, "cuDeviceGetCount", (int *))                                                \
     X(cuDeviceGet, "cuDeviceGet", (CUdevice *, int))                                                \
     X(cuDeviceTotalMem, "cuDeviceTotalMem_v2", (size_t *, CUdevice))                                \
+    X(cuDeviceGetName, "cuDeviceGetName", (char *, int, CUdevice))                                  \
+    X(cuDeviceGetAttribute, "cuDeviceGetAttribute", (int *, int, CUdevice))                         \
     X(cuPrimaryRetain, "cuDevicePrimaryCtxRetain", (CUcontext *, CUdevice))                         \
     X(cuPrimaryRelease, "cuDevicePrimaryCtxRelease_v2", (CUdevice))                                 \
     X(cuCtxSetCurrent, "cuCtxSetCurrent", (CUcontext))                                              \
@@ -478,13 +482,38 @@ int32_t bc_disk_free(const uint8_t *path, size_t path_len, uint64_t *out_bytes) 
     return 0;
 }
 
+// The text a kernel load without code for this GPU carries: the card's arch, and the command that adds it.
+// Not in metal_bridge.h, because only tests/cuda_bridge_test.c calls it. Returns the bytes written to buf.
+size_t bc_kernel_arch_hint(char *buf, size_t len, uint64_t dev) {
+    bc_dev *d = bc_get(dev, BC_DEV);
+    if (!d || len < 2) return 0;
+    char name[96] = "";
+    int major = -1, minor = -1;
+    cu.cuDeviceGetName(name, (int)sizeof name, d->id);
+    if (cu.cuDeviceGetAttribute(&major, CU_ATTRIBUTE_CC_MAJOR, d->id) != 0 ||
+        cu.cuDeviceGetAttribute(&minor, CU_ATTRIBUTE_CC_MINOR, d->id) != 0) major = -1;
+    const char *cmd = " bash tools/build_cuda.sh, then build again";
+    int n = major < 0
+        ? snprintf(buf, len, ": the CUDA kernels have no code for %s; rebuild them for this GPU with BC_ARCHS=<its compute capability>%s", name, cmd)
+        : snprintf(buf, len, ": the CUDA kernels have no code for %s (compute capability %d.%d, sm_%d%d); rebuild them for this GPU with BC_ARCHS=%d%d%s",
+                   name, major, minor, major, minor, major, minor, cmd);
+    return n < 0 ? 0 : (size_t)n < len ? (size_t)n : len - 1;
+}
+
 int32_t bc_library_new(uint64_t dev, uint64_t *out_lib) {
     bc_dev *d = bc_get(dev, BC_DEV);
     if (!d) return bc_fail("not a device");
 #if BC_HAVE_KERNELS
     if (bc_use(d) != 0) return -1;
     CUmodule mod = NULL;
-    CU_TRY(cu.cuModuleLoadData(&mod, bc_kernels_fatbin), "cannot load the CUDA kernels");
+    CUresult r = cu.cuModuleLoadData(&mod, bc_kernels_fatbin);
+    if (r != 0) {
+        char what[640];
+        size_t n = (size_t)snprintf(what, sizeof what, "cannot load the CUDA kernels");
+        // 209 means the fatbin has no code for this GPU, which a rebuild for its arch fixes.
+        if (r == BC_NO_BINARY_FOR_GPU && n < sizeof what) n += bc_kernel_arch_hint(what + n, sizeof what - n, bc_handle(d));
+        return bc_fail_cu(r, what);
+    }
     bc_lib *l = calloc(1, sizeof *l);
     if (!l) { cu.cuModuleUnload(mod); return bc_fail("out of memory"); }
     l->kind = BC_LIB; l->dev = bc_dev_ref(d); l->mod = mod;

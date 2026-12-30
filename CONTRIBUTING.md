@@ -28,7 +28,7 @@ I will still review the code and run my own checks before merging or tagging a r
 
 ## CUDA hardware note
 
-The default CUDA build (`tools/build_cuda.sh`) targets `sm_80` (A100), `sm_89` (L4, RTX 4090), and `sm_90` (H100). Older cards like the T4 (`sm_75`) or P100 (`sm_60`) are not supported by the tensor core kernels. Inkling 2 Mini requires `sm_90` (H100) or `sm_120a` (RTX PRO 6000).
+The default CUDA build (`tools/build_cuda.sh`) targets `sm_80` (A100), `sm_89` (L4, RTX 4090), `sm_90` (H100), and `sm_120` (RTX 50 series), and adds a PTX copy of `sm_120` so a GPU newer than the toolkit compiles it at load instead of failing. CUDA before 12.8 has no `compute_120`, so the script drops `sm_120` there and says so. Older cards like the T4 (`sm_75`) or P100 (`sm_60`) are not supported by the tensor core kernels. Inkling 2 Mini requires `sm_90` (H100) or `sm_120a` (RTX PRO 6000).
 
 ## Benchmarks and performance PRs
 

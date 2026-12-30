@@ -1,6 +1,7 @@
 // Checks src/cuda_bridge.c on a real GPU, without Blood. From the repo root, after tools/build_cuda.sh:
 //   clang -std=gnu23 -Wall -Wextra -Werror -Isrc tests/cuda_bridge_test.c src/cuda_bridge.c -ldl -o cuda_bridge_test
 //   ./cuda_bridge_test
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,33 @@ static const char *err(void) {
 #define CHECK(cond) do { if (!(cond)) { printf("FAIL line %d: %s\n", __LINE__, #cond); exit(1); } } while (0)
 
 static uint64_t dev, queue;
+
+// The error for a kernel fatbin without code for this GPU must name the GPU's own arch and the exact rebuild
+// command, so its numbers are taken from the driver here. The assert on the load itself is in dispatch().
+size_t bc_kernel_arch_hint(char *buf, size_t len, uint64_t dev);
+
+static void arch_hint(void) {
+    void *so = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+    CHECK(so);
+    int (*dget)(int *, int) = (int (*)(int *, int))dlsym(so, "cuDeviceGet");
+    int (*attr)(int *, int, int) = (int (*)(int *, int, int))dlsym(so, "cuDeviceGetAttribute");
+    CHECK(dget && attr);
+    int id = 0, major = 0, minor = 0;
+    CHECK(dget(&id, 0) == 0 && attr(&major, 75, id) == 0 && attr(&minor, 76, id) == 0);
+    char buf[512], want[96];
+    const size_t n = bc_kernel_arch_hint(buf, sizeof buf, dev);
+    CHECK(n == strlen(buf) && n > 0);
+    CHECK(strstr(buf, ": the CUDA kernels have no code for ") == buf);
+    snprintf(want, sizeof want, "compute capability %d.%d, sm_%d%d", major, minor, major, minor);
+    CHECK(strstr(buf, want));
+    snprintf(want, sizeof want, "BC_ARCHS=%d%d bash tools/build_cuda.sh", major, minor);
+    CHECK(strstr(buf, want));
+    CHECK(!strcmp(buf + n - strlen("then build again"), "then build again"));
+    char small[8]; // a short buffer is filled and ends in a zero byte
+    CHECK(bc_kernel_arch_hint(small, sizeof small, dev) == 7 && strlen(small) == 7);
+    dlclose(so);
+    puts("ok   arch hint");
+}
 
 static void buffers(void) {
     uint64_t a, b;
@@ -172,6 +200,7 @@ static void dispatch(void) {
 
 int main(void) {
     OK(bc_device_open(&dev, &queue));
+    arch_hint();
     buffers();
     map_file();
     dispatch();
