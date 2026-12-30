@@ -256,3 +256,53 @@ test "rejects overflowing attention dimensions without trapping" {
     let h_kv = build_attn_dim_gguf(131072u32, 65536u32, 65536u32)
     assert parse_error(h_kv, h_kv.len() + 64u64).contains("attention dimension overflow")
 }
+
+priv fn build_zero_layer_gguf() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3u32)
+    b.push_u64_le(0u64)
+    b.push_u64_le(7u64)
+    push_test_gguf_str(mut b, "general.architecture")
+    b.push_u32_le(8u32)
+    push_test_gguf_str(mut b, "llama")
+    push_test_gguf_u32(mut b, "llama.block_count", 0u32)
+    push_test_gguf_u32(mut b, "llama.embedding_length", 64u32)
+    push_test_gguf_u32(mut b, "llama.feed_forward_length", 64u32)
+    push_test_gguf_u32(mut b, "llama.attention.head_count", 4u32)
+    push_test_gguf_u32(mut b, "llama.attention.head_count_kv", 4u32)
+    push_test_gguf_u32(mut b, "llama.attention.key_length", 16u32)
+    while (b.len() % 32u64) != 0u64 { b.push_byte(0u8) }
+    b.into_vec()
+}
+
+priv fn build_wide_dim_gguf(dim0: u64, dim1: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3u32)
+    b.push_u64_le(1u64)
+    b.push_u64_le(1u64)
+    push_test_gguf_str(mut b, "general.architecture")
+    b.push_u32_le(8u32)
+    push_test_gguf_str(mut b, "llama")
+    push_test_gguf_str(mut b, "token_embd.weight")
+    b.push_u32_le(2u32)
+    b.push_u64_le(dim0)
+    b.push_u64_le(dim1)
+    b.push_u32_le(0u32) // F32
+    b.push_u64_le(0u64)
+    while (b.len() % 32u64) != 0u64 { b.push_byte(0u8) }
+    b.into_vec()
+}
+
+test "rejects zero block_count and tensor dimensions exceeding u32" {
+    let h_zero = build_zero_layer_gguf()
+    let e_zero = parse_error(h_zero, h_zero.len() + 64u64)
+    assert e_zero.contains("invalid zero model dimension")
+    let h_dim0 = build_wide_dim_gguf(0x1_0000_0004u64, 1u64)
+    let e_dim0 = parse_error(h_dim0, h_dim0.len() + (0x1_0000_0004u64 * 4u64))
+    assert e_dim0.contains("tensor dimension overflow")
+    let h_dim1 = build_wide_dim_gguf(1u64, 0x1_0000_0004u64)
+    let e_dim1 = parse_error(h_dim1, h_dim1.len() + (0x1_0000_0004u64 * 4u64))
+    assert e_dim1.contains("tensor dimension overflow")
+}
