@@ -4,7 +4,7 @@ The Vulkan backend uses Vulkan 1.3 compute and 64-bit buffer device addresses fo
 
 ## Build
 
-Install Blood 0.0.26, Python 3, `glslc` (Shaderc), and your GPU's Vulkan driver and loader. In a fresh checkout:
+Install Blood 0.0.28, Python 3, `glslc` (Shaderc), and your GPU's Vulkan driver and loader. In a fresh checkout:
 
 ```sh
 bash tools/build_vulkan.sh
