@@ -390,7 +390,7 @@ Run the [quick start](#quick-start) inside WSL2 with Linux builds of Blood, Clan
 
 If you cloned with Windows Git before the LF rules were added, pulling may leave CRLF in existing files. Run `git ls-files --eol tools/build_cuda.sh src/package.blood tests/expected/info_1b.txt`. If you see `w/crlf`, make a fresh clone in a separate directory and keep your original checkout until you have transferred any local work.
 
-For an RTX 4090 alone, you can use `BC_ARCHS=89 bash tools/build_cuda.sh` in place of the default kernel build. After building both binaries, run `./blood_cpp selfcheck` and `bash tests/check_seal.sh`. Use Linux paths for models, such as `/mnt/c/models/model.gguf` for a file on the Windows C drive.
+For an RTX 4090 alone, you can use `BC_ARCHS=89 bash tools/build_cuda.sh` in place of the default kernel build, which covers `sm_80`, `sm_89`, `sm_90`, and `sm_120`. If a binary was built without code for the installed GPU, loading it says which architecture the GPU has and prints the `BC_ARCHS=... bash tools/build_cuda.sh` command that fixes it. After building both binaries, run `./blood_cpp selfcheck` and `bash tests/check_seal.sh`. Use Linux paths for models, such as `/mnt/c/models/model.gguf` for a file on the Windows C drive.
 
 ## Build, test, and more commands
 
@@ -527,7 +527,7 @@ Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request)
 
 ## v1 scope and contributing
 
-v1 runs on **Apple Silicon (Metal)** and **x86-64 Linux or Windows with an NVIDIA GPU (CUDA)**. Windows support is experimental. The CUDA build targets the A100, L4, and H100 generations, and we tested it on the L4, H100, and RTX 4090. Checked models are Llama 3.2 (`1B`, `3B`), Llama 3.1 (`8B`), Qwen3 (`0.6B` and `4B`, and `32B` on CUDA), and Mistral Nemo (`12B`). It has an FP16 KV cache, greedy or sampled decoding, Llama 3, Qwen3, and Mistral Nemo chat templates, and up to 16 agents on one prefix.
+v1 runs on **Apple Silicon (Metal)** and **x86-64 Linux or Windows with an NVIDIA GPU (CUDA)**. Windows support is experimental. The CUDA build targets the A100, L4, H100, and RTX 50 series generations (CUDA 12.8 or newer for the last one, and a PTX copy covers GPUs newer than the toolkit), and we tested it on the L4, H100, RTX 4090, and RTX 5080. Checked models are Llama 3.2 (`1B`, `3B`), Llama 3.1 (`8B`), Qwen3 (`0.6B` and `4B`, and `32B` on CUDA), and Mistral Nemo (`12B`). It has an FP16 KV cache, greedy or sampled decoding, Llama 3, Qwen3, and Mistral Nemo chat templates, and up to 16 agents on one prefix.
 
 The code base is small, so it is easy to fork and extend. We welcome PRs for:
 
