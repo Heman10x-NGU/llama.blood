@@ -18,6 +18,7 @@ EMBED(q4_0, Q4_0)
 EMBED(q4_K, Q4_K)
 EMBED(q6_K, Q6_K)
 EMBED(q8_0, Q8_0)
+EMBED(iq3_s, IQ3_S)
 extern "C" __global__ __launch_bounds__(256) void embed_f16(const uint32_t *token, const uint8_t *w,
                                                              float *out, VecParams p, Consts) {
     const uint32_t j = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;

@@ -8,10 +8,14 @@ priv const MM_OUT: u32 = 16
 priv const MM_IN: u32 = 256
 
 @derive(Copy)
-pub struct MatmulPipes { priv q4_0: Pipe, priv q4_1: Pipe, priv q6_k: Pipe, priv q4_k: Pipe, priv q8_0: Pipe, priv f16: Pipe, priv bf16: Pipe, priv rows: u32, priv partial: bool }
+pub struct MatmulPipes { priv q4_0: Pipe, priv q4_1: Pipe, priv q6_k: Pipe, priv q4_k: Pipe, priv q8_0: Pipe, priv f16: Pipe, priv bf16: Pipe, priv iq3_s: Option<Pipe>, priv rows: u32, priv partial: bool }
 
 pub fn MatmulPipes.open(g: Gpu, s: Shape) -> MatmulPipes needs { GpuSys } fails { GpuError } {
     let r = s.rows
+    // Only CUDA has an IQ3_S matrix kernel. A backend without it opens no pipeline and says so when a model needs
+    // it, so other files still run there.
+    let iq3_s: Option<Pipe> = .None
+    if (try g.pipeline("mul_mm_dec_iq3_s_r$r", s.consts())) is .Ok(pipe) { iq3_s = .Some(pipe) }
     MatmulPipes {
         q4_0: g.pipeline("mul_mm_dec_q4_0_r$r", s.consts())?,
         q4_1: g.pipeline("mul_mm_dec_q4_1_r$r", s.consts())?,
@@ -20,9 +24,15 @@ pub fn MatmulPipes.open(g: Gpu, s: Shape) -> MatmulPipes needs { GpuSys } fails 
         q8_0: g.pipeline("mul_mm_dec_q8_0_r$r", s.consts())?,
         f16: g.pipeline("mul_mm_dec_f16_r$r", s.consts())?,
         bf16: g.pipeline("mul_mm_dec_bf16_r$r", s.consts())?,
+        iq3_s: iq3_s,
         rows: r,
         partial: g.info(6) == 1,
     }
+}
+
+priv fn iq3_s_dec_pipe(p: MatmulPipes) -> Pipe fails { GpuError } {
+    let .Some(q) = p.iq3_s else { fail GpuError { message: "IQ3_S weights need an NVIDIA GPU: this backend has no kernel for them" } }
+    q
 }
 
 pub fn MatmulPipes.enc(p: MatmulPipes, e: Enc, w: Buf, t: TensorRef, x: At, y: At, n_rows: u32) needs { GpuSys } fails { GpuError } {
@@ -34,6 +44,7 @@ pub fn MatmulPipes.enc(p: MatmulPipes, e: Enc, w: Buf, t: TensorRef, x: At, y: A
         8 => p.q8_0
         1 => p.f16
         30 => p.bf16
+        21 => iq3_s_dec_pipe(p)?
         _ => fail GpuError { message: "unsupported weight type ${t.ggml_type}" }
     }
     // Metal and CUDA kernels read and write the full specialization width.

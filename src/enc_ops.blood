@@ -18,10 +18,15 @@ pub struct OpsPipes {
     priv swiglu: Pipe
     priv add: Pipe
     priv argmax: Pipe
+    priv em_iq3_s: Option<Pipe>
 }
 
 pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuError } {
     let c = s.consts()
+    // Only CUDA has an IQ3_S embedding kernel. A backend without it opens no pipeline and says so when a model needs
+    // it, so other files still run there.
+    let em_iq3_s: Option<Pipe> = .None
+    if (try g.pipeline("embed_iq3_s", c)) is .Ok(pipe) { em_iq3_s = .Some(pipe) }
     OpsPipes {
         embed: g.pipeline("embed_q6_K", c)?,
         em_q4_0: g.pipeline("embed_q4_0", c)?,
@@ -38,6 +43,7 @@ pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuE
         swiglu: g.pipeline("swiglu", c)?,
         add: g.pipeline("add", c)?,
         argmax: g.pipeline("argmax", c)?,
+        em_iq3_s: em_iq3_s,
     }
 }
 
@@ -68,6 +74,11 @@ pub fn OpsPipes.split_rope(p: OpsPipes) -> OpsPipes {
 }
 
 /// out[i] = row `tokens[i]` of the weight `t` (any `token_embd` type the loader accepts), as float [n, t.n_in].
+priv fn em_iq3_s_pick(p: OpsPipes) -> Pipe fails { GpuError } {
+    let .Some(q) = p.em_iq3_s else { fail GpuError { message: "IQ3_S weights need an NVIDIA GPU: this backend has no kernel for them" } }
+    q
+}
+
 pub fn OpsPipes.enc_embed(p: OpsPipes, e: Enc, w: Buf, t: TensorRef, tokens: At, out: At, n: u32) needs { GpuSys } fails { GpuError } {
     let pipe = match t.ggml_type {
         14 => p.embed
@@ -76,6 +87,7 @@ pub fn OpsPipes.enc_embed(p: OpsPipes, e: Enc, w: Buf, t: TensorRef, tokens: At,
         8 => p.em_q8_0
         1 => p.em_f16
         30 => p.em_bf16
+        21 => em_iq3_s_pick(p)?
         _ => fail GpuError { message: "enc_embed: unsupported token_embd type ${t.ggml_type}" }
     }
     e.pipe(pipe)?
