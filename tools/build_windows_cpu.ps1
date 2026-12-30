@@ -6,7 +6,8 @@ param(
     [string]$Blood = ''
 )
 $ErrorActionPreference = 'Stop'
-if ($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitProcess) {
+if ($env:OS -ne 'Windows_NT' -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne [Runtime.InteropServices.Architecture]::X64 -or
+    [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne [Runtime.InteropServices.Architecture]::X64) {
     throw 'Use an x64 Windows Developer PowerShell.'
 }
 
@@ -24,7 +25,8 @@ $compiler = if ($Blood) {
     else { (Get-Command $Blood -CommandType Application | Select-Object -First 1).Source }
 } else { (Get-Command blood.exe -CommandType Application | Select-Object -First 1).Source }
 $clang = (Get-Command clang.exe -CommandType Application | Select-Object -First 1).Source
-$lld = (Get-Command lld-link.exe -CommandType Application | Select-Object -First 1).Source
+$clangDir = Split-Path -Parent $clang
+$lld = Join-Path $clangDir 'lld-link.exe'
 foreach ($program in @($git,$tar,$compiler,$clang,$lld)) {
     if (-not [IO.File]::Exists($program)) { throw 'A required preinstalled build executable is missing.' }
 }
@@ -34,43 +36,97 @@ if ($LASTEXITCODE -ne 0 -or -not $rootText) { throw 'Run from a llama.blood Git 
 $root = [IO.Path]::GetFullPath(($rootText | Select-Object -First 1).Trim())
 $previous = Get-Location
 $work = $null
-$names = @('BLOOD_TOOLCHAIN','BLOOD_TOOLCHAIN_AUTO','BLOOD_OFFLINE','BLOOD_CPU','BLOOD_CC')
+$names = @('BLOOD_TOOLCHAIN','BLOOD_TOOLCHAIN_AUTO','BLOOD_OFFLINE','BLOOD_CPU','BLOOD_CC','PATH')
 $saved = @{}
 foreach ($name in $names) { $saved[$name] = [Environment]::GetEnvironmentVariable($name,'Process') }
 try {
     Set-Location -LiteralPath $root
-    & $git diff --quiet HEAD -- workspace.blood package.lock src gate0 gate1 server
+    & $git diff --quiet HEAD -- workspace.blood package.lock src gate0 gate1 server tools/build_windows_cpu.ps1
     if ($LASTEXITCODE -ne 0) {
         throw 'Commit or preserve your tracked source edits first; this optional build uses exact committed HEAD.'
     }
     $head = (& $git rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0) { throw 'Cannot identify source revision.' }
-    $pinMatch = [regex]::Match([IO.File]::ReadAllText((Join-Path $root 'workspace.blood')), 'toolchain:\s*"([0-9]+\.[0-9]+\.[0-9]+)"')
-    if (-not $pinMatch.Success) { throw 'Cannot identify required Blood version.' }
-    $pin = $pinMatch.Groups[1].Value
     $env:BLOOD_TOOLCHAIN = 'local'
     $env:BLOOD_TOOLCHAIN_AUTO = '0'
     $env:BLOOD_OFFLINE = '1'
     $env:BLOOD_CPU = 'x86-64'
     $env:BLOOD_CC = $clang
-    $version = (& $compiler --version | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0 -or $version -notmatch ('^blood ' + [regex]::Escape($pin) + '(\s|$)')) {
-        throw "Installed Blood must match workspace pin $pin. No compiler will be downloaded."
-    }
+    $env:PATH = "$clangDir;$env:PATH"
 
+    # A local ordinary file path only: no device, stream or drive-relative aliases.
+    if ($Output -match '^[\\/]{1,2}' -or $Output -match '^[A-Za-z]:(?![\\/])' -or
+        ($Output -replace '^[A-Za-z]:[\\/]','') -match '[:<>|"*?\x00-\x1f]') {
+        throw 'Use an ordinary local output path, not a device, stream, UNC or drive-relative path.'
+    }
     $destination = if ([IO.Path]::IsPathRooted($Output)) { [IO.Path]::GetFullPath($Output) }
         else { [IO.Path]::GetFullPath((Join-Path $root $Output)) }
+    if ($destination -notmatch '^[A-Za-z]:[\\/]') { throw 'Output must be on a local drive.' }
+    if ([IO.Path]::GetExtension($destination) -ne '.exe') { throw 'Output must have an .exe extension.' }
     if (Test-Path -LiteralPath $destination) { throw "Output already exists: $destination" }
-    if (-not [IO.Directory]::Exists([IO.Path]::GetDirectoryName($destination))) {
-        throw 'The output parent directory must exist.'
+    $parent = [IO.DirectoryInfo]::new([IO.Path]::GetDirectoryName($destination))
+    if (-not $parent.Exists) { throw 'The output parent directory must exist.' }
+    foreach ($part in ($destination.Substring(3) -split '[\\/]')) {
+        if ($part -match '[ .]$' -or $part.Split('.')[0] -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$') {
+            throw 'Reserved or ambiguous output path component.'
+        }
     }
-    $work = Join-Path ([IO.Path]::GetTempPath()) ('llama-blood-cpu-' + [Guid]::NewGuid().ToString('N'))
+    while ($parent) {
+        if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Output ancestor is a reparse point; choose an ordinary local directory.' }
+        $parent = $parent.Parent
+    }
+
+    # Git tree paths are ASCII here. Reject links, special files, aliasing path
+    # components and future archive-unsafe names before extracting.
+    $sourcePaths = @('workspace.blood','package.lock','src','gate0','gate1','server')
+    $rows = & $git ls-tree -r --full-tree $head -- @sourcePaths
+    if ($LASTEXITCODE -ne 0 -or -not $rows) { throw 'Cannot enumerate committed source paths.' }
+    $files = @{}
+    $paths = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($row in $rows) {
+        if ($row -notmatch '^100(644|755) blob ([a-f0-9]{40})\t([A-Za-z0-9_./-]+)$') {
+            throw 'Archive contains a nonordinary source entry or unsupported path.'
+        }
+        $fileHash = $Matches[2]; $fileName = $Matches[3]
+        $prefix = ''
+        foreach ($part in $fileName.Split('/')) {
+            if (-not $part -or $part -in @('.','..') -or $part.EndsWith('.') -or
+                $part.Split('.')[0] -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$') {
+                throw 'Archive contains a reserved or traversal path.'
+            }
+            $prefix = if ($prefix) { "$prefix/$part" } else { $part }
+            if ($paths.ContainsKey($prefix) -and $paths[$prefix] -cne $prefix) { throw 'Archive contains a case-folding path collision.' }
+            $paths[$prefix] = $prefix
+        }
+        if ($files.ContainsKey($fileName)) { throw 'Archive source path collision.' }
+        $files[$fileName] = $fileHash
+    }
+    $work = Join-Path ([IO.Path]::GetTempPath()) ('llama blood CPU-' + [Guid]::NewGuid().ToString('N'))
     $archive = Join-Path $work 'source.tar'
     $stage = Join-Path $work 'source'
     $null = New-Item -ItemType Directory -Path $work
     $null = New-Item -ItemType Directory -Path $stage
-    Invoke-Checked $git @('archive','--format=tar','-o',$archive,$head,'--','workspace.blood','package.lock','src','gate0','gate1','server')
+    Invoke-Checked $git (@('archive','--format=tar','-o',$archive,$head,'--') + $sourcePaths)
     Invoke-Checked $tar @('-xf',$archive,'-C',$stage)
+    $actualFiles = @(Get-ChildItem -LiteralPath $stage -File -Force -Recurse)
+    if ($actualFiles.Count -ne $files.Count) { throw 'Archive membership differs from committed source.' }
+    foreach ($fileName in $files.Keys) {
+        $filePath = Join-Path $stage $fileName
+        if (-not [IO.File]::Exists($filePath)) { throw 'Archived source missing.' }
+        $hash = & $git hash-object --no-filters $filePath
+        if ($LASTEXITCODE -ne 0 -or $hash -ne $files[$fileName]) { throw "Archived source changed: $fileName" }
+    }
+    $lock = Join-Path $stage 'package.lock'
+    $lockHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $lock).Hash
+    $pinMatch = [regex]::Match([IO.File]::ReadAllText((Join-Path $stage 'workspace.blood')), 'toolchain:\s*"([0-9]+\.[0-9]+\.[0-9]+)"')
+    if (-not $pinMatch.Success -or $pinMatch.Groups[1].Value -ne '0.0.25') { throw 'This optional entrypoint currently requires the upstream Blood 0.0.25 pin.' }
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $compiler).Hash -ne '14ed48d623421642edd0cbd16265f00714286f0c1ad4c347a70a129a9a9b8973') {
+        throw 'The official native Windows x64 Blood 0.0.25 executable hash does not match.'
+    }
+    $version = (& $compiler --version | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $version -cne 'blood 0.0.25 (#02fef4fd, store vintage #e480e909)') {
+        throw 'Use the official native Windows x64 Blood 0.0.25 executable. No compiler will be downloaded.'
+    }
     if (-not [IO.File]::Exists((Join-Path $stage 'src\win_bridge.c'))) { throw 'The optional CPU source is absent.' }
     $manifest = Join-Path $stage 'src\package.blood'
     $old = [IO.File]::ReadAllText($manifest)
@@ -88,6 +144,7 @@ try {
     # Packages must already be present from blood pkg fetch; frozen/offline cannot fetch or re-lock.
     Invoke-Checked $compiler @('--db',$db,'--frozen','check')
     Invoke-Checked $compiler @('--db',$db,'--frozen','build','bcpp.main','--release','-o',$built)
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $lock).Hash -ne $lockHash) { throw 'Frozen build changed the archived package lock.' }
     $bytes = [IO.File]::ReadAllBytes($built)
     if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4d -or $bytes[1] -ne 0x5a) { throw 'Built file is not a PE executable.' }
     $offset = [BitConverter]::ToInt32($bytes,60)

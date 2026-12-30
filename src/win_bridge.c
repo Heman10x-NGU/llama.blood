@@ -56,7 +56,8 @@ uint64_t bc_last_error(uint8_t *buf, size_t len) {
 // ---- Timing ----
 
 static uint64_t bc_now_ns(void) {
-    static LARGE_INTEGER freq = {0};
+    /* One cache per caller thread: separate devices may submit concurrently. */
+    static _Thread_local LARGE_INTEGER freq = {0};
     if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
@@ -74,20 +75,18 @@ static uint64_t bc_xgetbv0(void) {
 
 static bool bc_has_avx2_fma_f16c(void) {
 #if defined(BC_HAVE_X86_SIMD)
-    static int cached = -1;
-    if (cached >= 0) return cached != 0;
+    /* Called at device creation; avoid a shared unsynchronized result cache. */
     unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
-    if (__get_cpuid_max(0, NULL) < 7) { cached = 0; return false; }
+    if (__get_cpuid_max(0, NULL) < 7) return false;
     __cpuid_count(1, 0, eax, ebx, ecx, edx);
     bool osxsave = (ecx & (1u << 27)) != 0;
     bool fma     = (ecx & (1u << 12)) != 0;
     bool f16c    = (ecx & (1u << 29)) != 0;
-    if (!osxsave || !fma || !f16c) { cached = 0; return false; }
+    if (!osxsave || !fma || !f16c) return false;
     uint64_t xcr0 = bc_xgetbv0();
-    if ((xcr0 & 0x6u) != 0x6u) { cached = 0; return false; }
+    if ((xcr0 & 0x6u) != 0x6u) return false;
     __cpuid_count(7, 0, eax, ebx, ecx, edx);
     bool avx2 = (ebx & (1u << 5)) != 0;
-    cached = avx2 ? 1 : 0;
     return avx2;
 #else
     return false;

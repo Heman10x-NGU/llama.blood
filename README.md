@@ -69,15 +69,16 @@ The Windows CLI built with Blood 0.0.25 imports one Winsock function, `closesock
 
 **Windows x64 without an NVIDIA GPU (optional experimental CPU build)**
 
-The default Windows build above stays on CUDA. With the pinned Blood compiler, Git for Windows, and the x64 Visual Studio Developer PowerShell (Clang and LLD installed), fetch the pinned packages once and opt in:
+The default Windows build above stays on CUDA. Use the [official Blood 0.0.25 Windows x64 toolchain](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Git for Windows, Windows `tar.exe`, and native x64 Visual Studio Developer PowerShell (matching Clang and LLD installed). Fetch the pinned packages first and opt in:
 
 ```powershell
 blood pkg fetch
+git diff --exit-code -- package.lock
 .\tools\build_windows_cpu.ps1
 .\blood_cpp_cpu.exe --help
 ```
 
-The script checks/builds committed HEAD in a disposable source directory using the Windows CPU bridge. It leaves your manifest, CUDA executable, and working source files unchanged; the separate `blood_cpp_cpu.exe` output will not overwrite an existing file. It needs the x64 Visual C++ runtime if absent. Inkling 2 and Windows persistent KV caches remain unsupported in this CPU route. Full GGUF model-output and performance parity are not established by synthetic/error-path tests.
+The fetch is the explicit dependency-download step. If the lock changed, review it before building. The script requires a clean tracked source tree and the official compiler executable hash, then checks/builds committed HEAD offline in a disposable source directory. Your manifest, CUDA executable, and working source files are not modified. `-Output` selects an unused ordinary local `.exe` path; existing outputs are never overwritten. The [x64 Visual C++ v14 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) may be required if absent. Inkling 2 and Windows persistent KV caches remain unsupported in this CPU route. Full GGUF model-output and performance parity are not established by synthetic/error-path tests.
 
 **1. Chat in the terminal**
 
