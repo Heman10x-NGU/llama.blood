@@ -283,3 +283,15 @@ test "few new tokens keep the older convolution history, and a snapshot has only
     assert h.turn(counted(5000)) is .None && h.ids.len() == 5000
     assert h.turn(branch(4999, 3)) is .None && h.ids.len() == 0
 }
+
+test "safetensors header rejects shape product overflowing u64" {
+    // 2^20 * 2^19 = 2^39 <= 1e12, then * 2^25 = 2^64 overflows u64!
+    let bad = std.bytes.of_str("{\"x\":{\"dtype\":\"U8\",\"shape\":[1048576,524288,33554432],\"data_offsets\":[0,0]}}")
+    let rejected = try {
+        let _ = ink_parse_header(bad, 0)?
+        false
+    } catch {
+        GpuError { .. } => true
+    }
+    assert rejected
+}

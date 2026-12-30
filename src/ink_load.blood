@@ -65,7 +65,7 @@ priv fn parse_tensors(text: [u8], data: u64) -> Map<str, StTensor> fails { GpuEr
             let dims = f.value.field("shape")?
             while dims.next_elem()? is .Some(x) {
                 let d = x.as_u64()?
-                if d == 0 || d > 1_000_000_000 || n > 1_000_000_000_000 { fail bad("tensor $name has a bad shape") }
+                if d == 0 || d > 1_000_000_000 || d > 1_000_000_000_000 / n { fail bad("tensor $name has a bad shape") }
                 n *= d
                 shape.push(d)
             }
@@ -75,7 +75,7 @@ priv fn parse_tensors(text: [u8], data: u64) -> Map<str, StTensor> fails { GpuEr
             let dtype = f.value.field("dtype")?.as_str()?
             let size = dtype_bytes(dtype)
             if size == 0 { fail bad("tensor $name has the unknown type $dtype") }
-            if ends.len() != 2 || ends[0] > ends[1] || ends[1] > data || ends[1] - ends[0] != n * size { fail bad("tensor $name has bad data offsets") }
+            if ends.len() != 2 || ends[0] > ends[1] || ends[1] > data || n > std.u64.MAX / size || ends[1] - ends[0] != n * size { fail bad("tensor $name has bad data offsets") }
             if out.contains(name) { fail bad("tensor $name is listed twice") }
             spans.push((ends[0], ends[1]))
             out.insert(name, StTensor { dtype, shape, off: ends[0], len: ends[1] - ends[0], used: false })
