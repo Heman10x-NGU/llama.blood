@@ -486,7 +486,7 @@ These stop with an error: files with a SentencePiece tokenizer (such as Mistral 
 
 `IQ3_S` weights run on CUDA only, so this model does. The graph is the one `adon-metcalfe` wrote for Vulkan: a weightless norm on the token embedding, QK-norm, a sigmoid gate on the attention output, RMS norms on the attention and feed-forward outputs before each residual add, and a final logit scale of `1/√26` under a `tanh` cap of 20. Layers with a window rotate Q and K; the global layers store K unrotated and read Q unrotated.
 
-The 2,048-token window needs each agent's own position, and decode passes one position for all rows, so `generate` and the server accept one agent for this model and refuse more. On an RTX 5080, a 6-token prompt prefills in 75 ms and decodes at 39.4 tok/s. Metal has no kernels for the window, the unrotated store, or `IQ3_S` yet, so this model stops with an error on macOS.
+The 2,048-token window needs each agent's own position, and decode passes one position for all rows, so `generate` and the server accept one agent for this model and refuse more. On an RTX 5080, a 6-token prompt prefills in 75 ms and decodes at 39.4 tok/s. Greedy output matches `llama.cpp` b13710 byte for byte on that prompt and on a 2,472-token prompt, which runs past the 2,048-token window and so exercises the windowed and the global layers together. Metal has no kernels for the window, the unrotated store, or `IQ3_S` yet, so this model stops with an error on macOS.
 
 ### HTTP server
 
