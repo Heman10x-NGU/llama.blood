@@ -149,6 +149,9 @@ priv fn check_merges(head: [u8], rank: Map<Vec<u8>, u32>) fails { GpuError } {
     let .Some(merges) = gguf.get_array_info(head, "tokenizer.ggml.merges") else {
         fail GpuError { message: "missing GGUF key tokenizer.ggml.merges" }
     }
+    if merges.elem_type != .String {
+        fail GpuError { message: "bad tokenizer.ggml.merges array" }
+    }
     let pos = merges.data_offset
     let last: u32 = 0
     let key: Vec<u8> = []
@@ -181,10 +184,13 @@ pub fn Tokenizer.from_head(head: [u8]) -> Tokenizer fails { GpuError } {
     let .Some(toks) = gguf.get_array_info(head, "tokenizer.ggml.tokens") else {
         fail GpuError { message: "missing GGUF key tokenizer.ggml.tokens" }
     }
+    if toks.elem_type != .String {
+        fail GpuError { message: "bad tokenizer.ggml.tokens array" }
+    }
     let .Some(types) = gguf.get_array_info(head, "tokenizer.ggml.token_type") else {
         fail GpuError { message: "missing GGUF key tokenizer.ggml.token_type" }
     }
-    if types.count != toks.count || types.data_offset + 4 * types.count > head.len() {
+    if (types.elem_type != .Int32 && types.elem_type != .Uint32) || types.count != toks.count || types.data_offset > head.len() || types.count > (head.len() - types.data_offset) / 4 {
         fail GpuError { message: "bad tokenizer.ggml.token_type array" }
     }
     let rank: Map<Vec<u8>, u32> = Map.new()
