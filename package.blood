@@ -1,0 +1,5 @@
+/// Names the workspace's program. Blood does not take `main` from `src` by itself, because the server depends on it.
+Package {
+    name: "bcpp"
+    entry: "bcpp.main"
+}
