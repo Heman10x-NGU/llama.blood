@@ -8,6 +8,7 @@ target/
 *.metallib
 blood_cpp
 blood_cpp.exe
+blood_cpp_cpu.exe
 gate0_*
 gate1_*
 llama-blood-server

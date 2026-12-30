@@ -67,6 +67,18 @@ Tested on an RTX 4090 with CUDA 13.4. Inkling 2 models do not run on Windows yet
 
 The Windows CLI built with Blood 0.0.25 imports one Winsock function, `closesocket` (`WS2_32.dll` ordinal 3). A minimal Blood program that reads a local file and prints it also imports this function. The CLI has no direct imports for opening sockets, connecting, sending, or receiving.
 
+**Windows x64 without an NVIDIA GPU (optional experimental CPU build)**
+
+The default Windows build above stays on CUDA. With the pinned Blood compiler, Git for Windows, and the x64 Visual Studio Developer PowerShell (Clang and LLD installed), fetch the pinned packages once and opt in:
+
+```powershell
+blood pkg fetch
+.\tools\build_windows_cpu.ps1
+.\blood_cpp_cpu.exe --help
+```
+
+The script checks/builds committed HEAD in a disposable source directory using the Windows CPU bridge. It leaves your manifest, CUDA executable, and working source files unchanged; the separate `blood_cpp_cpu.exe` output will not overwrite an existing file. It needs the x64 Visual C++ runtime if absent. Inkling 2 and Windows persistent KV caches remain unsupported in this CPU route. Full GGUF model-output and performance parity are not established by synthetic/error-path tests.
+
 **1. Chat in the terminal**
 
 ```sh
