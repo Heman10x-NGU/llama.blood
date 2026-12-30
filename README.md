@@ -67,6 +67,19 @@ Tested on an RTX 4090 with CUDA 13.4. Inkling 2 models do not run on Windows yet
 
 The Windows CLI built with Blood 0.0.25 imports one Winsock function, `closesocket` (`WS2_32.dll` ordinal 3). A minimal Blood program that reads a local file and prints it also imports this function. The CLI has no direct imports for opening sockets, connecting, sending, or receiving.
 
+**Windows x64 without an NVIDIA GPU (optional experimental CPU build)**
+
+The default Windows build above stays on CUDA. Use the [official Blood 0.0.25 Windows x64 toolchain](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Git for Windows, and native x64 PowerShell 7 with the Visual Studio developer environment loaded (matching Clang and LLD installed). Fetch the pinned packages first and opt in:
+
+```powershell
+blood pkg fetch
+git diff --exit-code -- package.lock
+.\tools\build_windows_cpu.ps1
+.\blood_cpp_cpu.exe --help
+```
+
+Install the matching compiler and standard store using the [version-pinned upstream Windows bootstrap instructions](https://github.com/anomalyco/blood/blob/427981f4d5a53da52eaa1f70b75170bd23c2de46/docs/windows-bootstrap.md) if needed; select version 0.0.25 (prefer an isolated install root and `-NoPathUpdate` if you already use newer Blood). The fetch is the explicit dependency-download step. If the lock changed, review it before building. The script requires a clean tracked source tree and the official compiler executable hash, then checks/builds committed HEAD offline in a disposable source directory. Your manifest, CUDA executable, and working source files are not modified. `-Output` selects an unused ordinary local `.exe` path; existing outputs are never overwritten. The [x64 Visual C++ v14 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) may be required if absent. Inkling 2 and Windows persistent KV caches remain unsupported in this CPU route. Full GGUF model-output and performance parity are not established by synthetic/error-path tests.
+
 **1. Chat in the terminal**
 
 ```sh
