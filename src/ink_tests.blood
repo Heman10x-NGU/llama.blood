@@ -45,6 +45,37 @@ test "a safetensors header with a bad tensor is refused" {
     assert header_error("[1]") == "the safetensors header is not valid JSON"
 }
 
+test "a model directory routes to the Inkling 2 path, and must hold a tokenizer.json" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("bcpp-ink-route")?
+        defer std.test.TempDir.close_quiet(move d)
+        let dir = d.path()
+        // A directory model is an Inkling 2 model, so the command reaches the ink path without --inkling.
+        assert inkling_route(["generate", dir.clone(), "--prompt", "hi", "-n", "4"], false)
+        assert inkling_route(["tokenize", dir.clone(), "file"], false)
+        assert inkling_route(["info", dir.clone()], false)
+        // A file model stays on the GGUF path, even when the command could be Inkling 2.
+        let file = d.join("m.gguf")?
+        std.sys.Fs.write_atomic(file, [])?
+        assert !inkling_route(["generate", file.clone(), "-n", "1"], false)
+        // A symlink to the directory counts too: models are linked, not moved.
+        let link = d.join("linked")?
+        std.sys.Fs.symlink(dir.clone(), link.clone())?
+        assert inkling_route(["generate", link, "-n", "1"], false)
+        // Commands without a model, and an explicitly given --inkling, as before.
+        assert !inkling_route(["selfcheck"], false)
+        assert inkling_route(["selfcheck"], true)
+        // The tokenizer path names the missing file instead of letting the GGUF loader map the directory.
+        let refused = try {
+            let _p = ink_tok_path(dir)?
+            ""
+        } catch { GpuError { message } => message }
+        assert refused == "$dir is a directory with no tokenizer.json: pass a .gguf model file, or an Inkling 2 model directory"
+        std.sys.Fs.write_atomic(d.join("tokenizer.json")?, std.bytes.of_str("{}"))?
+        assert ink_tok_path(dir)? == "$dir/tokenizer.json"
+    }
+}
+
 test "effort names have the values of the chat template" {
     assert ink_effort("none")? == "0" && ink_effort("minimal")? == "0.1" && ink_effort("low")? == "0.2" && ink_effort("medium")? == "0.7"
     assert ink_effort("")? == "0.9" && ink_effort("high")? == "0.9" && ink_effort("xhigh")? == "0.99" && ink_effort("max")? == "0.99"

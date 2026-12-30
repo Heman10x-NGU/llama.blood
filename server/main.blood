@@ -125,7 +125,7 @@ priv fn Engine.open_ink(f: Flags, reserve: u64) -> Engine needs { bcpp.GpuSys, s
     let (spec, drafter) = bcpp.ink_spec_flags(f.model, f.spec, f.drafter, f.ze_mode)?
     let ctx = std.num.min(if f.ctx == 0 { 65_536 } else { f.ctx }, bcpp.INK_POSITIONS.to_u32())
     let tail = if f.tail == 0 { 8192 } else { f.tail }
-    let tok = bcpp.Tokenizer.from_json("${f.model}/tokenizer.json")?
+    let tok = bcpp.Tokenizer.from_json(bcpp.ink_tok_path(f.model)?)?
     let marks = ink_marks(tok)?
     let widest: u64 = 1
     for t in tok.vocab { widest = std.num.max(widest, t.len()) }
@@ -141,14 +141,11 @@ priv fn Engine.open_ink(f: Flags, reserve: u64) -> Engine needs { bcpp.GpuSys, s
     }
 }
 
-/// Whether `path` is a directory, which only Inkling 2 is.
-priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false } }
-
 priv fn serve(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuError, std.sys.IoError, http.RouteConflict } {
     // Free disk space a save leaves, in GB. Only tests change it.
     let reserve_gb = std.num.parse_u64(std.sys.Env.var("LLAMA_BLOOD_KV_RESERVE_GB") ?? "10") ?? 10
     let reserve = if reserve_gb > 1_000_000_000 { std.u64.MAX } else { reserve_gb * 1_000_000_000 }
-    let ink = is_dir(f.model)
+    let ink = bcpp.ink_dir(f.model)
     if !ink && f.spec != "" { fail bcpp.GpuError { message: "--spec needs the directory of Inkling 2 Mini" } }
     if ink && f.prefixes > 1 { fail bcpp.GpuError { message: "--prefix-slots needs a GGUF model" } }
     let en = if ink { Engine.open_ink(f, reserve)? } else { Engine.open(f.model, if f.ctx == 0 { 8192 } else { f.ctx }, if f.tail == 0 { 1024 } else { f.tail }, f.agents, f.template, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve)? }
