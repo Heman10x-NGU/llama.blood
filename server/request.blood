@@ -24,6 +24,12 @@ pub struct Host {
     pub last: bcpp.ChatLast = bcpp.ChatLast {}
 }
 
+/// A tool parameter that its schema declares as a string.
+pub struct StringParam {
+    pub tool: str
+    pub name: str
+}
+
 /// A checked generation request.
 pub struct Ask {
     pub prompt: Vec<u32>
@@ -36,10 +42,33 @@ pub struct Ask {
     pub usage: bool
     pub tools: ToolStyle
     pub names: Vec<str>
+    /// Parameters declared as strings, so ATEM text keeps its type.
+    pub string_params: Vec<StringParam> = []
     /// Go on after the token that ends the reply, for benchmarks with a fixed length. Only Inkling 2 has this.
     pub ignore_eos: bool
     /// Anthropic: the client wants to see the thinking.
     pub think: bool
+}
+
+/// Parameters declared as strings by OpenAI-style tool objects.
+pub fn tool_string_params(tools: [std.json.Value]) -> Vec<StringParam> {
+    let out: Vec<StringParam> = []
+    for t in tools {
+        let .Some(f) = field(t, "function") else { continue }
+        let .Some(nv) = field(f, "name") else { continue }
+        let tool = nv.as_str() ?? ""
+        if tool.is_empty() { continue }
+        let .Some(parameters) = field(f, "parameters") else { continue }
+        let .Some(properties) = field(parameters, "properties") else { continue }
+        if properties is .Object { keys, values } {
+            for i in 0u64..keys.len() {
+                if field(values[i], "type") is .Some(tv) && tv.as_str() == .Some("string") {
+                    out.push(StringParam { tool: tool.clone(), name: keys[i].clone() })
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A longer run without a space costs too much time in BPE.

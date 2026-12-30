@@ -180,12 +180,14 @@ pub fn Engine.add(mut en: Engine, id: u64, api: Api, move a: Ask, created: i64) 
     let reply = Reply.new(api, a.stream, a.usage, "${en.boot}_$id", en.host.model, created, a.prompt.len())
     reply.think = a.think
     reply.begin()
+    let filter = Filter.new(a.stops.clone(), a.tools, a.names.clone())
+    filter.set_string_params(a.string_params)
     en.gens.push(Gen {
         id: id, phase: Phase.Waiting,
         limit: limit,
         prompt: a.prompt.clone(),
         arrived: std.perf.now_ns(), slot: 0, fed: 0, last: 0, sampler: move sampler, sp: a.sp, dec: bcpp.Utf8Decoder.new(), reader: InkReader.new(), ignore_eos: a.ignore_eos && en.ink.len() > 0,
-        filter: Filter.new(a.stops.clone(), a.tools, a.names.clone()), reply: move reply, sent: 0, seen: 0,
+        filter: filter, reply: move reply, sent: 0, seen: 0,
     })
 }
 

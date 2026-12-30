@@ -66,6 +66,20 @@ test "Glimmer splits reasoning, commentary, and ATEM tool messages across chunks
     assert short.calls == 0
 }
 
+test "ATEM parameters declared as strings stay strings" {
+    let params: Vec<StringParam> = [
+        StringParam { tool: "run", name: "code" },
+        StringParam { tool: "run", name: "note" },
+        StringParam { tool: "run", name: "looks_like_json" },
+    ]
+    let f = Filter.new([], ToolStyle.Glimmer, ["run"])
+    f.set_string_params(params)
+    let got = run_filter(mut f, [
+        " to=run<|message|><atem:function_calls><atem:invoke name=\"run\"><atem:parameter name=\"code\">123</atem:parameter><atem:parameter name=\"note\">null</atem:parameter><atem:parameter name=\"looks_like_json\">[1, 2]</atem:parameter><atem:parameter name=\"n\">4</atem:parameter><atem:parameter name=\"flag\">true</atem:parameter></atem:invoke></atem:function_calls><|eom|>"
+    ])
+    assert got == "[run {\"code\":\"123\",\"note\":\"null\",\"looks_like_json\":\"[1, 2]\",\"n\":4,\"flag\":true}]|"
+}
+
 test "Glimmer effort and tool history work through both chat APIs" {
     provide { std.sys.Host } {
         let tok = bcpp.Tokenizer.from_file(M1)?
@@ -90,6 +104,12 @@ test "Glimmer effort and tool history work through both chat APIs" {
         assert prompt.contains("<|start|>assistant to=self<|message|>think<|eom|>")
         assert prompt.contains("<atem:parameter name=\"n\">[3, 4]</atem:parameter>")
         assert prompt.contains("<|start|>tool f<|message|><tool_output name=\"f\">\nok\n</tool_output><|eot|>")
+        let ot = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":2,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"run\",\"parameters\":{\"type\":\"object\",\"properties\":{\"tag\":{\"type\":\"string\"}}}}}]}"
+        let at = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":2,\"tools\":[{\"name\":\"run\",\"description\":\"do it\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"tag\":{\"type\":\"string\"}}}}]}"
+        let or = openai_ask(mut h, parse_body(std.bytes.of_str(ot))?, 1)?
+        let ar = anthropic_ask(mut h, parse_body(std.bytes.of_str(at))?, 1, false)?
+        assert or.string_params.len() == 1 && or.string_params[0].tool == "run" && or.string_params[0].name == "tag"
+        assert ar.string_params.len() == 1 && ar.string_params[0].tool == "run" && ar.string_params[0].name == "tag"
     }
 }
 

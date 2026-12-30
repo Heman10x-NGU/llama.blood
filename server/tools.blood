@@ -48,6 +48,8 @@ pub struct Filter {
     priv style: ToolStyle
     /// Tool names of the request, for `Bare` replies.
     priv names: Vec<str>
+    /// Parameters declared as strings, for ATEM replies.
+    priv str_params: Vec<StringParam>
     priv buf: str
     priv in_call: bool
     priv bare: BareState
@@ -56,7 +58,12 @@ pub struct Filter {
 }
 
 pub fn Filter.new(move stops: Vec<str>, style: ToolStyle, move names: Vec<str>) -> Filter {
-    Filter { hit: .None, calls: 0, stops: move stops, held: "", style: style, names: move names, buf: "", in_call: false, bare: BareState.Undecided, gl_state: GlimmerState.Header, gl_recip: "" }
+    Filter { hit: .None, calls: 0, stops: move stops, held: "", style: style, names: move names, str_params: [], buf: "", in_call: false, bare: BareState.Undecided, gl_state: GlimmerState.Header, gl_recip: "" }
+}
+
+/// Sets the parameters whose tool schemas declare them as strings.
+pub fn Filter.set_string_params(mut f: Filter, move params: Vec<StringParam>) {
+    f.str_params = move params
 }
 
 /// Length of the longest end of `s` that starts `mark` without completing it.
@@ -94,7 +101,16 @@ priv fn parse_attr_name(tag: str, fallback: str) -> str {
     fallback.clone()
 }
 
-priv fn atem_param_json(pval: str) -> str {
+priv fn is_string_param(params: [StringParam], tool: str, name: str) -> bool {
+    for p in params {
+        if p.tool == tool && p.name == name { return true }
+    }
+    false
+}
+
+priv fn atem_param_json(pval: str, as_string: bool) -> str {
+    // ATEM writes strings unquoted, so a declared string keeps its raw text even when it looks like JSON.
+    if as_string { return std.json.encode<str>(pval) }
     let trimmed = pval.trim()
     // ATEM writes scalars unquoted and arrays/objects as JSON; ordinary text keeps its spaces.
     if (try std.json.Value.parse(trimmed)) is .Ok(v) {
@@ -103,7 +119,7 @@ priv fn atem_param_json(pval: str) -> str {
     std.json.encode<str>(pval)
 }
 
-priv fn parse_atem_params(body: str) -> str {
+priv fn parse_atem_params(body: str, tool: str, str_params: [StringParam]) -> str {
     let args: str = "{"
     let first = true
     let p: u64 = 0
@@ -118,7 +134,7 @@ priv fn parse_atem_params(body: str) -> str {
         if !pname.is_empty() {
             if !first { args.push(",") }
             first = false
-            args.push("${std.json.encode<str>(pname)}:${atem_param_json(body[pgt + 1..pend].clone())}")
+            args.push("${std.json.encode<str>(pname)}:${atem_param_json(body[pgt + 1..pend].clone(), is_string_param(str_params, tool, pname))}")
         }
         p = pend + "</atem:parameter>".len()
     }
@@ -127,7 +143,7 @@ priv fn parse_atem_params(body: str) -> str {
 }
 
 /// Parses `<atem:function_calls><atem:invoke name="...">...</atem:invoke></atem:function_calls>` into tool call events.
-priv fn parse_atem_calls(text: str, fallback_name: str, names: Vec<str>) -> Vec<Ev> {
+priv fn parse_atem_calls(text: str, fallback_name: str, names: Vec<str>, str_params: [StringParam]) -> Vec<Ev> {
     let out: Vec<Ev> = []
     let pos: u64 = 0
     while true {
@@ -138,7 +154,7 @@ priv fn parse_atem_calls(text: str, fallback_name: str, names: Vec<str>) -> Vec<
         let end_inv = text.find_from("</atem:invoke>", gt + 1) ?? std.u64.MAX
         if end_inv == std.u64.MAX { break }
         let name = parse_attr_name(text[inv..gt], fallback_name)
-        let args = parse_atem_params(text[gt + 1..end_inv].clone())
+        let args = parse_atem_params(text[gt + 1..end_inv].clone(), name, str_params)
         if names.contains(name) { out.push(Ev.Call { name: name, args: args }) }
         pos = end_inv + "</atem:invoke>".len()
     }
@@ -152,7 +168,7 @@ priv fn glimmer_recipient(hdr: str) -> str {
 }
 
 priv fn Filter.emit_glimmer_tool(mut f: Filter, body: str, mut out: Vec<Ev>) {
-    let calls = parse_atem_calls(body, f.gl_recip, f.names)
+    let calls = parse_atem_calls(body, f.gl_recip, f.names, f.str_params)
     f.calls += calls.len()
     for c in move calls { out.push(move c) }
 }

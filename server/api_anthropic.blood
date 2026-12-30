@@ -29,6 +29,7 @@ pub fn anthropic_ask(mut h: Host, v: std.json.Value, clock: u64, count: bool) ->
             names.push(name)
         }
     }
+    let string_params = tool_string_params(tools)
     // As in the API of Anthropic, the model thinks only when the request asks for it.
     let think = false
     if field(v, "thinking") is .Some(t) { think = need_str(t, "type")? != "disabled" }
@@ -46,6 +47,7 @@ pub fn anthropic_ask(mut h: Host, v: std.json.Value, clock: u64, count: bool) ->
         usage: false,
         tools: tool_style(h.style, tools.len()),
         names: names,
+        string_params: string_params,
         think: think,
         ignore_eos: false,
     }
