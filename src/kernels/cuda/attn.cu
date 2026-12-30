@@ -237,9 +237,12 @@ static __device__ __forceinline__ void attn_prefix(const float *q, const __half 
 template <uint32_t R, uint32_t D>
 static __device__ __forceinline__ void attn_tail(const float *q, const __half *k, const __half *v, float *part_o, float2 *part_ms,
                                                  const AttnParams &p, const uint32_t *tail_len, const Consts &c) {
-    const uint32_t g = blockIdx.x, a = blockIdx.y, n = tail_len[a];
+    // Low 27 bits: tokens to attend. High 5 bits: 1 + the row whose tail cache to read, or 0 for
+    // this row's own (draft rows of a request read its cache, see Graph.decode_step_shared).
+    const uint32_t g = blockIdx.x, a = blockIdx.y, word = tail_len[a], n = word & 0x07FFFFFFu;
+    const uint32_t owner = (word >> 27) != 0 ? (word >> 27) - 1 : a;
     const size_t row = (size_t)a * c.heads + g * R, out = (size_t)p.n_prefix_parts * c.rows * c.heads + row;
-    const size_t kv = (size_t)a * p.agent_stride + (size_t)g * p.tail_cap * D;
+    const size_t kv = (size_t)owner * p.agent_stride + (size_t)g * p.tail_cap * D;
     attend<1, R, D, TAIL_THREADS>(q + row * D, k + kv, v + kv, c.heads, n, p.scale, SeenAll{n},
                                   StorePart{part_o + out * D, part_ms + out, 1, c.heads, D});
 }

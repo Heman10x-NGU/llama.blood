@@ -182,3 +182,37 @@ test "Graph.open rejects tail KV caches that exceed u32 element indexing" {
         assert e.contains("u32 element index limit")
     }
 }
+
+test "rows that share a tail cache check a whole greedy run in one step" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        let ids = france()
+        let want = greedy(g, m, ids, 8)?
+        let gr = Graph.open(g, m, 5, 16, 8)?
+        gr.open_row_sizes()?
+        gr.set_rows(8)?
+        gr.prefill(ids[0..5])?
+        // Row 0 feeds the last prompt token, rows 1 to 7 the first seven greedy tokens, all into row 0's tail.
+        let toks: Vec<u32> = [ids[5]]
+        for k in 0u64..7 { toks.push(want[k]) }
+        let pos: Vec<u32> = [5u32 + i for i in 0u32..8]
+        let tails: Vec<u32> = [1u32 + i for i in 0u32..8]
+        let got = gr.decode_step_shared(toks, pos, tails, Vec.filled(8, 0u32), 8)?
+        assert got == want
+        // The cache now holds those 8 tokens: the next step on row 0 alone goes on from there.
+        gr.set_rows(1)?
+        let next = gr.decode_step([want[7]], [13u32], [9u32], 1)?
+        assert next[0] == greedy(g, m, ids, 9)?[8]
+    }
+}
+
+test "decode_step_shared rejects an owner outside the rows" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, GM1)?
+        let gr = Graph.open(g, m, 4, 4, 8)?
+        let r = try { let _x = gr.decode_step_shared([128000u32, 128000], [0u32, 1], [1u32, 2], [0u32, 2], 2)?; "none" } catch { GpuError { message } => message }
+        assert r.contains("tail cache of row 2")
+    }
+}

@@ -4,6 +4,8 @@ namespace bcpp
 
 /// Prompt tokens per prefill command buffer, the most `mul_mm_pre` takes.
 pub const PREFILL_CHUNK: u32 = 512
+/// Bits of a tail word that hold its length. The 5 bits above hold 1 + the row whose tail cache it reads.
+pub const TAIL_LEN_MASK: u32 = 0x07FFFFFF
 
 /// Engine state for one model. `max_prefix` is the shared KV capacity P, `max_tail` the
 /// private tail capacity T, `max_agents` the agent count A (PLAN.md 4.3).
@@ -103,6 +105,8 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
     let rows = if max_agents > 8 { 16u32 } else if max_agents > 1 { 8u32 } else { 1u32 }
     let cap_p = if max_prefix > 0 { max_prefix } else { 1u32 }
     let cap_t = if max_tail > 0 { max_tail } else { 1u32 }
+    // attn_tail keeps the length in the low 27 bits of a tail word, and the owner row above them.
+    if cap_t > TAIL_LEN_MASK { fail GpuError { message: "max_tail must be at most $TAIL_LEN_MASK, got $cap_t" } }
     let p = open_row_pipes(g, c, rows)?
     let s = p.shape
     let mm_pre = MatmulPrePipes.open(g, s)?
@@ -451,17 +455,20 @@ pub fn Graph.set_rows(mut gr: Graph, n: u32) fails { GpuError } {
 }
 
 /// Checks the decode inputs and writes them for all `gr.rows` rows. Idle rows copy row 0.
-priv fn Graph.put_decode(mut gr: Graph, tokens: [u32], positions: [u32], tail_lens: [u32], n_rows: u32) needs { GpuSys } fails { GpuError } {
+priv fn Graph.put_decode(mut gr: Graph, tokens: [u32], positions: [u32], tail_lens: [u32], owners: [u32], n_rows: u32) needs { GpuSys } fails { GpuError } {
     let c = gr.config
     let nr = n_rows.to_u64()
     if n_rows == 0 || n_rows > gr.rows { fail GpuError { message: "decode_step takes 1 to ${gr.rows} rows, got $n_rows" } }
-    if tokens.len() < nr || positions.len() < nr || tail_lens.len() < nr {
-        fail GpuError { message: "decode_step needs $n_rows tokens, positions, and tail lengths" }
+    if tokens.len() < nr || positions.len() < nr || tail_lens.len() < nr || owners.len() < nr {
+        fail GpuError { message: "decode_step needs $n_rows tokens, positions, tail lengths, and owners" }
     }
     gr.check_ids(tokens[0..nr])?
     for a in 0u64..nr {
         if tail_lens[a] == 0 || tail_lens[a] > gr.cap_t {
             fail GpuError { message: "tail length ${tail_lens[a]} of row $a is outside 1 to ${gr.cap_t}" }
+        }
+        if owners[a].to_u64() >= nr {
+            fail GpuError { message: "row $a reads the tail cache of row ${owners[a]}, outside 0 to ${nr - 1}" }
         }
     }
     let agent_stride = c.layers * c.kv_heads * gr.cap_t * c.head_dim
@@ -479,16 +486,20 @@ priv fn Graph.put_decode(mut gr: Graph, tokens: [u32], positions: [u32], tail_le
         gr.io.push_u32_le(positions[src])
     }
     gr.pos.write(0, gr.io)?
+    // An idle row copies row 0's inputs but keeps its own tail cache, as before owners existed.
     gr.io.clear()
     for a in 0u32..r {
         let src = if a < n_rows { a.to_u64() } else { 0u64 }
-        gr.io.push_u32_le(tail_lens[src])
+        let owner = if a < n_rows { owners[src] } else { a }
+        let tag = if owner == a { 0u32 } else { (owner + 1) << 27 }
+        gr.io.push_u32_le(tail_lens[src] | tag)
     }
     gr.tail_len.write(0, gr.io)?
     gr.io.clear()
     for a in 0u32..r {
         let src = if a < n_rows { a.to_u64() } else { 0u64 }
-        gr.io.push_u32_le(a * agent_stride + (tail_lens[src] - 1) * c.head_dim)
+        let owner = if a < n_rows { owners[src] } else { a }
+        gr.io.push_u32_le(owner * agent_stride + (tail_lens[src] - 1) * c.head_dim)
     }
     gr.row_base.write(0, gr.io)?
 }
@@ -559,7 +570,16 @@ priv fn Graph.enc_decode(gr: Graph, e: Enc, from: u64, to: u64, head: bool) need
 /// One decode step for `n_rows` rows. Row `i` feeds `tokens[i]` at `positions[i]`, and its tail
 /// already counts that token (`tail_lens[i]`, PLAN.md 4.3). Returns the argmax token of each row.
 pub fn Graph.decode_step(mut gr: Graph, tokens: [u32], positions: [u32], tail_lens: [u32], n_rows: u32) -> Vec<u32> needs { GpuSys } fails { GpuError } {
-    gr.put_decode(tokens, positions, tail_lens, n_rows)?
+    let own: Vec<u32> = [i for i in 0u32..n_rows]
+    gr.decode_step_shared(tokens, positions, tail_lens, own, n_rows)?
+}
+
+/// `decode_step`, except that row `i` reads and writes the tail cache of row `owners[i]`. Rows that
+/// share an owner run consecutive tokens of one sequence: each row's tail length counts the tokens
+/// of the rows before it, whose K and V the same layer stores before any row attends. This verifies
+/// draft tokens in one step. An owner must be one of the first `n_rows` rows.
+pub fn Graph.decode_step_shared(mut gr: Graph, tokens: [u32], positions: [u32], tail_lens: [u32], owners: [u32], n_rows: u32) -> Vec<u32> needs { GpuSys } fails { GpuError } {
+    gr.put_decode(tokens, positions, tail_lens, owners, n_rows)?
     let e = gr.g.begin()?
     gr.enc_decode(e, 0, gr.layers.len(), true)?
     gr.finish(e)?
@@ -637,7 +657,7 @@ pub fn Graph.debug_forward(mut gr: Graph, tokens: [u32]) -> DebugOut needs { Gpu
     }
     // The last token through the decode step, also split after layer 0.
     let pos = gr.prefix_len
-    gr.put_decode([tokens[n - 1]], [pos], [1u32], 1)?
+    gr.put_decode([tokens[n - 1]], [pos], [1u32], [0u32], 1)?
     let e = gr.g.begin()?
     gr.enc_decode(e, 0, 1, false)?
     gr.finish(e)?
