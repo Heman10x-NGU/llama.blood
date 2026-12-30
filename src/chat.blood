@@ -13,6 +13,8 @@ pub enum ChatStyle {
     Mistral
     /// Inkling 2, which ink_chat.blood writes.
     Inkling
+    /// IFM K2-Horizon / Jais-3 (`<|ifm|im_start|>`, `<|ifm|im_end|>`, `<ifm|think>`).
+    K2Horizon
 }
 
 @derive(Copy, Eq)
@@ -40,10 +42,11 @@ pub struct ChatMsg {
 }
 
 /// What `--chat-template` accepts.
-pub const CHAT_TEMPLATE_NAMES: str = "llama3|chatml|gemma|mistral"
+pub const CHAT_TEMPLATE_NAMES: str = "llama3|chatml|gemma|mistral|k2-horizon"
 
 /// Picks a style from the text of `tokenizer.chat_template`.
 pub fn chat_style(template: str) -> Option<ChatStyle> {
+    if template.contains("<|ifm|im_start|>") { return .Some(ChatStyle.K2Horizon) }
     if template.contains("<|start_header_id|>") { return .Some(ChatStyle.Llama3) }
     if template.contains("<|im_start|>") { return .Some(ChatStyle.ChatMl) }
     if template.contains("<start_of_turn>") { return .Some(ChatStyle.Gemma) }
@@ -58,6 +61,7 @@ pub fn chat_style_named(name: str) -> Option<ChatStyle> {
     if name == "chatml" { return .Some(ChatStyle.ChatMl) }
     if name == "gemma" { return .Some(ChatStyle.Gemma) }
     if name == "mistral" { return .Some(ChatStyle.Mistral) }
+    if name == "k2-horizon" { return .Some(ChatStyle.K2Horizon) }
     .None
 }
 
@@ -119,17 +123,27 @@ pub fn ChatBuf.mark(mut b: ChatBuf, tok: Tokenizer, name: str) fails { GpuError 
 
 pub fn ChatBuf.text(mut b: ChatBuf, s: str) { b.plain.push(s) }
 
-/// Appends the empty thinking block that Qwen3's template writes for `enable_thinking=false`, so the
-/// model answers at once. Goes after `chat_encode`.
+/// Appends the empty thinking block for `--no-think` on Qwen3 or closes `<ifm|think>\n` on K2-Horizon.
+/// Goes after `chat_encode`.
 pub fn chat_no_think(tok: Tokenizer, style: ChatStyle, mut ids: Vec<u32>) fails { GpuError } {
-    if style != ChatStyle.ChatMl { fail GpuError { message: "--no-think needs a Qwen3 model" } }
-    let b = ChatBuf { ids: [], plain: "" }
-    b.mark(tok, "<think>")?
-    b.text("\n\n")
-    b.mark(tok, "</think>")?
-    b.text("\n\n")
-    b.flush(tok)
-    for id in b.ids { ids.push(id) }
+    if style == ChatStyle.ChatMl {
+        let b = ChatBuf { ids: [], plain: "" }
+        b.mark(tok, "<think>")?
+        b.text("\n\n")
+        b.mark(tok, "</think>")?
+        b.text("\n\n")
+        b.flush(tok)
+        for id in b.ids { ids.push(id) }
+        return
+    }
+    if style == ChatStyle.K2Horizon {
+        let b = ChatBuf { ids: [], plain: "" }
+        b.mark(tok, "</ifm|think>")?
+        b.flush(tok)
+        for id in b.ids { ids.push(id) }
+        return
+    }
+    fail GpuError { message: "--no-think needs a Qwen3 or K2-Horizon model" }
 }
 
 /// A string as a JSON string literal.
@@ -324,6 +338,33 @@ pub fn chat_encode_tools(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tool
                 b.text(m.text)
                 b.mark(tok, "[/INST]")?
             }
+        }
+        .K2Horizon => {
+            if tools.len() > 0 { fail GpuError { message: "tool calling needs a Llama 3 or Qwen3 model" } }
+            b.ids.push(tok.bos)
+            for i in 0u64..msgs.len() {
+                let m = msgs[i]
+                if m.role == ChatRole.Assistant {
+                    b.mark(tok, "<|ifm|im_start|>")?
+                    b.text("assistant\n")
+                    b.mark(tok, "<ifm|think>")?
+                    b.text("\n")
+                    if !m.thinking.is_empty() { b.text(m.thinking) }
+                    b.mark(tok, "</ifm|think>")?
+                    b.text(m.text)
+                    b.mark(tok, "<|ifm|im_end|>")?
+                } else {
+                    b.mark(tok, "<|ifm|im_start|>")?
+                    b.text(role_name(m.role))
+                    b.text("\n")
+                    b.text(m.text)
+                    b.mark(tok, "<|ifm|im_end|>")?
+                }
+            }
+            b.mark(tok, "<|ifm|im_start|>")?
+            b.text("assistant\n")
+            b.mark(tok, "<ifm|think>")?
+            b.text("\n")
         }
     }
     b.flush(tok)

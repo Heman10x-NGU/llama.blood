@@ -77,8 +77,39 @@ priv fn run_qwen(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { 
     dump(vc.buf, w[6].to_u64(), "$dir/vc_out.bin")?
 }
 
+/// Grouped RMSNorm kernels (K2-Horizon). DIR/params.bin holds u32 words: n, n_embd, groups, eps_bits.
+priv fn run_group_norm(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    let w = words(read_bytes("$dir/params.bin")?)
+    if w.len() != 4 { fail bcpp.GpuError { message: "$dir/params.bin has ${w.len()} words, want 4" } }
+    let g = bcpp.Gpu.open()?
+    let n = w[0]
+    let n_embd = w[1]
+    let groups = w[2]
+    let eps = std.f32.from_bits(w[3])
+    let s = bcpp.Shape { rows: 1, heads: 32, kv_heads: 8, head_dim: 128, chunk: bcpp.PREFIX_CHUNK }
+    let p = bcpp.OpsPipes.open(g, s)?
+    let len = n.to_u64() * n_embd.to_u64() * 4
+    let x = load(g, "$dir/x.bin")?
+    let weight = load(g, "$dir/w.bin")?
+    let out = bcpp.At { buf: g.buffer(len)?, off: 0 }
+    if name == "group_rms_norm" {
+        let e = g.begin()?
+        p.enc_group_rms_norm(e, x, weight, out, n, n_embd, groups, eps)?
+        finish(e)?
+        dump(out.buf, len, "$dir/out.bin")?
+    } else {
+        let res = load(g, "$dir/res.bin")?
+        let e = g.begin()?
+        p.enc_add_group_rms_norm(e, x, res, weight, out, n, n_embd, groups, eps)?
+        finish(e)?
+        dump(x.buf, len, "$dir/x_out.bin")?
+        dump(out.buf, len, "$dir/out.bin")?
+    }
+}
+
 pub fn run_kernel(name: str, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
     if name == "rope_q_split" || name == "kv_store_split" || name == "rms_norm_heads" { return run_qwen(name, dir)? }
+    if name == "group_rms_norm" || name == "add_group_rms_norm" { return run_group_norm(name, dir)? }
     let w = words(read_bytes("$dir/params.bin")?)
     if w.len() != 10 { fail bcpp.GpuError { message: "$dir/params.bin has ${w.len()} words, want 10" } }
     let g = bcpp.Gpu.open()?

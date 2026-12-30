@@ -1,9 +1,9 @@
-/// Llama or Qwen3 model: config, the mapped file as one Metal buffer, the GGUF header bytes, and every weight.
+/// Llama, Qwen3, or K2-Horizon model: config, the mapped file as one GPU buffer, the GGUF header bytes, and every weight.
 namespace bcpp
 
 @derive(Copy)
 pub struct Config {
-    /// Rotate pairs (i, i + D/2), as Qwen files need, in place of (2i, 2i + 1).
+    /// Rotate pairs (i, i + D/2), as Qwen and K2-Horizon files need, in place of (2i, 2i + 1).
     pub split_rope: bool
     pub layers: u32
     pub n_embd: u32
@@ -19,6 +19,8 @@ pub struct Config {
     pub data_offset: u64
     /// Most tokens the model was trained for, or 0 when the file does not say.
     pub context_length: u32
+    /// Contiguous RMSNorm groups across `n_embd` (1 for Llama/Qwen3, 4 for K2-Horizon / Jais-3-7B).
+    pub norm_groups: u32 = 1
 }
 
 /// Fails when `prompt` tokens plus `n` new ones do not fit the model's context. A file without a

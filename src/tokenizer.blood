@@ -31,11 +31,13 @@ pub struct Tokenizer {
     pub cased: bool = false
     /// Whether a cased word takes the English contraction after it: Inkling 2 yes, Tekken no.
     pub cased_suffix: bool = false
+    /// K2-Horizon pre-tokenizer: letter runs include Unicode marks (\p{M}), ZWNJ (U+200C), and ZWJ (U+200D).
+    pub k2_horizon: bool = false
 }
 
 /// Special tokens that end a turn or the text, in the models we know.
 priv fn eog_names() -> Vec<str> {
-    ["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<end_of_turn>", "<eos>"]
+    ["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<end_of_turn>", "<eos>", "<|ifm|im_end|>", "<|ifm|endoftext|>"]
 }
 
 /// Holds back an incomplete UTF-8 sequence at the end of one token until the next token completes it.
@@ -177,9 +179,9 @@ pub fn Tokenizer.from_head(head: [u8]) -> Tokenizer fails { GpuError } {
         fail GpuError { message: "missing GGUF key tokenizer.ggml.pre" }
     }
     let max_digits: u64 = match pre {
-        "llama-bpe" => 3
+        "llama-bpe" | "k2-horizon" => 3
         "qwen2" | "tekken" => 1
-        _ => fail GpuError { message: "unsupported pre-tokenizer $pre, want llama-bpe, qwen2, or tekken" }
+        _ => fail GpuError { message: "unsupported pre-tokenizer $pre, want llama-bpe, qwen2, tekken, or k2-horizon" }
     }
     let .Some(toks) = gguf.get_array_info(head, "tokenizer.ggml.tokens") else {
         fail GpuError { message: "missing GGUF key tokenizer.ggml.tokens" }
@@ -231,6 +233,7 @@ pub fn Tokenizer.from_head(head: [u8]) -> Tokenizer fails { GpuError } {
         max_digits: max_digits,
         eog: [],
         cased: pre == "tekken",
+        k2_horizon: pre == "k2-horizon",
     }
     let nv = tok.vocab.len()
     if tok.bos.to_u64() >= nv { fail GpuError { message: "BOS token ${tok.bos} is outside the vocabulary of $nv tokens" } }
@@ -588,6 +591,29 @@ priv fn split_end_cased(s: [u32], i: u64, max_digits: u64, suffix: bool) -> u64 
     split_end(s, i, max_digits)
 }
 
+/// K2-Horizon letter class: \p{L} | \p{M} | U+200C (ZWNJ) | U+200D (ZWJ), matching llama.cpp `unicode_split_k2_horizon`.
+priv fn is_k2_letter(c: u32) -> bool {
+    is_unicode_letter(c) || is_unicode_mark(c) || c == 0x200C || c == 0x200D
+}
+
+/// End of the pre-token that starts at code point `i`, matching llama.cpp `LLAMA_VOCAB_PRE_TYPE_K2_HORIZON`.
+priv fn split_end_k2(s: [u32], i: u64, max_digits: u64) -> u64 {
+    let n = s.len()
+    let c = s[i]
+    if c == '\'' {
+        let size = contraction(s, i)
+        if size > 0 { return i + 1 + size }
+    }
+    if !is_nl(c) && !is_unicode_number(c) {
+        if is_k2_letter(c) || (i + 1 < n && is_k2_letter(s[i + 1])) {
+            let j = i + 1
+            while j < n && is_k2_letter(s[j]) { j += 1 }
+            return j
+        }
+    }
+    split_end(s, i, max_digits)
+}
+
 /// Splits plain text bytes `b[from..to]` (valid UTF-8, no special tokens) and BPE-encodes each piece.
 priv fn encode_plain(tok: Tokenizer, b: [u8], from: u64, to: u64, mut out: Vec<u32>) {
     let cps: Vec<u32> = []
@@ -603,7 +629,13 @@ priv fn encode_plain(tok: Tokenizer, b: [u8], from: u64, to: u64, mut out: Vec<u
     let s = cps.view_of()
     let st: u64 = 0
     while st < cps.len() {
-        let end = if tok.cased { split_end_cased(s, st, tok.max_digits, tok.cased_suffix) } else { split_end(s, st, tok.max_digits) }
+        let end = if tok.cased {
+            split_end_cased(s, st, tok.max_digits, tok.cased_suffix)
+        } else if tok.k2_horizon {
+            split_end_k2(s, st, tok.max_digits)
+        } else {
+            split_end(s, st, tok.max_digits)
+        }
         bpe(tok, b[offs[st]..offs[end]], mut out)
         st = end
     }
