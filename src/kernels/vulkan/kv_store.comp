@@ -42,10 +42,10 @@ void main() {
     k0 = r.x;
     k1 = r.y;
     uint64_t dst_bytes = (uint64_t(U32Buf(pc.row_base).d[row]) + uint64_t(g) * uint64_t(pc.head_stride) + uint64_t(d)) * 2ul;
-    F16BufW kc = F16BufW(pc.k_cache + dst_bytes);
-    F16BufW vc = F16BufW(pc.v_cache + dst_bytes);
-    kc.d[0] = float16_t(k0);
-    kc.d[step] = float16_t(k1);
-    vc.d[0] = float16_t(vb.d[0]);
-    vc.d[step] = float16_t(vb.d[step]);
+    U16BufW kc = U16BufW(pc.k_cache + dst_bytes);
+    U16BufW vc = U16BufW(pc.v_cache + dst_bytes);
+    kc.d[0] = uint16_t(f32_to_f16_rne(k0));
+    kc.d[step] = uint16_t(f32_to_f16_rne(k1));
+    vc.d[0] = uint16_t(f32_to_f16_rne(vb.d[0]));
+    vc.d[step] = uint16_t(f32_to_f16_rne(vb.d[step]));
 }

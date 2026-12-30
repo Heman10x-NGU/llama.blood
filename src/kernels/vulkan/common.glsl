@@ -16,6 +16,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32
 layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer U32BufW { uint d[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer F16Buf { float16_t d[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer F16BufW { float16_t d[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer U16BufW { uint16_t d[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Buf { float d[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32BufRW { float d[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Vec2Buf { vec2 d[]; };
@@ -201,8 +202,11 @@ void decode8_q(uint64_t row_addr, uint k, uint part, out float v[8]) {
 // Cody-Waite cos/sin matching NumPy 2.3 and Metal/CUDA ops.cu for |x| <= 71476.
 vec2 np_cos_sin(float x) {
     float q = roundEven(x * uintBitsToFloat(0x3f22f983u));
+    // q is integral. Go through int for the middle FMA so RADV cannot fold the
+    // three Cody-Waite steps into one FMA with rounded summed constants.
+    int iq = int(q);
     float r = fma(q, uintBitsToFloat(0xbfc90fd8u), x);
-    r = fma(q, uintBitsToFloat(0xb4a8885au), r);
+    r = fma(float(iq), uintBitsToFloat(0xb4a8885au), r);
     r = fma(q, uintBitsToFloat(0xa7c234c4u), r);
     float r2 = r * r;
     float cp = fma(uintBitsToFloat(0x37cc730bu), r2, uintBitsToFloat(0xbab6036eu));
@@ -214,7 +218,6 @@ vec2 np_cos_sin(float x) {
     sp = fma(sp, r2, uintBitsToFloat(0xbe2aaaabu));
     sp = sp * r2;
     sp = fma(sp, r, r);
-    int iq = int(q);
     int ic = iq + 1;
     float s = ((iq & 1) == 0) ? sp : cp;
     float c = ((ic & 1) == 0) ? sp : cp;
@@ -229,5 +232,36 @@ vec2 rot_pair(float a, float b, float f, uint pos) {
     precise float p1 = b * cs.y;
     precise float p2 = a * cs.y;
     precise float p3 = b * cs.x;
-    return vec2(p0 - p1, p2 + p3);
+    precise float k0 = p0 - p1;
+    precise float k1 = p2 + p3;
+    return vec2(k0, k1);
+}
+
+// Round a float to IEEE binary16 (nearest even) and return its 16 bits. RADV fuses a
+// float16_t() conversion with the subtraction before it into one mixed-precision rounding.
+uint f32_to_f16_rne(float f) {
+    uint x = floatBitsToUint(f);
+    uint sign = (x >> 16) & 0x8000u;
+    uint abs = x & 0x7fffffffu;
+    if (abs > 0x7f800000u) return sign | 0x7e00u;
+    int exp = int((abs >> 23) & 0xffu) - 127;
+    if (exp > 15) return sign | 0x7c00u;
+    uint mant = abs & 0x007fffffu;
+    if (exp >= -14) {
+        uint m = mant >> 13;
+        uint rem = mant & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (m & 1u) != 0u)) m++;
+        uint h_exp = uint(exp + 15);
+        if (m == 0x400u) { m = 0u; h_exp++; }
+        if (h_exp >= 31u) return sign | 0x7c00u;
+        return sign | (h_exp << 10) | m;
+    }
+    if (exp < -25) return sign;
+    uint sig = (1u << 23) | mant;
+    uint shift = uint(-exp - 1);
+    uint m = sig >> shift;
+    uint rem = sig & ((1u << shift) - 1u);
+    uint halfway = 1u << (shift - 1u);
+    if (rem > halfway || (rem == halfway && (m & 1u) != 0u)) m++;
+    return sign | m;
 }
