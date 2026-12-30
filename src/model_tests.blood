@@ -249,8 +249,10 @@ priv fn build_attn_dim_gguf(heads: u32, kv_heads: u32, head_dim: u32) -> Vec<u8>
 }
 
 test "rejects overflowing attention dimensions without trapping" {
-    let h_q = build_attn_dim_gguf(65536u32, 65536u32, 65536u32)
+    // q_dim overflows u32 while kv_dim (1 * 65536) fits, exercising the q_dim guard independently.
+    let h_q = build_attn_dim_gguf(65536u32, 1u32, 65536u32)
     assert parse_error(h_q, h_q.len() + 64u64).contains("attention dimension overflow")
+    // Both q_dim and kv_dim overflow u32.
     let h_kv = build_attn_dim_gguf(131072u32, 65536u32, 65536u32)
     assert parse_error(h_kv, h_kv.len() + 64u64).contains("attention dimension overflow")
 }
