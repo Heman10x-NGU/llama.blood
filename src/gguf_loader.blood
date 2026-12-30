@@ -156,6 +156,10 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
         if (t.n_dims >= 3 && t.dims[2] != 1) || (t.n_dims >= 4 && t.dims[3] != 1) {
             fail GpuError { message: "unexpected higher dimensions in $name" }
         }
+        let n_out: u64 = if t.n_dims >= 2 { t.dims[1] } else { 1u64 }
+        if t.dims[0] > 0xFFFF_FFFFu64 || n_out > 0xFFFF_FFFFu64 || (t.byte_len / n_out) > 0xFFFF_FFFFu64 {
+            fail GpuError { message: "tensor dimension overflow in $name" }
+        }
         let start = info.data_offset + t.offset
         let end = start + t.byte_len
         if end < start || end > file_len {
@@ -178,7 +182,7 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let n_ff = need_u32(head, "$arch.feed_forward_length")?
     let heads = need_u32(head, "$arch.attention.head_count")?
     let kv_heads = need_u32(head, "$arch.attention.head_count_kv")?
-    if heads == 0 || kv_heads == 0 || n_embd == 0 || n_ff == 0 {
+    if n_layers == 0 || heads == 0 || kv_heads == 0 || n_embd == 0 || n_ff == 0 {
         fail GpuError { message: "invalid zero model dimension in GGUF metadata" }
     }
     if heads % kv_heads != 0 {
