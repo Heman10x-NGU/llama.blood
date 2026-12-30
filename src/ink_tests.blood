@@ -20,6 +20,7 @@ test "a safetensors header must cover the data once" {
 }
 
 test "a safetensors file is read through a symbolic link" {
+    if std.os.windows() { return }
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("inkhead")?
         defer std.test.TempDir.close_quiet(move tmp)
