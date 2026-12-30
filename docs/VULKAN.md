@@ -14,7 +14,7 @@ blood build llama_blood_server.main --release -o llama-blood-server
 ./blood_cpp selfcheck
 ```
 
-With the generated `src/kernels/vulkan/kernels_spv.h` present, Linux builds select Vulkan. For CUDA, use a separate checkout or remove that generated header before building with `tools/build_cuda.sh`.
+With the generated `src/kernels/vulkan/kernels_spv.h` present, Linux builds select Vulkan. Running `tools/build_cuda.sh` removes that generated header so Linux builds switch back to CUDA (or use a separate checkout).
 
 The driver must support buffer device addresses, scalar block layout, FP16 and INT8 shader arithmetic, and storage-buffer access for 8- and 16-bit types. Hardware Vulkan GPUs are required by default; set `LLAMA_BLOOD_VK_ALLOW_CPU=1` to allow software CPU devices such as llvmpipe. Cooperative matmuls additionally need a subgroup size of 16 and the `8×16×16` subgroup FP16-input, FP32-accumulator operation. Devices without that operation use scalar matmuls. Set `LLAMA_BLOOD_NO_COOPMAT=1` to force the scalar path.
 

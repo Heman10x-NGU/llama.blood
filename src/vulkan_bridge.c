@@ -222,6 +222,23 @@ static bool has_coopmat(bc_dev *d, PFN_vkGetPhysicalDeviceProperties2 get_props)
     return ok;
 }
 
+static void vk_vis_heap_limits(const VkPhysicalDeviceMemoryProperties *mp, uint64_t *out_max, uint64_t *out_total) {
+    const VkFlags vis = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t vis_heaps = 0;
+    uint64_t vis_max = 0, vis_total = 0;
+    for (uint32_t t = 0; t < mp->memoryTypeCount && t < 32; t++) {
+        if ((mp->memoryTypes[t].propertyFlags & vis) != vis) continue;
+        uint32_t h = mp->memoryTypes[t].heapIndex;
+        if (h >= mp->memoryHeapCount || h >= 16 || (vis_heaps & (1u << h))) continue;
+        vis_heaps |= 1u << h;
+        uint64_t sz = mp->memoryHeaps[h].size;
+        if (sz > vis_max) vis_max = sz;
+        vis_total = (UINT64_MAX - vis_total < sz) ? UINT64_MAX : vis_total + sz;
+    }
+    *out_max = vis_max;
+    *out_total = vis_total;
+}
+
 int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
     bc_dev *d = calloc(1, sizeof *d);
     if (!d) return bc_fail("out of memory");
@@ -308,21 +325,10 @@ int32_t bc_device_open(uint64_t *out_dev, uint64_t *out_queue) {
     d->has_timestamps = (qp[d->q_family].timestampValidBits > 0 && d->ts_period_ns > 0.0);
 
     getMem(d->pd, &d->mem_props);
-    const VkFlags vis = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    uint64_t dev_heap = 0, vis_heap = 0;
-    for (uint32_t h = 0; h < d->mem_props.memoryHeapCount && h < 16; h++)
-        if ((d->mem_props.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && d->mem_props.memoryHeaps[h].size > dev_heap)
-            dev_heap = d->mem_props.memoryHeaps[h].size;
-    for (uint32_t t = 0; t < d->mem_props.memoryTypeCount && t < 32; t++) {
-        if ((d->mem_props.memoryTypes[t].propertyFlags & vis) != vis) continue;
-        uint32_t h = d->mem_props.memoryTypes[t].heapIndex;
-        if (h < d->mem_props.memoryHeapCount && h < 16 && d->mem_props.memoryHeaps[h].size > vis_heap)
-            vis_heap = d->mem_props.memoryHeaps[h].size;
-    }
-    uint64_t cap_heap = vis_heap ? vis_heap : dev_heap;
-    d->working_set = dev_heap ? dev_heap : vis_heap;
-    d->max_buf_size = m3.maxMemoryAllocationSize ? m3.maxMemoryAllocationSize : cap_heap;
-    if (cap_heap && d->max_buf_size > cap_heap) d->max_buf_size = cap_heap;
+    uint64_t vis_max = 0, vis_total = 0;
+    vk_vis_heap_limits(&d->mem_props, &vis_max, &vis_total);
+    d->working_set = vis_total;
+    d->max_buf_size = (m3.maxMemoryAllocationSize && m3.maxMemoryAllocationSize < vis_max) ? m3.maxMemoryAllocationSize : vis_max;
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = d->q_family, .queueCount = 1, .pQueuePriorities = &prio };
