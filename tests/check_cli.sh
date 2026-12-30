@@ -41,4 +41,18 @@ mkdir "$tmp/inkdir"
 check 1 err "is a directory with no tokenizer.json" ./blood_cpp tokenize "$tmp/inkdir" "$tmp/prefix.txt"
 printf '{}' >"$tmp/inkdir/tokenizer.json"
 check 1 err "$tmp/inkdir/tokenizer.json is not a tokenizer.json" ./blood_cpp tokenize "$tmp/inkdir" "$tmp/prefix.txt"
+# An error can quote the model file. A pipe or a file gets the exact text. A terminal gets escapes, also when only stderr is one.
+esc=$(printf '\033')
+printf 'GGUF\3\0\0\0\0\0\0\0\0\0\0\0\1\0\0\0\0\0\0\0\24\0\0\0\0\0\0\0general.architecture\10\0\0\0\5\0\0\0\0\0\0\0\033[31m%32s' >"$tmp/esc.gguf"
+for c in "./blood_cpp info" ./llama-blood-server; do
+  check 1 err "architecture ${esc}[31m, want" $c "$tmp/esc.gguf"
+  command -v script >/dev/null || { echo "skip $c on a terminal: no script command"; continue; }
+  run="$c '$tmp/esc.gguf' >'$tmp/out'"
+  if [ "$(uname)" = Darwin ]; then script -q "$tmp/tty" sh -c "$run"; else script -qc "$run" "$tmp/tty"; fi </dev/null >/dev/null
+  if grep -qF 'architecture \x1b[31m, want' "$tmp/tty" && ! grep -qF "$esc" "$tmp/tty"; then
+    echo "ok  $c on a terminal"
+  else
+    echo "BAD $c on a terminal: want the escape written out"; head -c 400 "$tmp/tty" | od -c; bad=1
+  fi
+done
 if [ "$bad" -eq 0 ]; then echo PASS; else echo FAIL; exit 1; fi

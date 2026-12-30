@@ -423,6 +423,7 @@ bash tests/check_cli.sh
 
 # Single-user greedy generation (text streams as it is generated)
 ./blood_cpp generate models/l32-3b-q4_0.gguf --file prompt.txt -n 64
+# On a terminal, control characters in model text and errors print as escapes such as \x1b. A pipe or a file gets the exact text.
 
 # Chat: the model's chat template, llama.cpp's default sampling, stops at the end of the turn
 ./blood_cpp generate models/l32-3b-q4_0.gguf --chat --system "Be brief." --prompt "Name three rivers." -n 200

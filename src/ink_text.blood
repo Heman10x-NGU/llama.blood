@@ -45,6 +45,7 @@ priv fn complete(g: Gpu, m: InkModel, tok: Tokenizer, prompts: [Vec<u32>], n: u3
         made.push(none)
     }
     let dec = Utf8Decoder.new()
+    let terminal = std.sys.Stdio.is_tty(1i32)
     while crew.busy() {
         let got = crew.round(mut gr)?
         for a in 0u64..na {
@@ -54,7 +55,7 @@ priv fn complete(g: Gpu, m: InkModel, tok: Tokenizer, prompts: [Vec<u32>], n: u3
                     break
                 }
                 made[a].push(o.pick)
-                if stream { write_text(dec.push(tok.token_bytes(o.pick)))? }
+                if stream { write_text(printable(dec.push(tok.token_bytes(o.pick)), terminal))? }
             }
         }
     }
@@ -159,9 +160,10 @@ pub fn ink_text(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
         let head = if many { "" } else { "\"prompt_ids\": ${json_ids(prompts[0])}, " }
         write_text("{$head\"shared\": ${r.shared}, \"restored\": ${r.restored}, \"tokens\": [$ts], \"fill_ms\": ${ms(r.fill_ns)}, \"decode_ms\": ${ms(r.decode_ns)}, \"steps\": ${r.steps}, \"guessed\": ${r.guessed}, \"kept\": ${r.kept}${r.nats}, \"vram_bytes\": ${r.vram}}\n")?
     } else if many {
+        let terminal = std.sys.Stdio.is_tty(1i32)
         for a in 0u64..r.tokens.len() {
             let dec = Utf8Decoder.new()
-            let text = dec.push(tok.decode(r.tokens[a]))
+            let text = printable(dec.push(tok.decode(r.tokens[a])), terminal)
             write_text("--- agent $a ---\n$text${dec.finish()}\n")?
         }
     }

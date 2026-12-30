@@ -185,7 +185,8 @@ pub fn main() -> u8 {
             serve(parse_flags(args)?)?
             0u8
         } catch {
-            bcpp.GpuError { message } => { std.sys.Stdio.eprintln("error: $message"); 1u8 },
+            // Messages can quote the model file.
+            bcpp.GpuError { message } => { std.sys.Stdio.eprintln(bcpp.printable("error: $message", std.sys.Stdio.is_tty(2i32))); 1u8 },
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("error: cannot serve: $kind $path"); 1u8 },
             e => { std.sys.Stdio.eprintln("error: $e"); 1u8 },
         }
