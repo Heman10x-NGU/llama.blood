@@ -20,7 +20,6 @@ function Invoke-Checked([string]$Program, [string[]]$Arguments) {
 }
 
 $git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
-$tar = (Get-Command tar.exe -CommandType Application | Select-Object -First 1).Source
 $compiler = if ($Blood) {
     if (Test-Path -LiteralPath $Blood -PathType Leaf) { (Resolve-Path -LiteralPath $Blood).Path }
     else { (Get-Command $Blood -CommandType Application | Select-Object -First 1).Source }
@@ -28,7 +27,7 @@ $compiler = if ($Blood) {
 $clang = (Get-Command clang.exe -CommandType Application | Select-Object -First 1).Source
 $clangDir = Split-Path -Parent $clang
 $lld = Join-Path $clangDir 'lld-link.exe'
-foreach ($program in @($git,$tar,$compiler,$clang,$lld)) {
+foreach ($program in @($git,$compiler,$clang,$lld)) {
     if (-not [IO.File]::Exists($program)) { throw 'A required preinstalled build executable is missing.' }
 }
 
@@ -111,12 +110,14 @@ try {
         $files[$fileName] = $fileHash
     }
     $work = Join-Path ([IO.Path]::GetTempPath()) ('llama blood CPU-' + [Guid]::NewGuid().ToString('N'))
-    $archive = Join-Path $work 'source.tar'
+    $archive = Join-Path $work 'source.zip'
     $stage = Join-Path $work 'source'
     $null = New-Item -ItemType Directory -Path $work
     $null = New-Item -ItemType Directory -Path $stage
-    Invoke-Checked $git (@('archive','--format=tar','-o',$archive,$head,'--') + $sourcePaths)
-    Invoke-Checked $tar @('-xf',$archive,'-C',$stage)
+    Invoke-Checked $git (@('archive','--format=zip','-o',$archive,$head,'--') + $sourcePaths)
+    if (-not [IO.File]::Exists($archive)) { throw 'Git did not create the source archive.' }
+    # .NET handles Unicode Windows temp paths; inbox tar.exe does not consistently do so.
+    [IO.Compression.ZipFile]::ExtractToDirectory($archive,$stage)
     $actualFiles = @(Get-ChildItem -LiteralPath $stage -File -Force -Recurse)
     if ($actualFiles.Count -ne $files.Count) { throw 'Archive membership differs from committed source.' }
     foreach ($fileName in $files.Keys) {
