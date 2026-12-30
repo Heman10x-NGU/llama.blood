@@ -59,9 +59,11 @@ test "a model directory routes to the Inkling 2 path, and must hold a tokenizer.
         std.sys.Fs.write_atomic(file, [])?
         assert !inkling_route(["generate", file.clone(), "-n", "1"], false)
         // A symlink to the directory counts too: models are linked, not moved.
-        let link = d.join("linked")?
-        std.sys.Fs.symlink(dir.clone(), link.clone())?
-        assert inkling_route(["generate", link, "-n", "1"], false)
+        if !std.os.windows() {
+            let link = d.join("linked")?
+            std.sys.Fs.symlink(dir.clone(), link.clone())?
+            assert inkling_route(["generate", link, "-n", "1"], false)
+        }
         // Commands without a model, and an explicitly given --inkling, as before.
         assert !inkling_route(["selfcheck"], false)
         assert inkling_route(["selfcheck"], true)
