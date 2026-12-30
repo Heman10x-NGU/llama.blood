@@ -35,6 +35,11 @@ priv fn Gg.u32s(mut g: Gg, key: str, v: u32) {
     g.kv.push_u32_le(v)
 }
 
+priv fn Gg.u64s(mut g: Gg, key: str, v: u64) {
+    g.key(key, 10)
+    put_u64(mut g.kv, v)
+}
+
 priv fn Gg.f32s(mut g: Gg, key: str, v: f32) {
     g.key(key, 6)
     g.kv.push_u32_le(v.to_bits())
@@ -235,6 +240,23 @@ test "sliding windows and mixtures of experts are refused" {
         g.u32s("llama.$key", v)
         assert load_error(g) == want
     }
+}
+
+test "a mixture of experts is refused however its header shows it" {
+    let want = "mixture-of-experts llama models are not supported"
+    // The layout of Mixtral files: one 3-D tensor holds a matrix of every expert.
+    let real = tiny_llama("short", false)
+    real.u32s("llama.expert_count", 8)
+    real.tensor("blk.0.ffn_gate_exps.weight", 1, [64u64, 128, 8])
+    // The next two also have every tensor of a dense model, so nothing else stops them.
+    let wide = tiny_llama("short", false)
+    wide.u64s("llama.expert_count", 8)
+    let router = tiny_llama("short", false)
+    router.tensor("blk.0.ffn_gate_inp.weight", 0, [64u64, 8])
+    let dense = tiny_llama("short", false)
+    dense.u32s("llama.expert_count", 0)
+    let got: Vec<str> = [load_error(real), load_error(wide), load_error(router), load_error(dense)]
+    assert got == [want.clone(), want.clone(), want, "none"]
 }
 
 /// The GPT-2 text of byte `b`.

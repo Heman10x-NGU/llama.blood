@@ -1,0 +1,19 @@
+/// The router of a softmax mixture of experts, as Mixtral and Qwen3 MoE use it: the CPU reference that a kernel
+/// can be checked against. No graph calls it yet, and `parse_meta` still refuses these models. Inkling 2 routes
+/// in another way, with a sigmoid and a bias per expert (`ik_route`).
+namespace bcpp
+
+/// The `top_k` experts one token goes to, best first: larger router logit, then smaller ID. `p` is the share of an
+/// expert in the output, a softmax over the chosen experts only. That equals the softmax over all of them,
+/// scaled so the chosen ones sum to 1. An expert far below the best keeps its place with a share of 0.
+pub fn moe_route(logits: [f32], top_k: u32) -> Vec<Cand> fails { GpuError } {
+    let n = logits.len()
+    let k = top_k.to_u64()
+    if k == 0 || k > n { fail GpuError { message: "cannot pick $k of $n experts" } }
+    for i in 0u64..n {
+        if !std.f32.is_finite(logits[i]) { fail GpuError { message: "the router logit of expert $i is not finite: ${logits[i]}" } }
+    }
+    let c = top(logits, k)
+    softmax(mut c, 1.0f32)
+    c
+}
