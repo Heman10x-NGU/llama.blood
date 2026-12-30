@@ -1,0 +1,90 @@
+/// Chat prompts of Inkling 2, as the chat_template.jinja of the model renders them. As in chat.blood, markers go in as token
+/// IDs and message text as plain text, so text that looks like a marker stays text.
+namespace bcpp
+
+/// The values that the template knows by name.
+pub fn ink_effort(name: str) -> str fails { GpuError } {
+    match name {
+        "none" => "0",
+        "minimal" => "0.1",
+        "low" => "0.2",
+        "medium" => "0.7",
+        "high" | "" => "0.9",
+        "xhigh" | "max" => "0.99",
+        _ => fail GpuError { message: "unknown effort $name, use none, minimal, low, medium, high, xhigh, or max" }
+    }
+}
+
+priv fn ChatBuf.effort(mut b: ChatBuf, tok: Tokenizer, effort: str) fails { GpuError } {
+    b.part(tok, "<|message_system|>", "", "<|content_text|>", "Thinking effort level: $effort")?
+}
+
+/// ROLE name CONTENT text END.
+priv fn ChatBuf.part(mut b: ChatBuf, tok: Tokenizer, role: str, name: str, content: str, text: str) fails { GpuError } {
+    b.mark(tok, role)?
+    b.text(name)
+    b.mark(tok, content)?
+    b.text(text)
+    b.mark(tok, "<|end_message|>")?
+}
+
+/// Prompt tokens for `msgs`. The model starts its own message, so the prompt ends after the last one. `tools` is the JSON
+/// list of tools with sorted keys and no spaces, or empty. The arguments of calls also have sorted keys and no spaces.
+pub fn ink_chat_encode(tok: Tokenizer, msgs: [ChatMsg], tools: str, effort: str) -> Vec<u32> fails { GpuError } {
+    let last = ChatLast {}
+    ink_chat_encode_after(tok, mut last, msgs, tools, effort)?
+}
+
+/// The same, for one prompt after another.
+pub fn ink_chat_encode_after(tok: Tokenizer, mut last: ChatLast, msgs: [ChatMsg], tools: str, effort: str) -> Vec<u32> fails { GpuError } {
+    let level = ink_effort(effort)?
+    let b = ChatBuf { ids: [], plain: "", last: std.mem.replace(mut last, ChatLast {}) }
+    if tools != "" { b.part(tok, "<|message_system|>", "tool_declare", "<|content_xml|>", tools)? }
+    // The effort goes before the first message that is not a system message.
+    let said = false
+    for m in msgs {
+        if !said && m.role != ChatRole.System {
+            b.effort(tok, level)?
+            said = true
+        }
+        let role = match m.role {
+            .System => "<|message_system|>",
+            .User => "<|message_user|>",
+            .Assistant => "<|message_model|>",
+            .Tool => "<|message_tool|>",
+        }
+        let name = if m.role == ChatRole.Tool || m.role == ChatRole.Assistant { m.name.clone() } else { "" }
+        let model = m.role == ChatRole.Assistant
+        if model && m.thinking != "" { b.part(tok, role, name, "<|content_thinking|>", m.thinking)? }
+        if m.text != "" || !(model && (m.thinking != "" || !m.calls.is_empty())) { b.part(tok, role, name, "<|content_text|>", m.text)? }
+        for c in m.calls { b.part(tok, role, c.name, "<|content_invoke_tool_json|>", "{\"name\":${json_quote(c.name)},\"args\":${c.args}}")? }
+        if model { b.mark(tok, "<|content_model_end_sampling|>")? }
+    }
+    if !said { b.effort(tok, level)? }
+    b.flush(tok)
+    last = b.last
+    b.ids
+}
+
+/// A chat as `tokenize --chats` reads it.
+@derive(std.Json)
+pub struct InkChatFile { pub messages: Vec<InkMsgFile>, pub tools: str, pub effort: str }
+@derive(std.Json)
+pub struct InkMsgFile { pub role: str, pub content: str, pub thinking: str, pub name: str, pub calls: Vec<InkCallFile> }
+@derive(std.Json)
+pub struct InkCallFile { pub name: str, pub args: str }
+
+pub fn InkChatFile.msgs(c: InkChatFile) -> Vec<ChatMsg> fails { GpuError } {
+    let out: Vec<ChatMsg> = []
+    for m in c.messages {
+        let role: ChatRole = match m.role {
+            "system" => ChatRole.System
+            "user" => ChatRole.User
+            "assistant" => ChatRole.Assistant
+            "tool" => ChatRole.Tool
+            _ => fail GpuError { message: "unknown message role ${m.role}" }
+        }
+        out.push(ChatMsg { role, text: m.content.clone(), thinking: m.thinking.clone(), name: m.name.clone(), calls: [ChatCall { name: x.name.clone(), args: x.args.clone() } for x in m.calls] })
+    }
+    out
+}

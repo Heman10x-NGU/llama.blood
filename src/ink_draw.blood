@@ -1,0 +1,92 @@
+/// How an agent of Inkling 2 Mini draws tokens. Without filters the GPU draws: the best token of logit / temperature + noise, where
+/// the noise depends only on the seed, the position, and the token (`gumbel` in kernels/cuda/inkling/ink.cuh). With filters the GPU
+/// gives the best 64 tokens of a row and a sum over all, and this file drops tokens in the order of sampler.blood (top-k, top-p,
+/// min-p) and draws from the rest with the same kind of noise. A row whose 64 tokens do not settle that is read as a whole.
+namespace bcpp
+
+/// `temperature` 0 takes the best token. `top_k` 0, `top_p` 1, and `min_p` 0 keep all tokens.
+@derive(Copy)
+pub struct InkDraw { pub temperature: f32, pub top_k: u32, pub top_p: f32, pub min_p: f32, pub seed: u64 }
+
+pub fn InkDraw.greedy() -> InkDraw { InkDraw { temperature: 0.0f32, top_k: 0, top_p: 1.0f32, min_p: 0.0f32, seed: 0 } }
+
+/// What the model's generation_config.json asks for: temperature 1, and all tokens.
+pub fn ink_sampling() -> SampleParams {
+    SampleParams { temperature: 1.0f32, top_k: 0, top_p: 1.0f32, min_p: 0.0f32, repeat_penalty: 1.0f32, repeat_last_n: 64, seed: 0 }
+}
+
+/// How `p` draws. Inkling has no repeat penalty.
+pub fn InkDraw.of(p: SampleParams) -> InkDraw fails { GpuError } {
+    if p.repeat_penalty != 1.0f32 { fail GpuError { message: "Inkling 2 has no repeat penalty" } }
+    InkDraw { temperature: p.temperature, top_k: p.top_k, top_p: p.top_p, min_p: p.min_p, seed: p.seed }
+}
+
+/// Whether some tokens may never be drawn.
+pub fn InkDraw.filters(d: InkDraw) -> bool { d.temperature > 0.0f32 && (d.top_k > 0 || d.top_p < 1.0f32 || d.min_p > 0.0f32) }
+
+/// What the noise of an agent depends on, besides the position and the token.
+pub fn InkDraw.key(d: InkDraw) -> u64 { ink_mix(d.seed.wrapping_add(0x9E3779B97F4A7C15)) }
+
+/// The logit that `InkOut.sum` measures from.
+priv const SUM_FROM: f64 = 30.0
+
+/// How many of `best` can be drawn, or none when tokens after those could be too. `best` has the most likely tokens in order, all of
+/// them when `whole`, and `sum` is that of exp(logit - 30) over all tokens.
+pub fn ink_keep(best: [Cand], sum: f64, d: InkDraw, whole: bool) -> Option<u64> {
+    let keep = best.len()
+    let settled = whole
+    let total = sum
+    if d.top_k > 0 {
+        if d.top_k.to_u64() > keep && !whole { return .None }
+        keep = std.num.min(keep, d.top_k.to_u64())
+        settled = true
+        total = 0.0
+        for i in 0u64..keep { total += std.f64.exp(best[i].logit.to_f64() - SUM_FROM) }
+    }
+    if d.top_p < 1.0f32 {
+        let so_far = 0.0f64
+        for i in 0u64..keep {
+            so_far += std.f64.exp(best[i].logit.to_f64() - SUM_FROM)
+            if so_far >= d.top_p.to_f64() * total {
+                keep = i + 1
+                settled = true
+                break
+            }
+        }
+    }
+    if d.min_p > 0.0f32 {
+        let floor = best[0].logit + std.f32.ln(d.min_p)
+        for i in 1u64..keep {
+            if best[i].logit < floor {
+                keep = i
+                settled = true
+                break
+            }
+        }
+    }
+    if settled { .Some(keep) } else { .None }
+}
+
+/// The noise of token `id` after position `pos`: a Gumbel variable from a uniform one with 52 random bits.
+priv fn noise(key: u64, pos: u64, id: u32) -> f64 {
+    let n = ink_mix(key ^ ((pos << 18) | id.to_u64())) >> 12
+    let u = (n.to_f64() + 0.5) / 4503599627370496.0
+    -std.f64.ln(-std.f64.ln(u))
+}
+
+/// What a token with this logit has in the race after position `pos`. The agent draws the token with the most.
+pub fn InkDraw.score(d: InkDraw, logit: f32, pos: u64, id: u32) -> f64 { logit.to_f64() / d.temperature.to_f64() + noise(d.key(), pos, id) }
+
+/// The index of the token of `from` that `d` draws after position `pos`.
+pub fn ink_draw(from: [Cand], d: InkDraw, pos: u64) -> u64 {
+    let best: u64 = 0
+    let most = -std.f64.INFINITY
+    for i in 0u64..from.len() {
+        let x = d.score(from[i].logit, pos, from[i].id)
+        if x > most || (x == most && from[i].id < from[best].id) {
+            most = x
+            best = i
+        }
+    }
+    best
+}

@@ -1,7 +1,7 @@
 /// `llama-blood-server MODEL`: OpenAI and Anthropic chat APIs on 127.0.0.1.
 namespace llama_blood_server
 
-priv const USAGE: str = "usage: llama-blood-server MODEL [--port N] [--ctx N] [--tail N] [--agents N] [--chat-template NAME] [--no-think] [--allow-origin URL]... [--kv-cache-dir DIR] [--kv-cache-size GB]\n  --port 8080     port on 127.0.0.1, 0 picks a free one\n  --ctx 8192      most tokens in a prompt\n  --tail 1024     private tokens per request: the reply plus up to 256 tokens after the shared prefix\n  --agents 16     requests that run at once, 1 to 16\n  --no-think      Qwen3 answers without thinking first\n  --allow-origin  let web pages of this origin use the server\n  --kv-cache-dir  keep the K and V of prompts in DIR, made mode 0700, to read them back after a restart\n  --kv-cache-size 20  most GB (10^9 bytes) of files in DIR; the oldest go first\n  -h, --help      print this text\n  -V, --version   print the version"
+priv const USAGE: str = "usage: llama-blood-server MODEL [--port N] [--ctx N] [--tail N] [--agents N] [--prefix-slots N] [--chat-template NAME] [--no-think] [--allow-origin URL]... [--kv-cache-dir DIR] [--kv-cache-size GB]\n  --port 8080     port on 127.0.0.1, 0 picks a free one\n  --ctx 8192      most tokens in a prompt, 65536 for Inkling 2\n  --tail 1024     private tokens per request: the reply plus up to 256 tokens after the shared prefix. 8192 for Inkling 2, where\n                  half of them can come after the shared prefix\n  --agents 16     requests that run at once, 1 to 16, or up to 64 for Inkling 2\n  --prefix-slots 1  shared prompts to keep in GPU memory, each with room for --ctx tokens. GGUF models only\n  --no-think      Qwen3 answers without thinking first. Inkling 2 gets effort 0, but may still think\n  --allow-origin  let web pages of this origin use the server\n  --kv-cache-dir  keep the K and V of prompts in DIR, made mode 0700, to read them back after a restart\n  --kv-cache-size 20  most GB (10^9 bytes) of files in DIR; the oldest go first\n\nMODEL is a GGUF file or the directory of Inkling 2 Mini, which also takes:\n  --spec dflash2  guess tokens with the drafter in MODEL-DFlash2, or in the directory after --drafter\n  --ze-mode ze    ze keeps every token the same as without guesses, mze accepts more guesses and may change tokens,\n                  and sb:NATS gives guesses a head start of 0 to 2 nats (0.35 without :NATS)\n\n  -h, --help      print this text\n  -V, --version   print the version"
 /// Largest request body.
 priv const MAX_BODY: u64 = 16_777_216
 
@@ -11,11 +11,15 @@ priv struct Flags {
     ctx: u32
     tail: u32
     agents: u32
+    prefixes: u32
     template: str
     no_think: bool
     origins: Vec<str>
     kv_dir: str
     kv_gb: u32
+    spec: str
+    drafter: str
+    ze_mode: str
 }
 
 priv fn number(flag: str, v: str, lo: u32, hi: u32) -> u32 fails { bcpp.GpuError } {
@@ -26,7 +30,8 @@ priv fn number(flag: str, v: str, lo: u32, hi: u32) -> u32 fails { bcpp.GpuError
 
 priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
     if args.len() == 0 || args[0].starts_with("-") { fail bcpp.GpuError { message: USAGE } }
-    let f = Flags { model: args[0].clone(), port: 8080, ctx: 8192, tail: 1024, agents: 16, template: "", no_think: false, origins: [], kv_dir: "", kv_gb: 20 }
+    let path = args[0].clone()
+    let f = Flags { model: if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path }, port: 8080, ctx: 0, tail: 0, agents: 16, prefixes: 1, template: "", no_think: false, origins: [], kv_dir: "", kv_gb: 20, spec: "", drafter: "", ze_mode: "" }
     let i: u64 = 1
     while i < args.len() {
         let a = args[i].clone()
@@ -42,11 +47,15 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
             "--port" => f.port = number(a, v, 0, 65535)?.to_u16()
             "--ctx" => f.ctx = number(a, v, 16, 1_048_576)?
             "--tail" => f.tail = number(a, v, 64, 1_048_576)?
-            "--agents" => f.agents = number(a, v, 1, 16)?
+            "--agents" => f.agents = number(a, v, 1, bcpp.INK_CREW.to_u32())?
+            "--prefix-slots" => f.prefixes = number(a, v, 1, 1_000_000)?
             "--chat-template" => f.template = v
             "--allow-origin" => f.origins.push(v)
             "--kv-cache-dir" => f.kv_dir = v
             "--kv-cache-size" => f.kv_gb = number(a, v, 1, 1_000_000)?
+            "--spec" => f.spec = v
+            "--drafter" => f.drafter = v
+            "--ze-mode" => f.ze_mode = v
             _ => fail bcpp.GpuError { message: USAGE }
         }
     }
@@ -55,10 +64,7 @@ priv fn parse_flags(args: [str]) -> Flags fails { bcpp.GpuError } {
 
 /// The file name without `.gguf`.
 priv fn model_name(path: str) -> str {
-    let a = std.text.rfind(path, "/") ?? std.u64.MAX
-    let b = std.text.rfind(path, "\\") ?? std.u64.MAX
-    let sep = if a == std.u64.MAX { b } else if b == std.u64.MAX { a } else if a > b { a } else { b }
-    let name: str = if sep == std.u64.MAX { path.clone() } else { path[sep + 1..path.len()].clone() }
+    let name = std.path.file_name_in(std.path.host_flavor(), path) catch { std.NotFound {} => path.clone() }
     if name.ends_with(".gguf") { name[0..name.len() - 5].clone() } else { name }
 }
 
@@ -82,6 +88,9 @@ priv fn open_kv(g: bcpp.Gpu, m: bcpp.Model, dir: str, limit: u64, reserve: u64) 
 }
 
 pub fn Engine.open(path: str, ctx: u32, tail: u32, agents: u32, template: str, no_think: bool, kv_dir: str, kv_limit: u64, kv_reserve: u64) -> Engine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    if std.os.target() is .Windows && !kv_dir.is_empty() {
+        fail bcpp.GpuError { message: "--kv-cache-dir is unavailable on Windows until private cache permissions are supported" }
+    }
     let g = bcpp.Gpu.open()?
     let m = bcpp.Model.open(g, path)?
     let tok = bcpp.Tokenizer.from_head(m.head)?
@@ -96,17 +105,54 @@ pub fn Engine.open(path: str, ctx: u32, tail: u32, agents: u32, template: str, n
     let kv = if kv_dir.is_empty() { KvStore.off() } else { open_kv(g, m, kv_dir, kv_limit, kv_reserve)? }
     if kv.on() && gr.kv_bytes(KV_BLOCK) != kv.shape.payload() { fail bcpp.GpuError { message: "kv cache: block size does not match the graph" } }
     Engine {
-        host: Host { tok: move tok, style: style, model: model_name(path), no_think: no_think, ctx: most, widest: widest },
-        gens: [], shared: [], gr: move gr, slots: Vec.filled(agents.to_u64(), 0u64), tail: tail, trained: trained, steps: 1, boot: std.perf.now_ns(),
+        host: Host { tok: move tok, style: style, model: model_name(path), sp: bcpp.llama_defaults(), no_think: no_think, ctx: most, widest: widest },
+        gens: [], shared: [], gr: [move gr], parked: [], ink: [], slots: Vec.filled(agents.to_u64(), 0u64), tail: tail, trained: trained, steps: 1, boot: std.perf.now_ns(),
         kv: move kv, kv_keys: [], kv_saved: 0, kv_probed: false,
     }
 }
+
+/// Adds `n` prefix slots, or fails when the GPU has no room for them.
+pub fn Engine.add_prefixes(mut en: Engine, n: u32) needs { bcpp.GpuSys } fails { bcpp.GpuError } {
+    en.gr[0].add_prefixes(n) catch { bcpp.GpuError { message } => {
+        let mb = en.gr[0].kv_bytes(en.host.ctx) / 1_000_000
+        fail bcpp.GpuError { message: "--prefix-slots ${n + 1} does not fit in GPU memory: each slot after the first takes $mb MB at --ctx ${en.host.ctx} ($message)" }
+    } }
+    for _i in 0u32..n { en.parked.push(Parked { toks: [], used: 0 }) }
+}
+
+/// The same for the directory of Inkling 2 Mini.
+priv fn Engine.open_ink(f: Flags, reserve: u64) -> Engine needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    let (spec, drafter) = bcpp.ink_spec_flags(f.model, f.spec, f.drafter, f.ze_mode)?
+    let ctx = std.num.min(if f.ctx == 0 { 65_536 } else { f.ctx }, bcpp.INK_POSITIONS.to_u32())
+    let tail = if f.tail == 0 { 8192 } else { f.tail }
+    let tok = bcpp.Tokenizer.from_json("${f.model}/tokenizer.json")?
+    let marks = ink_marks(tok)?
+    let widest: u64 = 1
+    for t in tok.vocab { widest = std.num.max(widest, t.len()) }
+    let g = bcpp.Gpu.open()?
+    let m = bcpp.InkModel.open(g, f.model, drafter, false)?
+    let snaps = bcpp.InkSnaps.open(m, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve)?
+    let gr = bcpp.InkGraph.open(m, ctx.to_u64(), f.agents.to_u64(), tail.to_u64() + bcpp.INK_BLOCK)?
+    std.sys.Stdio.eprintln("${g.info(2) / 1_000_000} MB of GPU memory, ${snaps.count()} files in the kv cache")
+    Engine {
+        host: Host { tok: move tok, style: bcpp.ChatStyle.Inkling, model: model_name(f.model), sp: bcpp.ink_sampling(), no_think: f.no_think, ctx: ctx, widest: widest },
+        gens: [], shared: [], gr: [], parked: [], ink: [InkRun.new(move gr, move snaps, marks, spec)], slots: Vec.filled(f.agents.to_u64(), 0u64), tail: tail, trained: bcpp.INK_POSITIONS.to_u32(),
+        steps: 1, boot: std.perf.now_ns(), kv: KvStore.off(), kv_keys: [], kv_saved: 0, kv_probed: false,
+    }
+}
+
+/// Whether `path` is a directory, which only Inkling 2 is.
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false } }
 
 priv fn serve(f: Flags) needs { bcpp.GpuSys, std.sys.Host } fails { bcpp.GpuError, std.sys.IoError, http.RouteConflict } {
     // Free disk space a save leaves, in GB. Only tests change it.
     let reserve_gb = std.num.parse_u64(std.sys.Env.var("LLAMA_BLOOD_KV_RESERVE_GB") ?? "10") ?? 10
     let reserve = if reserve_gb > 1_000_000_000 { std.u64.MAX } else { reserve_gb * 1_000_000_000 }
-    let en = Engine.open(f.model, f.ctx, f.tail, f.agents, f.template, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve)?
+    let ink = is_dir(f.model)
+    if !ink && f.spec != "" { fail bcpp.GpuError { message: "--spec needs the directory of Inkling 2 Mini" } }
+    if ink && f.prefixes > 1 { fail bcpp.GpuError { message: "--prefix-slots needs a GGUF model" } }
+    let en = if ink { Engine.open_ink(f, reserve)? } else { Engine.open(f.model, if f.ctx == 0 { 8192 } else { f.ctx }, if f.tail == 0 { 1024 } else { f.tail }, f.agents, f.template, f.no_think, f.kv_dir, f.kv_gb.to_u64() * 1_000_000_000, reserve)? }
+    if f.prefixes > 1 { en.add_prefixes(f.prefixes - 1)? }
     let about = "${en.host.model}, context ${en.host.ctx}, ${f.agents} requests at once"
     let state = std.sync.Shared.new_mutex<Engine>(move en)
     defer std.sync.Shared.release_mutex<Engine>(move state)

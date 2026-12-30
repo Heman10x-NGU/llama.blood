@@ -1,12 +1,36 @@
 namespace llama_blood_server
 
 priv const M1: str = "models/l32-1b-q4_0.gguf"
+/// tokenizer.json of Inkling 2 Mini.
+priv const INK: str = "models/Inkling-2-Mini/tokenizer.json"
+
+test "model ids omit the directory on Windows and Unix" {
+    if std.os.target() is .Windows {
+        assert model_name("C:\\models\\tiny.gguf") == "tiny"
+        assert model_name("C:/models\\tiny.gguf") == "tiny"
+    }
+    assert model_name("/models/tiny.gguf") == "tiny"
+    assert model_name("tiny") == "tiny"
+}
+
+test "Windows refuses persistent prompt storage before opening a model" {
+    if std.os.target() is .Windows {
+        provide { bcpp.GpuSys, std.sys.Host } {
+            let msg = try {
+                let _en = Engine.open("missing.gguf", 512, 64, 1, "", false, "cache", 1_000_000_000, 0)?
+                "accepted"
+            } catch { bcpp.GpuError { message } => message }
+            assert msg.starts_with("--kv-cache-dir is unavailable")
+        }
+    }
+}
 
 priv fn seen(evs: [Ev]) -> str {
     let out: str = ""
     for e in evs {
         match e {
             .Text(s) => out.push(s)
+            .Think(s) => out.push("($s)")
             .Call { name, args } => out.push("[$name $args]")
         }
     }
@@ -114,6 +138,99 @@ test "a group takes only requests whose private part is short" {
     assert !can_join(near, a.view_of()[0..99], 10)
 }
 
+priv fn of(x: u32) -> Vec<u32> { Vec.filled(100, x) }
+
+test "a prompt goes to the slot it matches, or else to the least recently used one" {
+    let parked = [Parked { toks: of(1), used: 7 }, Parked { toks: of(2), used: 5 }]
+    // Hits: the active slot stays, and a parked one is swapped in.
+    assert pick_prefix(of(3), parked, of(3)) is .None
+    assert pick_prefix(of(3), parked, of(1)) is .Some(0)
+    // A miss replaces the oldest, and one shared header does not make it a hit.
+    assert pick_prefix(of(3), parked, of(4)) is .Some(1)
+    let far = of(1)
+    for i in 10u64..100 { far[i] = 9 }
+    assert pick_prefix(of(3), parked, far) is .Some(1)
+    // Empty slots go first, and one slot is always the active one.
+    assert pick_prefix([], parked, of(4)) is .None
+    assert pick_prefix(of(3), [Parked { toks: of(1), used: 7 }, Parked { toks: [], used: 0 }], of(4)) is .Some(1)
+    assert pick_prefix(of(3), [], of(4)) is .None
+}
+
+priv fn slot(toks: [u32]) -> Parked { Parked { toks: toks.to_vec(), used: if toks.is_empty() { 0 } else { 7 } } }
+
+test "an empty slot is used before a match that would lose a long tail" {
+    // Two agents with the same tool list: 1,300 of 2,000 tokens are shared.
+    let a: Vec<u32> = Vec.filled(2000, 1)
+    let b = a.clone()
+    for i in 1300u64..2000 { b[i] = 2 }
+    assert pick_prefix(a, [slot(of(3)), slot([])], b) is .Some(1)
+    assert pick_prefix(of(3), [slot(a), slot([])], b) is .Some(1)
+    assert pick_prefix([], [slot(a)], b) is .None
+    // Without an empty slot the longest match is reused.
+    assert pick_prefix(a, [slot(of(3))], b) is .None
+    assert pick_prefix(of(3), [slot(a)], b) is .Some(0)
+    // Losing up to REST_MAX tokens is still a match.
+    assert pick_prefix(a, [slot([])], a.view_of()[0..2000 - REST_MAX]) is .None
+    assert pick_prefix(a, [slot([])], a.view_of()[0..1999 - REST_MAX]) is .Some(0)
+}
+
+/// Queues a greedy request with 700 prompt tokens that depend on `seed`.
+priv fn queue(mut en: Engine, id: u64, seed: u32) fails { Refused } {
+    let prompt: Vec<u32> = [1000 + ((i + seed) * 7919) % 20000 for i in 0u32..700]
+    // The same reply id in every engine.
+    en.boot = 0
+    en.add(id, Api.OpenAi, Ask { prompt: prompt, max_tokens: 8, sp: bcpp.SampleParams.greedy(), stops: [], stream: false, usage: false, tools: ToolStyle.Off, names: [], ignore_eos: false, think: false }, 0)?
+}
+
+/// Pulls request `id` to its end. Returns its reply and how many steps the engine took.
+priv fn finish(mut en: Engine, id: u64) -> (str, u64) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let from = en.steps
+    while en.find(id) is .Some(_) { let _step = en.pull(id, mut out) }
+    (out.to_str()?, en.steps - from)
+}
+
+test "prefix slots keep the last prompts and change no reply" {
+    provide { bcpp.GpuSys, std.sys.Host } {
+        let one = Engine.open(M1, 1024, 64, 2, "", false, "", 0, 0)?
+        let two = Engine.open(M1, 1024, 64, 2, "", false, "", 0, 0)?
+        two.add_prefixes(1)?
+        // Prompts 0 and 1 in turn. Then 2 replaces 1, and 1 replaces 2.
+        let hits: Vec<bool> = []
+        for seed in [0u32, 1, 0, 1, 0, 2, 0, 1] {
+            queue(mut one, 1, seed)?
+            queue(mut two, 1, seed)?
+            let (a, x) = finish(mut one, 1)?
+            let (b, y) = finish(mut two, 1)?
+            assert a == b
+            // A hit skips the two steps that read the prompt.
+            assert y == x || y + 2 == x
+            hits.push(y < x)
+        }
+        assert hits == [false, false, true, true, true, false, true, false]
+        let big = try { two.add_prefixes(1_000_000)?; "none" } catch { bcpp.GpuError { message } => message }
+        assert big.contains("does not fit in GPU memory")
+    }
+}
+
+test "a running group keeps its slot while another prompt waits" {
+    provide { bcpp.GpuSys, std.sys.Host } {
+        let en = Engine.open(M1, 1024, 64, 2, "", false, "", 0, 0)?
+        en.add_prefixes(1)?
+        queue(mut en, 1, 0)?
+        let out = std.bytes.Bytes.new()
+        while en.count(Phase.Running) == 0 { let _step = en.pull(1, mut out) }
+        let first = en.shared.clone()
+        queue(mut en, 2, 1)?
+        while en.count(Phase.Running) > 0 {
+            assert en.shared == first && en.gens[1].phase == Phase.Waiting
+            let _step = en.pull(1, mut out)
+        }
+        let _reply = finish(mut en, 2)?
+        assert en.shared != first && en.parked[0].toks == first
+    }
+}
+
 priv fn verdict(host: Option<str>, origin: Option<str>, post: bool, ct: Option<str>) -> u16 {
     let a = Access { port: 8080, origins: ["https://ok.test"] }
     match refuse(a, host, origin, post, ct) {
@@ -138,39 +255,39 @@ test "Host, Origin, and Content-Type are checked" {
 }
 
 priv fn host_1b() -> Host needs { std.sys.Fs } fails { bcpp.GpuError } {
-    Host { tok: bcpp.Tokenizer.from_file(M1)?, style: bcpp.ChatStyle.Llama3, model: "m", no_think: false, ctx: 512, widest: 128 }
+    Host { tok: bcpp.Tokenizer.from_file(M1)?, style: bcpp.ChatStyle.Llama3, model: "m", sp: bcpp.llama_defaults(), no_think: false, ctx: 512, widest: 128 }
 }
 
 /// The refusal message for a body, or "ok".
-priv fn openai_says(h: Host, body: str) -> str {
-    try { let _a = openai_ask(h, parse_body(std.bytes.of_str(body))?, 1)?; "ok" } catch { Refused { message, .. } => message }
+priv fn openai_says(mut h: Host, body: str) -> str {
+    try { let _a = openai_ask(mut h, parse_body(std.bytes.of_str(body))?, 1)?; "ok" } catch { Refused { message, .. } => message }
 }
 
-priv fn anthropic_says(h: Host, body: str) -> str {
-    try { let _a = anthropic_ask(h, parse_body(std.bytes.of_str(body))?, 1, false)?; "ok" } catch { Refused { message, .. } => message }
+priv fn anthropic_says(mut h: Host, body: str) -> str {
+    try { let _a = anthropic_ask(mut h, parse_body(std.bytes.of_str(body))?, 1, false)?; "ok" } catch { Refused { message, .. } => message }
 }
 
 test "bad request bodies are refused with a reason" {
     provide { std.sys.Host } {
         let h = host_1b()?
         let user = "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]"
-        assert openai_says(h, "{$user}") == "ok"
-        assert openai_says(h, "{$user,\"temperature\":null,\"stop\":[\"a\",\"b\"],\"seed\":-1,\"unknown\":{}}") == "ok"
-        assert openai_says(h, "{") == "the body is not valid JSON"
-        assert openai_says(h, "[]") == "the body must be a JSON object"
-        assert openai_says(h, "{}") == "messages is missing"
-        assert openai_says(h, "{\"messages\":[]}") == "messages must not be empty"
-        assert openai_says(h, "{\"messages\":[3]}") == "role is missing"
+        assert openai_says(mut h, "{$user}") == "ok"
+        assert openai_says(mut h, "{$user,\"temperature\":null,\"stop\":[\"a\",\"b\"],\"seed\":-1,\"unknown\":{}}") == "ok"
+        assert openai_says(mut h, "{") == "the body is not valid JSON"
+        assert openai_says(mut h, "[]") == "the body must be a JSON object"
+        assert openai_says(mut h, "{}") == "messages is missing"
+        assert openai_says(mut h, "{\"messages\":[]}") == "messages must not be empty"
+        assert openai_says(mut h, "{\"messages\":[3]}") == "role is missing"
         for extra in ["\"max_tokens\":0", "\"max_tokens\":-1", "\"max_tokens\":1.5", "\"max_tokens\":99999999999999999999", "\"temperature\":-1", "\"temperature\":1e999", "\"temperature\":\"x\"", "\"top_p\":2", "\"top_k\":-1", "\"stop\":[1]", "\"stop\":{}", "\"n\":2", "\"stream\":1", "\"tools\":3", "\"tools\":[{}]"] {
-            assert openai_says(h, "{$user,$extra}") != "ok"
+            assert openai_says(mut h, "{$user,$extra}") != "ok"
         }
-        assert openai_says(h, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{}}]}]}").contains("image_url is not supported")
-        assert anthropic_says(h, "{\"max_tokens\":5,$user}") == "ok"
-        assert anthropic_says(h, "{$user}") == "max_tokens is missing"
-        assert anthropic_says(h, "{\"max_tokens\":5,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\"}]}]}").contains("image is not supported")
+        assert openai_says(mut h, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{}}]}]}").contains("image_url is not supported")
+        assert anthropic_says(mut h, "{\"max_tokens\":5,$user}") == "ok"
+        assert anthropic_says(mut h, "{$user}") == "max_tokens is missing"
+        assert anthropic_says(mut h, "{\"max_tokens\":5,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\"}]}]}").contains("image is not supported")
         let long: str = ""
         for _i in 0u64..600 { long.push(" word") }
-        let msg = openai_says(h, "{\"messages\":[{\"role\":\"user\",\"content\":\"$long\"}]}")
+        let msg = openai_says(mut h, "{\"messages\":[{\"role\":\"user\",\"content\":\"$long\"}]}")
         assert msg.contains("tokens, more than the context size of 512")
     }
 }
@@ -178,8 +295,8 @@ test "bad request bodies are refused with a reason" {
 test "both APIs build the same prompt for the same conversation" {
     provide { std.sys.Host } {
         let h = host_1b()?
-        let o = openai_ask(h, parse_body(std.bytes.of_str("{\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Weather?\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"1\",\"type\":\"function\",\"function\":{\"name\":\"w\",\"arguments\":\"{\\\"c\\\":\\\"Rome\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"1\",\"content\":\"sunny\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"w\",\"description\":\"d\",\"parameters\":{\"type\":\"object\"}}}]}"))?, 1)?
-        let a = anthropic_ask(h, parse_body(std.bytes.of_str("{\"max_tokens\":9,\"system\":[{\"type\":\"text\",\"text\":\"Be brief.\"}],\"messages\":[{\"role\":\"user\",\"content\":\"Weather?\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"1\",\"name\":\"w\",\"input\":{\"c\":\"Rome\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\",\"content\":\"sunny\"}]}],\"tools\":[{\"name\":\"w\",\"description\":\"d\",\"input_schema\":{\"type\":\"object\"}}]}"))?, 1, false)?
+        let o = openai_ask(mut h, parse_body(std.bytes.of_str("{\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Weather?\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"1\",\"type\":\"function\",\"function\":{\"name\":\"w\",\"arguments\":\"{\\\"c\\\":\\\"Rome\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"1\",\"content\":\"sunny\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"w\",\"description\":\"d\",\"parameters\":{\"type\":\"object\"}}}]}"))?, 1)?
+        let a = anthropic_ask(mut h, parse_body(std.bytes.of_str("{\"max_tokens\":9,\"system\":[{\"type\":\"text\",\"text\":\"Be brief.\"}],\"messages\":[{\"role\":\"user\",\"content\":\"Weather?\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"1\",\"name\":\"w\",\"input\":{\"c\":\"Rome\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\",\"content\":\"sunny\"}]}],\"tools\":[{\"name\":\"w\",\"description\":\"d\",\"input_schema\":{\"type\":\"object\"}}]}"))?, 1, false)?
         assert o.prompt == a.prompt
         assert o.tools == ToolStyle.Bare && o.names == ["w"]
     }
@@ -253,4 +370,94 @@ test "context_room caps replies at trained context and rejects full prompts" {
     assert full.starts_with("400:") && full.contains("40960")
     let over = try { let _n = context_room(40961, 1024, 40960)?; "none" } catch { Refused { status, message } => "$status:$message" }
     assert over.starts_with("400:")
+}
+
+test "both APIs build the prompts of Inkling 2 as its template does" {
+    provide { std.sys.Host } {
+        let h = Host { tok: bcpp.Tokenizer.from_json(INK)?, style: bcpp.ChatStyle.Inkling, model: "m", sp: bcpp.ink_sampling(), no_think: false, ctx: 4096, widest: 128 }
+        // The prompt was rendered from the template of the model with Jinja.
+        let all = parse_body(std.sys.Fs.read("tests/ink_chat.json")?)?
+        let want = text_at(all, ["prompt"])
+        let o = openai_ask(mut h, field(all, "openai") ?? std.json.Value.Null, 1)?
+        assert std.text.from_utf8(h.tok.decode(o.prompt))? == want
+        let a = anthropic_ask(mut h, field(all, "anthropic") ?? std.json.Value.Null, 1, false)?
+        assert a.prompt == o.prompt && a.think && o.tools == ToolStyle.Off
+        assert o.sp.temperature == 1.0f32 && !bcpp.InkDraw.of(o.sp)?.filters()
+        // Without `thinking` the Anthropic API answers at once. The OpenAI API follows the server.
+        let user = "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]"
+        let quiet = anthropic_ask(mut h, parse_body(std.bytes.of_str("{\"max_tokens\":5,$user}"))?, 1, false)?
+        assert (std.text.from_utf8(h.tok.decode(quiet.prompt))?).contains("level: 0<") && !quiet.think
+        let plain = openai_ask(mut h, parse_body(std.bytes.of_str("{$user}"))?, 1)?
+        assert (std.text.from_utf8(h.tok.decode(plain.prompt))?).contains("level: 0.9<")
+        assert openai_says(mut h, "{$user,\"reasoning_effort\":\"huge\"}").contains("unknown effort huge")
+        assert openai_says(mut h, "{$user,\"repeat_penalty\":1.1}").contains("repeat_penalty")
+    }
+}
+
+test "a long text that comes again gives the same prompt" {
+    provide { std.sys.Host } {
+        let h = Host { tok: bcpp.Tokenizer.from_json(INK)?, style: bcpp.ChatStyle.Inkling, model: "m", sp: bcpp.ink_sampling(), no_think: false, ctx: 40960, widest: 128 }
+        let one: str = "Read this. "
+        for i in 0u32..900 { one.push("line $i\n") }
+        let two = "$one."
+        for text in [one.clone(), one.clone(), two, one, "short"] {
+            let msgs = [bcpp.ChatMsg { role: bcpp.ChatRole.System, text: text.clone(), calls: [] }, bcpp.ChatMsg { role: bcpp.ChatRole.User, text: "hi", calls: [] }]
+            assert build_prompt(mut h, msgs, [], false, "")? == bcpp.ink_chat_encode(h.tok, msgs, "", "")?
+            assert h.last.text == text || text == "short"
+        }
+    }
+}
+
+/// What a client gets of a reply of Inkling 2. A number is a marker token, and the rest is text.
+priv fn ink_says(stops: Vec<str>, parts: [str]) -> str {
+    let f = Filter.new(stops.clone(), ToolStyle.Off, [])
+    let r = InkReader.new()
+    let m = InkMarks { text: 1, think: 2, call: 3 }
+    let out: str = ""
+    for p in parts {
+        let t: Option<u32> = try std.num.parse_u32(p)
+        let evs = if t is .Some(id) { r.mark(mut f, m, id) } else { r.text(mut f, p) }
+        out.push(seen(evs))
+    }
+    out.push(seen(r.mark(mut f, m, 0)))
+    out
+}
+
+test "a reply of Inkling 2 is split at its marker tokens" {
+    assert ink_says([], ["9", "2", "Let me ", "think.", "8", "9", "1", "Hello ", "there", "8", "7"]) == "(Let me )(think.)Hello there"
+    // The name before a call is part of its JSON too, so it is not shown.
+    assert ink_says([], ["9", "1", "Look.", "8", "9", "add", "3", "{\"name\":\"add\",", "\"args\":{\"x\":1}}", "8", "7"]) == "Look.[add {\"x\":1}]"
+    // A call that was cut off is shown as text, and stop strings count only in the answer.
+    assert ink_says([], ["9", "add", "3", "{\"name\":"]) == "{\"name\":"
+    assert ink_says(["END"], ["9", "2", "an END", "8", "9", "1", "a E", "ND b"]) == "(an END)a "
+    // What looks like the start of a stop string comes when the part ends.
+    assert ink_says(["END"], ["9", "1", "a E", "8"]) == "a E"
+}
+
+test "thinking is a part of its own in both APIs" {
+    let evs = [Ev.Think("h"), Ev.Think("m"), Ev.Text("a")]
+    let r = Reply.new(Api.Anthropic, true, false, "t", "m", 7, 5)
+    for e in evs { r.event(e) }
+    r.end(Finish.Stop)
+    let v = stream_json(r)?
+    assert [text_at(x, ["type"]) for x in v] == ["content_block_start", "content_block_delta", "content_block_delta", "content_block_stop", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"]
+    assert text_at(v[0], ["content_block", "type"]) == "thinking" && text_at(v[2], ["delta", "thinking"]) == "m" && text_at(v[5], ["delta", "text"]) == "a"
+    let one = Reply.new(Api.Anthropic, false, false, "t", "m", 7, 5)
+    for e in evs { one.event(e) }
+    one.end(Finish.Stop)
+    let j = std.json.Value.parse(one.out.to_str()?)?
+    assert text_at(j, ["content", "0", "thinking"]) == "hm" && text_at(j, ["content", "1", "text"]) == "a"
+    let hidden = Reply.new(Api.Anthropic, false, false, "t", "m", 7, 5)
+    hidden.think = false
+    for e in evs { hidden.event(e) }
+    hidden.end(Finish.Stop)
+    assert text_at(std.json.Value.parse(hidden.out.to_str()?)?, ["content", "0", "type"]) == "text"
+    let o = Reply.new(Api.OpenAi, false, false, "t", "m", 7, 5)
+    for e in evs { o.event(e) }
+    o.end(Finish.Stop)
+    let k = std.json.Value.parse(o.out.to_str()?)?
+    assert text_at(k, ["choices", "0", "message", "reasoning_content"]) == "hm" && text_at(k, ["choices", "0", "message", "content"]) == "a"
+    let s = Reply.new(Api.OpenAi, true, false, "t", "m", 7, 5)
+    for e in evs { s.event(e) }
+    assert text_at(stream_json(s)?[0], ["choices", "0", "delta", "reasoning_content"]) == "h"
 }

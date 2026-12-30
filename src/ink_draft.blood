@@ -1,0 +1,126 @@
+/// DFlash-2, the drafter of Inkling 2 Mini: its weights, and one step of it. The drafter guesses the 7 tokens after the last
+/// one from the states that the model had for the tokens before it. The kernels have the same layout in
+/// kernels/cuda/inkling/draft.cuh.
+namespace bcpp
+
+/// Layers, rows of a query block, and the token of the 7 rows whose tokens it guesses.
+priv const LAYERS: u64 = 5
+pub const INK_BLOCK: u64 = 8
+pub const INK_MASK: u32 = 200056
+/// Keys and values of the context, per token.
+priv const KV_WIDTH: u64 = 10_240
+priv const RANK: u64 = 256
+priv const FF: u64 = 6912
+priv const COEF: u64 = 576
+/// Bytes of the caches of one stream: 2,048 positions.
+pub const INK_DRAFT_RING: u64 = KV_WIDTH * 2 * 2048
+
+/// Byte offsets of the packed weights of the drafter. Its matrices have 8 bits per weight. Those of the second group are inside a layer.
+@derive(Copy)
+pub struct InkDraftWeights {
+    pub fc: u64, pub fc_norm: u64, pub kv: u64, pub norm: u64, pub hid: u64, pub head: u64, pub pred: u64, pub succ: u64, pub layers: u64
+    pub q: u64, pub o: u64, pub up: u64, pub down: u64, pub coef: u64, pub base: u64, pub norms: u64, pub head_norm: u64, pub layer_bytes: u64
+}
+
+/// Lays the weights out from byte `at`.
+pub fn InkDraftWeights.new(at: u64) -> InkDraftWeights {
+    let d = INK_D
+    let g = at
+    let fc = place(mut g, d * 4 * d)
+    let fc_norm = place(mut g, d * 2)
+    let kv = place(mut g, KV_WIDTH * d)
+    let norm = place(mut g, d * 2)
+    let hid = place(mut g, RANK * d)
+    let head = place(mut g, INK_VOCAB_ROWS * d)
+    let pred = place(mut g, INK_VOCAB_ROWS * RANK * 2)
+    let succ = place(mut g, INK_VOCAB_ROWS * RANK * 2)
+    let l: u64 = 0
+    let q = place(mut l, 4096 * d)
+    let o = place(mut l, d * 4096)
+    let up = place(mut l, 2 * FF * d)
+    let down = place(mut l, d * FF)
+    let coef = place(mut l, 2 * up256(COEF * d))
+    let base = place(mut l, 2 * up256(4 * d * 2))
+    let norms = place(mut l, 2 * up256(d * 2))
+    let head_norm = place(mut l, 2 * 128 * 2)
+    InkDraftWeights { fc, fc_norm, kv, norm, hid, head, pred, succ, layers: g, q, o, up, down, coef, base, norms, head_norm, layer_bytes: l }
+}
+
+pub fn InkDraftWeights.end(w: InkDraftWeights) -> u64 { w.layers + LAYERS * w.layer_bytes }
+
+/// The settings that the kernels are written for, as they are in `config.json`.
+priv fn check_drafter(dir: str) needs { std.sys.Fs } fails { GpuError } {
+    let path = "$dir/config.json"
+    let text = read_file(path)?
+    let want = [
+        ("hidden_size", "2304"), ("intermediate_size", "6912"), ("num_hidden_layers", "5"), ("num_attention_heads", "32"), ("num_key_value_heads", "8"), ("head_dim", "128"),
+        ("sliding_window", "2048"), ("rms_norm_eps", "1e-06"), ("hidden_act", "\"silu\""), ("is_causal", "false"), ("attention_bias", "false"), ("vocab_size", "201024"),
+    ]
+    let more = [
+        ("block_size", "8"), ("conv_group_size", "16"), ("conv_kernel_size", "2"), ("final_logit_softcapping", "30.0"), ("mask_token_id", "200056"), ("selector_rank", "256"),
+        ("selector_softcap_mode", "\"after_correction\""), ("selector_top_k", "16"),
+    ]
+    try {
+        let c = std.json.Cursor.new(text)
+        for x in want {
+            let have = std.text.from_utf8_slice(c.field(x.0)?.raw()?)?.trim()
+            if have != x.1 { fail GpuError { message: "$path has ${x.0} $have, want ${x.1}" } }
+        }
+        let theta = c.field("rope_parameters")?.field("rope_theta")?.as_f64()?
+        if theta != 10000.0 { fail GpuError { message: "$path has rope_theta $theta, want 10000" } }
+        let f = c.field("dflash_config")?
+        for x in more {
+            let have = std.text.from_utf8_slice(f.field(x.0)?.raw()?)?.trim()
+            if have != x.1 { fail GpuError { message: "$path has ${x.0} $have, want ${x.1}" } }
+        }
+        let i: u64 = 0
+        let taps = f.field("target_layer_ids")?
+        while taps.next_elem()? is .Some(x) {
+            if i >= 4 || x.as_u64()? != [5u64, 23, 41, 48][i] { fail GpuError { message: "$path has unexpected target_layer_ids" } }
+            i += 1
+        }
+        if i != 4 { fail GpuError { message: "$path has unexpected target_layer_ids" } }
+    } catch {
+        std.json.Bad { .. } => fail GpuError { message: "$path is not a config of the DFlash-2 drafter" },
+        std.Malformed { .. } => fail GpuError { message: "$path is not UTF-8" },
+        GpuError { message } => fail GpuError { message },
+    }
+}
+
+/// Opens the directory of the drafter and plans its load. Every tensor of the file must be used. `head` is where the model has its
+/// vocabulary matrix, of which the drafter gets a copy.
+pub fn ink_open_drafter(dir: str, w: InkDraftWeights, head: u64) -> InkFile needs { std.sys.Fs } fails { GpuError } {
+    check_drafter(dir)?
+    let f = file_head("$dir/model.safetensors")?
+    let d = INK_D
+    let p = Plan { tensors: f.tensors.clone(), steps: [], bytes: 0, count: 0 }
+    p.narrow("fc.weight", [d, 4 * d], w.fc)?
+    p.raw("hidden_norm.weight", "BF16", [d], w.fc_norm)?
+    p.raw("norm.weight", "BF16", [d], w.norm)?
+    p.narrow("candidate_selector.hidden_projection.weight", [RANK, d], w.hid)?
+    p.raw("candidate_selector.predecessor_codebook", "BF16", [INK_VOCAB_ROWS, RANK], w.pred)?
+    p.raw("candidate_selector.successor_codebook", "BF16", [INK_VOCAB_ROWS, RANK], w.succ)?
+    for l in 0u64..LAYERS {
+        let at = w.layers + l * w.layer_bytes
+        let n = "layers.$l"
+        p.narrow("$n.self_attn.k_proj.weight", [1024, d], w.kv + 2 * l * 1024 * d)?
+        p.narrow("$n.self_attn.v_proj.weight", [1024, d], w.kv + (2 * l + 1) * 1024 * d)?
+        p.narrow("$n.self_attn.q_proj.weight", [4096, d], at + w.q)?
+        p.narrow("$n.self_attn.o_proj.weight", [d, 4096], at + w.o)?
+        p.narrow("$n.mlp.gate_proj.weight", [FF, d], at + w.up)?
+        p.narrow("$n.mlp.up_proj.weight", [FF, d], at + w.up + FF * d)?
+        p.narrow("$n.mlp.down_proj.weight", [d, FF], at + w.down)?
+        p.raw("$n.self_attn.q_norm.weight", "BF16", [128], at + w.head_norm)?
+        p.raw("$n.self_attn.k_norm.weight", "BF16", [128], at + w.head_norm + 256)?
+        let i: u64 = 0
+        for x in [("attention_conv", "input_layernorm"), ("mlp_conv", "post_attention_layernorm")] {
+            p.narrow("$n.${x.0}.kernel_projection.weight", [COEF, d], at + w.coef + i * up256(COEF * d))?
+            p.raw("$n.${x.0}.base_kernel", "BF16", [2, 2, d], at + w.base + i * up256(4 * d * 2))?
+            p.raw("$n.${x.1}.weight", "BF16", [d], at + w.norms + i * up256(d * 2))?
+            i += 1
+        }
+    }
+    p.narrow_copy(head, INK_VOCAB_ROWS, d, w.head)
+    p.all_used("")?
+    InkFile { path: f.path, base: f.base, plan: p }
+}

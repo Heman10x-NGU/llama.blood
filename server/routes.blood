@@ -62,10 +62,10 @@ priv fn stream_head(stream: bool, origin: Option<str>) -> http.ResponseHead {
 }
 
 /// The parsed request for a generation or token count route.
-priv fn ask(en: Engine, route: u32, body: [u8]) -> Ask fails { Refused } {
+priv fn ask(mut en: Engine, route: u32, body: [u8]) -> Ask fails { Refused } {
     let v = parse_body(body)?
     let clock = std.perf.now_ns()
-    if route == R_CHAT { openai_ask(en.host, v, clock)? } else { anthropic_ask(en.host, v, clock, route == R_COUNT)? }
+    if route == R_CHAT { openai_ask(mut en.host, v, clock)? } else { anthropic_ask(mut en.host, v, clock, route == R_COUNT)? }
 }
 
 priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, created: i64) -> http.Outcome {
@@ -76,7 +76,7 @@ priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, create
         R_MODELS => json(200, "{\"object\":\"list\",\"data\":[{\"id\":${quote(en.host.model)},\"object\":\"model\",\"created\":$created,\"owned_by\":\"local\"}]}")
         r if r >= R_PREFLIGHT && r < R_PREFLIGHT + PREFLIGHTS => http.Response.no_content().with_header("Access-Control-Allow-Methods", "GET, POST").with_header("Access-Control-Allow-Headers", req.header("access-control-request-headers") ?? "content-type")
         R_CHAT | R_MESSAGES | R_COUNT => try {
-            let a = ask(en, route, req.body_bytes())?
+            let a = ask(mut en, route, req.body_bytes())?
             if route == R_COUNT {
                 json(200, "{\"input_tokens\":${a.prompt.len()}}")
             } else {
@@ -128,6 +128,9 @@ pub layer Server(state: std.sync.Shared<std.sync.Mutex<Engine>>, access: Access,
     }
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
         // A client that leaves early frees its row here. For a finished reply this finds nothing.
-        std.sync.Shared.with_mutex(state, { mut en => en.drop(meta.request_id) })
+        std.sync.Shared.with_mutex(state, { mut en =>
+            en.drop(meta.request_id)
+            en.idle()
+        })
     }
 }

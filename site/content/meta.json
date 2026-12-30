@@ -1,6 +1,6 @@
 {
   "index": {"title": "llama.blood | Bare-metal GGUF inference, rebuilt in Blood", "description": "A 2.3 MB LLM engine with custom Apple Metal and NVIDIA PTX Tensor Core kernels, a zero-network CLI, and an OpenAI and Anthropic server. Up to 3.92x faster than llama-server on 16 shared-prompt requests."},
-  "download": {"title": "Install llama.blood on macOS and Linux", "description": "Copy-paste install for Apple Silicon and x86-64 Linux with NVIDIA CUDA: build both programs, download a model, and start the server."},
+  "download": {"title": "Install llama.blood on macOS, Linux, and Windows", "description": "Copy-paste install for Apple Silicon and x86-64 Linux with NVIDIA CUDA, plus experimental Windows x64: build both programs, download a model, and start the server."},
   "models": {"title": "Models | llama.blood", "description": "The Llama and Qwen3 GGUF files we checked with llama.blood, their sizes, and the weight formats it reads."},
   "agents": {"title": "Run up to 16 agents on one prompt | llama.blood", "description": "Give up to 16 agents the same long prompt and let llama.blood write their replies together."},
   "benchmarks": {"title": "Benchmarks and verification | llama.blood", "description": "llama.blood against llama.cpp and vLLM on NVIDIA H100, L4, and MacBook Air M4: throughput, decode, first token, GPU memory, and numerical checks."},

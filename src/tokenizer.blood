@@ -1,10 +1,12 @@
-/// Llama 3 and Qwen BPE tokenizer read from the GGUF header. A port of tests/ref_tokenizer.py.
+/// Llama 3, Qwen, and Mistral Tekken BPE tokenizer read from the GGUF header. A port of tests/ref_tokenizer.py.
 /// The token ID is the merge rank: in these vocabularies a lower ID is always an earlier merge.
 /// `check_merges` verifies that against the file's merge list when the tokenizer is built.
 namespace bcpp
 
 priv const HEAD_CHUNK: u64 = 16_777_216
 priv const NO_RANK: u32 = 4_294_967_295
+/// Below this many bytes, keep the cached scan to avoid tree setup.
+priv const BPE_TREE_MIN_BYTES: u64 = 64
 priv const TYPE_NORMAL: u32 = 1
 priv const TYPE_CONTROL: u32 = 3
 /// Such as `<think>` in Qwen3.
@@ -21,10 +23,14 @@ pub struct Tokenizer {
     pub eos: u32
     /// Whether a prompt starts with BOS.
     pub add_bos: bool
-    /// Most digits in one pre-token: 3 for Llama 3, 1 for Qwen.
+    /// Most digits in one pre-token: 3 for Llama 3, 1 for Qwen and Tekken.
     pub max_digits: u64
     /// End-of-generation tokens: `eos` plus the turn and text end markers the vocabulary has.
     pub eog: Vec<u32>
+    /// Splits words where the case changes, as Inkling 2 and Tekken do. See `split_end_cased`.
+    pub cased: bool = false
+    /// Whether a cased word takes the English contraction after it: Inkling 2 yes, Tekken no.
+    pub cased_suffix: bool = false
 }
 
 /// Special tokens that end a turn or the text, in the models we know.
@@ -162,13 +168,15 @@ priv fn check_merges(head: [u8], rank: Map<Vec<u8>, u32>) fails { GpuError } {
 
 /// Builds the tokenizer from GGUF header bytes.
 pub fn Tokenizer.from_head(head: [u8]) -> Tokenizer fails { GpuError } {
+    let family = gguf.get_str(head, "tokenizer.ggml.model") ?? "gpt2"
+    if family != "gpt2" { fail GpuError { message: "unsupported tokenizer $family, want gpt2 (byte-level BPE)" } }
     let .Some(pre) = gguf.get_str(head, "tokenizer.ggml.pre") else {
         fail GpuError { message: "missing GGUF key tokenizer.ggml.pre" }
     }
     let max_digits: u64 = match pre {
         "llama-bpe" => 3
-        "qwen2" => 1
-        _ => fail GpuError { message: "unsupported pre-tokenizer $pre, want llama-bpe or qwen2" }
+        "qwen2" | "tekken" => 1
+        _ => fail GpuError { message: "unsupported pre-tokenizer $pre, want llama-bpe, qwen2, or tekken" }
     }
     let .Some(toks) = gguf.get_array_info(head, "tokenizer.ggml.tokens") else {
         fail GpuError { message: "missing GGUF key tokenizer.ggml.tokens" }
@@ -216,6 +224,7 @@ pub fn Tokenizer.from_head(head: [u8]) -> Tokenizer fails { GpuError } {
         add_bos: adds_bos(head),
         max_digits: max_digits,
         eog: [],
+        cased: pre == "tekken",
     }
     let nv = tok.vocab.len()
     if tok.bos.to_u64() >= nv { fail GpuError { message: "BOS token ${tok.bos} is outside the vocabulary of $nv tokens" } }
@@ -229,6 +238,74 @@ pub fn Tokenizer.from_head(head: [u8]) -> Tokenizer fails { GpuError } {
     tok.eog.sort()
     tok
 }
+
+priv fn json_text(raw: [u8]) -> str fails { std.json.Bad, std.Malformed } {
+    let text = std.text.from_utf8_slice(raw)?
+    if text.contains("\\") { std.json.decode<str>("\"$text\"")? } else { text }
+}
+
+/// Reads the tokenizer.json of Inkling 2: byte-level BPE whose token ID is the merge rank.
+pub fn Tokenizer.from_json(path: str) -> Tokenizer needs { std.sys.Fs } fails { GpuError } {
+    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail GpuError { message: "cannot read $path" } }
+    let tok = Tokenizer { rank: Map.new(), vocab: [], special: [], bos: 0, eos: 0, add_bos: false, max_digits: 3, eog: [], cased: true, cased_suffix: true }
+    try {
+        let c = std.json.Cursor.new(data)
+        let steps = c.field("pre_tokenizer")?.field("pretokenizers")?
+        let .Some(first) = steps.next_elem()? else { fail GpuError { message: "$path has no word split" } }
+        if first.field("pattern")?.field("Regex")?.as_str()? != CASED_SPLIT { fail GpuError { message: "$path has an unknown word split" } }
+        let model = c.field("model")?
+        if model.field("type")?.as_str()? != "BPE" { fail GpuError { message: "$path is not a BPE tokenizer" } }
+        let words = model.field("vocab")?
+        while words.next_field()? is .Some(f) {
+            let id = f.value.as_u64()?
+            let bytes: Vec<u8> = []
+            if id > 1_000_000 || !push_raw(std.bytes.of_str(json_text(f.key_raw)?), false, mut bytes) { fail GpuError { message: "token $id is outside the GPT-2 byte alphabet" } }
+            while tok.vocab.len() <= id { tok.vocab.push([]) }
+            tok.rank.insert(bytes.clone(), id.to_u32())
+            tok.vocab[id] = move bytes
+        }
+        let added = c.field("added_tokens")?
+        while added.next_elem()? is .Some(x) {
+            let id = x.field("id")?.as_u64()?
+            if id > 1_000_000 { fail GpuError { message: "$path has a bad token ID" } }
+            while tok.vocab.len() <= id { tok.vocab.push([]) }
+            tok.vocab[id] = std.bytes.of_str(x.field("content")?.as_str()?)
+            tok.special.push(id.to_u32())
+        }
+        // The encoder takes the pair with the lowest ID first, so the IDs of the merges must never go down.
+        let merges = model.field("merges")?
+        let last: u32 = 0
+        let k: u64 = 0
+        let key: Vec<u8> = []
+        while merges.next_elem()? is .Some(m) {
+            key.clear()
+            let pair = m
+            while pair.next_elem()? is .Some(part) {
+                if !push_raw(std.bytes.of_str(json_text(part.as_str_raw()?)?), false, mut key) { fail GpuError { message: "merge $k is outside the GPT-2 byte alphabet" } }
+            }
+            let .Some(id) = tok.rank.lookup(key) else { fail GpuError { message: "merge $k makes a token the vocabulary lacks" } }
+            if id < last { fail GpuError { message: "merge $k is out of token ID order" } }
+            last = id
+            k += 1
+        }
+    } catch {
+        std.json.Bad { .. } => fail GpuError { message: "$path is not a tokenizer.json" },
+        std.Malformed { .. } => fail GpuError { message: "$path is not UTF-8" },
+        GpuError { message } => fail GpuError { message },
+    }
+    for b in 0u32..256 {
+        let one: Vec<u8> = [b.to_u8()]
+        if !tok.rank.contains(one) { fail GpuError { message: "byte $b has no token" } }
+    }
+    let .Some(eos) = tok.special_id("<|content_model_end_sampling|>") else { fail GpuError { message: "$path is not the tokenizer of Inkling 2" } }
+    tok.eos = eos
+    tok.bos = eos
+    tok.eog.push(eos)
+    tok
+}
+
+/// The word split of Inkling 2, which `split_end_cased` implements.
+priv const CASED_SPLIT: str = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
 
 /// Fails unless BOS, EOS, and every end-of-generation id fit the model's `n_vocab` logits and
 /// embedding rows. The tokenizer's own vocabulary can be larger than the model's.
@@ -278,25 +355,29 @@ pub fn Tokenizer.decode(tok: Tokenizer, ids: [u32]) -> Vec<u8> {
     out
 }
 
-priv fn rank_of(tok: Tokenizer, key: Vec<u8>) -> u32 {
-    tok.rank.lookup(key) ?? NO_RANK
+/// Probe the byte slice directly, including for pairs that are absent from the vocabulary.
+priv fn rank_of(tok: Tokenizer, bytes: [u8]) -> u32 {
+    let i = tok.rank.index_of_slice(bytes) catch { std.NotFound { .. } => return NO_RANK }
+    tok.rank.values_view()[i]
 }
 
-/// The rank of parts `k` and `k + 1` of `word` joined. `key` is scratch space.
-priv fn pair_rank(tok: Tokenizer, word: [u8], ends: [u64], k: u64, mut key: Vec<u8>) -> u32 {
+/// The rank of parts `k` and `k + 1` of `word` joined.
+priv fn pair_rank(tok: Tokenizer, word: [u8], ends: [u64], k: u64) -> u32 {
     let st = if k == 0 { 0u64 } else { ends[k - 1] }
-    key.clear()
-    for i in st..ends[k + 1] { key.push(word[i]) }
-    rank_of(tok, key)
+    rank_of(tok, word[st..ends[k + 1]])
 }
 
 /// BPE on one pre-token: merge the adjacent pair with the lowest ID until none merges.
 priv fn bpe(tok: Tokenizer, word: [u8], mut out: Vec<u32>) {
-    let key: Vec<u8> = []
-    for b in word { key.push(b) }
-    let whole = rank_of(tok, key)
+    if word.len() == 0 { return }
+    let whole = rank_of(tok, word)
     if whole != NO_RANK {
         out.push(whole)
+        return
+    }
+    // The padded tree has fewer than 4 * n u32 entries. Bound its byte size before doubling.
+    if word.len() >= BPE_TREE_MIN_BYTES && word.len() <= std.u64.MAX / 16 {
+        bpe_tree(tok, word, mut out)
         return
     }
     // ends[k] is where part k stops; part k starts at ends[k - 1] (or 0).
@@ -304,7 +385,7 @@ priv fn bpe(tok: Tokenizer, word: [u8], mut out: Vec<u32>) {
     for i in 1u64..=word.len() { ends.push(i) }
     // ranks[k] is the rank of parts k and k + 1 joined. A merge changes at most two of them.
     let ranks: Vec<u32> = []
-    for k in 0u64..ends.len() - 1 { ranks.push(pair_rank(tok, word, ends, k, mut key)) }
+    for k in 0u64..ends.len() - 1 { ranks.push(pair_rank(tok, word, ends, k)) }
     while ends.len() > 1 {
         let best = NO_RANK
         let at: u64 = 0
@@ -317,14 +398,73 @@ priv fn bpe(tok: Tokenizer, word: [u8], mut out: Vec<u32>) {
         if best == NO_RANK { break }
         let _ = try ends.remove(at)
         let _ = try ranks.remove(at)
-        if at < ranks.len() { ranks[at] = pair_rank(tok, word, ends, at, mut key) }
-        if at > 0 { ranks[at - 1] = pair_rank(tok, word, ends, at - 1, mut key) }
+        if at < ranks.len() { ranks[at] = pair_rank(tok, word, ends, at) }
+        if at > 0 { ranks[at - 1] = pair_rank(tok, word, ends, at - 1) }
     }
     for k in 0u64..ends.len() {
         let st = if k == 0 { 0u64 } else { ends[k - 1] }
-        key.clear()
-        for i in st..ends[k] { key.push(word[i]) }
-        out.push(rank_of(tok, key))
+        out.push(rank_of(tok, word[st..ends[k]]))
+    }
+}
+
+/// The ancestors above an unchanged minimum are already correct.
+priv fn set_pair_rank(mut tree: Vec<u32>, leaf: u64, rank: u32) {
+    let i = leaf
+    let r = rank
+    while tree[i] != r {
+        tree[i] = r
+        if i == 1 { break }
+        i /= 2
+        r = std.num.min(tree[2 * i], tree[2 * i + 1])
+    }
+}
+
+/// Live part i spans word[i..next[i]]. Leaf base+i ranks it with its right neighbor.
+/// The last part, retired starts and padding have NO_RANK. Build once in linear time,
+/// then select and update in O(log n) per merge, plus the cost of hashing the spans.
+priv fn bpe_tree(tok: Tokenizer, word: [u8], mut out: Vec<u32>) {
+    let n = word.len()
+    let base: u64 = 1
+    while base < n { base *= 2 }
+    let tree: Vec<u32> = Vec.filled(2 * base, NO_RANK)
+    let prev: Vec<u64> = Vec.filled(n, n)
+    let next: Vec<u64> = Vec.filled(n, n)
+    for i in 0u64..n - 1 {
+        next[i] = i + 1
+        prev[i + 1] = i
+        tree[base + i] = rank_of(tok, word[i..i + 2])
+    }
+    let k = base
+    while k > 1 {
+        k -= 1
+        tree[k] = std.num.min(tree[2 * k], tree[2 * k + 1])
+    }
+    while tree[1] != NO_RANK {
+        // Power-of-two padding puts earlier starts on the left. Match the scan's leftmost tie.
+        let i = 1u64
+        while i < base {
+            i *= 2
+            if tree[i] != tree[1] { i += 1 }
+        }
+        i -= base
+        let j = next[i]
+        let end = next[j]
+        next[i] = end
+        if end < n { prev[end] = i }
+
+        // Retire j, then refresh only the pairs touching the merged part.
+        set_pair_rank(mut tree, base + j, NO_RANK)
+        let right = if end < n { rank_of(tok, word[i..next[end]]) } else { NO_RANK }
+        set_pair_rank(mut tree, base + i, right)
+        let left = prev[i]
+        if left < n {
+            set_pair_rank(mut tree, base + left, rank_of(tok, word[left..end]))
+        }
+    }
+    let i = 0u64
+    while i < n {
+        out.push(rank_of(tok, word[i..next[i]]))
+        i = next[i]
     }
 }
 
@@ -388,6 +528,60 @@ priv fn split_end(s: [u32], i: u64, max_digits: u64) -> u64 {
     if j < n && j - i > 1 { j - 1 } else { j }
 }
 
+/// Capitals, letters without case, and marks: the start of a word. The rest is `is_tail`. Letters without case and marks
+/// are in both.
+priv fn is_head(c: u32) -> bool {
+    if c < 128 { return c >= 'A' && c <= 'Z' }
+    (is_unicode_letter(c) && !is_unicode_lower(c)) || is_unicode_mark(c)
+}
+
+priv fn is_tail(c: u32) -> bool {
+    if c < 128 { return c >= 'a' && c <= 'z' }
+    (is_unicode_letter(c) && !is_unicode_upper(c)) || is_unicode_mark(c)
+}
+
+/// The end of a word that starts at `i`, or `i` when there is none. With `lower`, the word is [head]*[tail]+, else
+/// [head]+[tail]*. Like a regex, it gives back heads until the rest matches.
+priv fn cased_word(s: [u32], i: u64, lower: bool) -> u64 {
+    let n = s.len()
+    let j = i
+    while j < n && is_head(s[j]) { j += 1 }
+    let k = j
+    while k < n && is_tail(s[k]) { k += 1 }
+    if k > j || !lower { return k }
+    while j > i {
+        j -= 1
+        if is_tail(s[j]) { return j + 1 }
+    }
+    i
+}
+
+/// End of the pre-token that starts at code point `i`, by the pattern in the tokenizer.json of Inkling 2 or Tekken:
+/// a word with at most one change from capitals to small letters, with one symbol before it and, with `suffix`, an English
+/// contraction after it, or 1 to `max_digits` digits, or symbols, or white space.
+priv fn split_end_cased(s: [u32], i: u64, max_digits: u64, suffix: bool) -> u64 {
+    let n = s.len()
+    let c = s[i]
+    let lead = !is_nl(c) && !is_unicode_letter(c) && !is_unicode_number(c)
+    for lower in [true, false] {
+        for skip in [true, false] {
+            if skip && !lead { continue }
+            let from = if skip { i + 1 } else { i }
+            let end = cased_word(s, from, lower)
+            if end == from { continue }
+            let size = if suffix && end < n && s[end] == '\'' { contraction(s, end) } else { 0u64 }
+            return if size > 0 { end + 1 + size } else { end }
+        }
+    }
+    let j = if c == ' ' { i + 1 } else { i }
+    if j < n && is_other(s[j]) {
+        while j < n && is_other(s[j]) { j += 1 }
+        while j < n && (is_nl(s[j]) || s[j] == '/') { j += 1 }
+        return j
+    }
+    split_end(s, i, max_digits)
+}
+
 /// Splits plain text bytes `b[from..to]` (valid UTF-8, no special tokens) and BPE-encodes each piece.
 priv fn encode_plain(tok: Tokenizer, b: [u8], from: u64, to: u64, mut out: Vec<u32>) {
     let cps: Vec<u32> = []
@@ -403,7 +597,7 @@ priv fn encode_plain(tok: Tokenizer, b: [u8], from: u64, to: u64, mut out: Vec<u
     let s = cps.view_of()
     let st: u64 = 0
     while st < cps.len() {
-        let end = split_end(s, st, tok.max_digits)
+        let end = if tok.cased { split_end_cased(s, st, tok.max_digits, tok.cased_suffix) } else { split_end(s, st, tok.max_digits) }
         bpe(tok, b[offs[st]..offs[end]], mut out)
         st = end
     }

@@ -56,7 +56,8 @@ uint64_t bc_last_error(uint8_t *buf, size_t len) {
 // ---- Timing ----
 
 static uint64_t bc_now_ns(void) {
-    static LARGE_INTEGER freq = {0};
+    /* One cache per caller thread: separate devices may submit concurrently. */
+    static _Thread_local LARGE_INTEGER freq = {0};
     if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
@@ -65,22 +66,27 @@ static uint64_t bc_now_ns(void) {
 
 // ---- CPU feature detection ----
 
+#if defined(BC_HAVE_X86_SIMD)
+__attribute__((target("xsave")))
+static uint64_t bc_xgetbv0(void) {
+    return _xgetbv(0);
+}
+#endif
+
 static bool bc_has_avx2_fma_f16c(void) {
 #if defined(BC_HAVE_X86_SIMD)
-    static int cached = -1;
-    if (cached >= 0) return cached != 0;
+    /* Called at device creation; avoid a shared unsynchronized result cache. */
     unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
-    if (__get_cpuid_max(0, NULL) < 7) { cached = 0; return false; }
+    if (__get_cpuid_max(0, NULL) < 7) return false;
     __cpuid_count(1, 0, eax, ebx, ecx, edx);
     bool osxsave = (ecx & (1u << 27)) != 0;
     bool fma     = (ecx & (1u << 12)) != 0;
     bool f16c    = (ecx & (1u << 29)) != 0;
-    if (!osxsave || !fma || !f16c) { cached = 0; return false; }
-    uint64_t xcr0 = _xgetbv(0);
-    if ((xcr0 & 0x6u) != 0x6u) { cached = 0; return false; }
+    if (!osxsave || !fma || !f16c) return false;
+    uint64_t xcr0 = bc_xgetbv0();
+    if ((xcr0 & 0x6u) != 0x6u) return false;
     __cpuid_count(7, 0, eax, ebx, ecx, edx);
     bool avx2 = (ebx & (1u << 5)) != 0;
-    cached = avx2 ? 1 : 0;
     return avx2;
 #else
     return false;
@@ -121,9 +127,14 @@ static inline uint16_t bc_f32_to_f16(float f) {
     uint32_t mant = bits & 0x007FFFFFu;
     if (exp <= 0) {
         if (exp < -10) return (uint16_t)sign;
-        mant = (mant | 0x00800000u) >> (1 - exp);
-        if ((mant & 0x00001000u) && ((mant & 0x00003FFFu) != 0x00001000u)) mant += 0x00002000u;
-        return (uint16_t)(sign | (mant >> 13));
+        // Round once, preserving low sticky bits at subnormal midpoints.
+        uint32_t sig = mant | 0x00800000u;
+        uint32_t shift = (uint32_t)(14 - exp); // 14..24
+        uint32_t rounded = sig >> shift;
+        uint32_t halfway = 1u << (shift - 1u);
+        uint32_t remainder = sig & ((1u << shift) - 1u);
+        if (remainder > halfway || (remainder == halfway && (rounded & 1u))) ++rounded;
+        return (uint16_t)(sign | rounded);
     } else if (exp == 0xFF - 127 + 15) {
         if (mant == 0) return (uint16_t)(sign | 0x7C00u);
         return (uint16_t)(sign | 0x7C00u | (mant >> 13) | ((mant >> 13) == 0 ? 1u : 0u));
@@ -169,6 +180,7 @@ typedef void (*bc_work_fn)(uint32_t tid, uint32_t n_threads, void *ctx);
 typedef struct {
     HANDLE threads[BC_MAX_THREADS];
     uint32_t n_threads;
+    CRITICAL_SECTION submit_lock; // Serializes a complete generation, including caller work and worker wait.
     CRITICAL_SECTION lock;
     CONDITION_VARIABLE cv_start;
     CONDITION_VARIABLE cv_done;
@@ -230,6 +242,7 @@ static bc_pool *bc_pool_create(void) {
     bc_pool *p = (bc_pool *)calloc(1, sizeof *p);
     if (!p) return NULL;
     p->n_threads = n;
+    InitializeCriticalSection(&p->submit_lock);
     InitializeCriticalSection(&p->lock);
     InitializeConditionVariable(&p->cv_start);
     InitializeConditionVariable(&p->cv_done);
@@ -251,6 +264,7 @@ static bc_pool *bc_pool_create(void) {
 
 static void bc_pool_destroy(bc_pool *p) {
     if (!p) return;
+    // As with other handles, callers must keep p alive until submissions return.
     EnterCriticalSection(&p->lock);
     p->shutdown = true;
     WakeAllConditionVariable(&p->cv_start);
@@ -260,13 +274,20 @@ static void bc_pool_destroy(bc_pool *p) {
         for (uint32_t i = 1; i < p->n_threads; i++) CloseHandle(p->threads[i]);
     }
     DeleteCriticalSection(&p->lock);
+    DeleteCriticalSection(&p->submit_lock);
     free(p);
 }
 
 static void bc_pool_run(bc_pool *p, uint32_t work_items, bc_work_fn fn, void *ctx) {
     if (work_items == 0) return;
-    if (!p || p->n_threads <= 1 || work_items <= 1) {
+    if (!p) {
         fn(0, 1, ctx);
+        return;
+    }
+    EnterCriticalSection(&p->submit_lock);
+    if (p->n_threads <= 1 || work_items <= 1) {
+        fn(0, 1, ctx);
+        LeaveCriticalSection(&p->submit_lock);
         return;
     }
     uint32_t n = p->n_threads;
@@ -285,6 +306,7 @@ static void bc_pool_run(bc_pool *p, uint32_t work_items, bc_work_fn fn, void *ct
         SleepConditionVariableCS(&p->cv_done, &p->lock, INFINITE);
     }
     LeaveCriticalSection(&p->lock);
+    LeaveCriticalSection(&p->submit_lock);
 }
 
 // ---- Handle types ----
@@ -1153,12 +1175,15 @@ static bool bc_parse_pipeline(const char *name, bc_pipe *pipe) {
 // ---- UTF-8 -> UTF-16 helper ----
 
 static wchar_t *bc_utf8_to_wide(const uint8_t *s, size_t len) {
-    if (len == 0 || len > 32767) return NULL;
-    int need = MultiByteToWideChar(CP_UTF8, 0, (const char *)s, (int)len, NULL, 0);
+    if (!s || len == 0 || len > 32767 || memchr(s, 0, len)) return NULL;
+    int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)s, (int)len, NULL, 0);
     if (need <= 0) return NULL;
     wchar_t *w = (wchar_t *)malloc(((size_t)need + 1) * sizeof(wchar_t));
     if (!w) return NULL;
-    MultiByteToWideChar(CP_UTF8, 0, (const char *)s, (int)len, w, need);
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)s, (int)len, w, need) != need) {
+        free(w);
+        return NULL;
+    }
     w[need] = L'\0';
     return w;
 }
@@ -1254,6 +1279,12 @@ int32_t bc_map_file(uint64_t dev_h, const uint8_t *path, size_t path_len, uint64
     *out_buf      = (uint64_t)(uintptr_t)b;
     *out_file_len = (uint64_t)sz.QuadPart;
     return 0;
+}
+
+// Like the upstream Windows CUDA bridge, do not pretend Inkling range uploads are supported.
+int32_t bc_upload_range(uint64_t dst, uint64_t dst_off, const uint8_t *path, size_t path_len, uint64_t file_off, uint64_t len) {
+    (void)dst; (void)dst_off; (void)path; (void)path_len; (void)file_off; (void)len;
+    return bc_fail("Inkling 2 models are not supported on Windows yet");
 }
 
 int32_t bc_buffer_new(uint64_t dev_h, uint64_t len, uint64_t *out_buf) {

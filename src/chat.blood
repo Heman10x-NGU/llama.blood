@@ -1,4 +1,4 @@
-/// Chat prompts in the three template styles we know. The prompt is built piece by piece:
+/// Chat prompts in the template styles we know. The prompt is built piece by piece:
 /// markers go in through `special_id`, and all plain text between two markers goes in through
 /// one `encode_text` call, as llama.cpp tokenizes the rendered template. A user who types
 /// `<|eot_id|>` therefore sends plain characters and cannot end the turn or fake a system message.
@@ -9,6 +9,10 @@ pub enum ChatStyle {
     Llama3
     ChatMl
     Gemma
+    /// The Tekken form of Mistral's [INST] templates, without spaces around the markers.
+    Mistral
+    /// Inkling 2, which ink_chat.blood writes.
+    Inkling
 }
 
 @derive(Copy, Eq)
@@ -26,20 +30,25 @@ pub struct ChatCall {
     pub args: str
 }
 
+/// `thinking` is the reasoning of an assistant message, and `name` the tool that a tool message comes from. Only Inkling 2 reads them.
 pub struct ChatMsg {
     pub role: ChatRole
     pub text: str
+    pub thinking: str = ""
+    pub name: str = ""
     pub calls: Vec<ChatCall> = []
 }
 
 /// What `--chat-template` accepts.
-pub const CHAT_TEMPLATE_NAMES: str = "llama3|chatml|gemma"
+pub const CHAT_TEMPLATE_NAMES: str = "llama3|chatml|gemma|mistral"
 
 /// Picks a style from the text of `tokenizer.chat_template`.
 pub fn chat_style(template: str) -> Option<ChatStyle> {
     if template.contains("<|start_header_id|>") { return .Some(ChatStyle.Llama3) }
     if template.contains("<|im_start|>") { return .Some(ChatStyle.ChatMl) }
     if template.contains("<start_of_turn>") { return .Some(ChatStyle.Gemma) }
+    // Other Mistral templates put spaces around [INST] or use [SYSTEM_PROMPT], which gives other tokens.
+    if template.contains("\"[INST]\"") && !template.contains("[SYSTEM_PROMPT]") { return .Some(ChatStyle.Mistral) }
     .None
 }
 
@@ -48,6 +57,7 @@ pub fn chat_style_named(name: str) -> Option<ChatStyle> {
     if name == "llama3" { return .Some(ChatStyle.Llama3) }
     if name == "chatml" { return .Some(ChatStyle.ChatMl) }
     if name == "gemma" { return .Some(ChatStyle.Gemma) }
+    if name == "mistral" { return .Some(ChatStyle.Mistral) }
     .None
 }
 
@@ -59,6 +69,7 @@ pub fn chat_style_for(head: [u8], name: str) -> ChatStyle fails { GpuError } {
     }
     let template = gguf.get_str(head, "tokenizer.chat_template") ?? ""
     let .Some(s) = chat_style(template) else {
+        if template.contains("[INST]") { fail GpuError { message: "this version of the Mistral chat template is not supported (pass --chat-template mistral to force the Tekken [INST] format)" } }
         fail GpuError { message: "cannot tell the chat template of this model, use --chat-template $CHAT_TEMPLATE_NAMES" }
     }
     s
@@ -73,25 +84,40 @@ priv fn role_name(r: ChatRole) -> str {
     }
 }
 
-/// Plain text waiting to be encoded, and the tokens so far.
-priv struct ChatBuf {
-    ids: Vec<u32>
-    plain: str
+/// The last long text and its tokens. The requests of a group of agents have the same document in them.
+pub struct ChatLast {
+    pub text: str = ""
+    pub ids: Vec<u32> = []
 }
 
-priv fn ChatBuf.flush(mut b: ChatBuf, tok: Tokenizer) {
+/// Texts of this many bytes are worth keeping.
+priv const LONG_TEXT: u64 = 4096
+
+/// Plain text waiting to be encoded, and the tokens so far.
+pub struct ChatBuf {
+    pub ids: Vec<u32>
+    pub plain: str
+    pub last: ChatLast = ChatLast {}
+}
+
+pub fn ChatBuf.flush(mut b: ChatBuf, tok: Tokenizer) {
     if b.plain.is_empty() { return }
-    for id in tok.encode_text(b.plain) { b.ids.push(id) }
+    if b.plain.len() < LONG_TEXT {
+        for id in tok.encode_text(b.plain) { b.ids.push(id) }
+    } else {
+        if b.last.text != b.plain { b.last = ChatLast { text: b.plain.clone(), ids: tok.encode_text(b.plain) } }
+        for id in b.last.ids { b.ids.push(id) }
+    }
     b.plain = ""
 }
 
-priv fn ChatBuf.mark(mut b: ChatBuf, tok: Tokenizer, name: str) fails { GpuError } {
+pub fn ChatBuf.mark(mut b: ChatBuf, tok: Tokenizer, name: str) fails { GpuError } {
     let .Some(id) = tok.special_id(name) else { fail GpuError { message: "this vocabulary has no special token $name" } }
     b.flush(tok)
     b.ids.push(id)
 }
 
-priv fn ChatBuf.text(mut b: ChatBuf, s: str) { b.plain.push(s) }
+pub fn ChatBuf.text(mut b: ChatBuf, s: str) { b.plain.push(s) }
 
 /// Appends the empty thinking block that Qwen3's template writes for `enable_thinking=false`, so the
 /// model answers at once. Goes after `chat_encode`.
@@ -117,11 +143,15 @@ pub fn chat_encode(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg]) -> Vec<u32
 /// The text before the tool list in a Qwen3 system message.
 priv const CHATML_TOOLS_HEAD: str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>"
 
+/// Mistral's template raises an error for any other order of roles.
+priv const MISTRAL_TURNS: str = "Mistral chats need user and assistant messages in turn, the first and last from the user, after an optional system message"
+
 /// `chat_encode` with a tool list. Each entry of `tools` is the JSON text of one tool, formatted as
 /// the model's template formats it: on one line for ChatML, indented by 4 for Llama 3.
 pub fn chat_encode_tools(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tools: [str]) -> Vec<u32> fails { GpuError } {
     let b = ChatBuf { ids: [], plain: "" }
     match style {
+        .Inkling => return ink_chat_encode(tok, msgs, if tools.len() > 0 { "[${std.text.join(tools.to_vec(), ",")}]" } else { "" }, "")?
         .Llama3 => {
             b.ids.push(tok.bos)
             // The system block is always there, with a fixed date so the same input gives the same tokens.
@@ -269,6 +299,31 @@ pub fn chat_encode_tools(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tool
             }
             b.mark(tok, "<start_of_turn>")?
             b.text("model\n")
+        }
+        .Mistral => {
+            if tools.len() > 0 { fail GpuError { message: "tool calling needs a Llama 3 or Qwen3 model" } }
+            b.ids.push(tok.bos)
+            let start: u64 = if msgs.len() > 0 && msgs[0].role == ChatRole.System { 1 } else { 0 }
+            if (msgs.len() - start) % 2 == 0 { fail GpuError { message: MISTRAL_TURNS } }
+            for i in start..msgs.len() {
+                let m = msgs[i]
+                let want = if (i - start) % 2 == 0 { ChatRole.User } else { ChatRole.Assistant }
+                if m.role != want || !m.calls.is_empty() { fail GpuError { message: MISTRAL_TURNS } }
+                if m.role == ChatRole.Assistant {
+                    b.text(m.text)
+                    b.flush(tok)
+                    b.ids.push(tok.eos)
+                    continue
+                }
+                b.mark(tok, "[INST]")?
+                // The system text goes before the last user text.
+                if start == 1 && i + 1 == msgs.len() {
+                    b.text(msgs[0].text)
+                    b.text("\n\n")
+                }
+                b.text(m.text)
+                b.mark(tok, "[/INST]")?
+            }
         }
     }
     b.flush(tok)

@@ -4,6 +4,8 @@ namespace llama_blood_server
 
 /// Longest private rest of a prompt. It is read one token per step, so a longer one is slower than a turn of its own.
 pub const REST_MAX: u64 = 256
+/// The same for Inkling 2, which reads the rests in chunks.
+pub const INK_REST_MAX: u64 = 4096
 /// How long an idle engine waits for more requests to batch with the first.
 pub const COALESCE_NS: u64 = 5_000_000
 /// After the oldest request that cannot join has waited this long, no other request may join either.
@@ -31,7 +33,10 @@ pub struct Gen {
     /// The token made last.
     pub last: u32
     pub sampler: Option<bcpp.Sampler>
+    pub sp: bcpp.SampleParams
     pub dec: bcpp.Utf8Decoder
+    pub reader: InkReader
+    pub ignore_eos: bool
     pub filter: Filter
     pub reply: Reply
     /// Bytes of `reply.out` already sent.
@@ -45,7 +50,12 @@ pub struct Engine {
     pub gens: Vec<Gen>
     /// Tokens the running group shares. The graph holds the first `gr.prefix_len` of them.
     pub shared: Vec<u32>
-    pub gr: bcpp.Graph
+    /// The graph of a GGUF model, or Inkling 2. One of these has one element and the other none: Blood changes an element of a
+    /// Vec in place, but not what is inside an enum.
+    pub gr: Vec<bcpp.Graph>
+    /// The other prefix slots, in the graph's order. Empty with one slot.
+    pub parked: Vec<Parked>
+    pub ink: Vec<InkRun>
     /// Request id per row, 0 when free.
     pub slots: Vec<u64>
     pub tail: u32
@@ -63,6 +73,13 @@ pub struct Engine {
     pub kv_saved: u64
     /// The cache was asked for this group's blocks already.
     pub kv_probed: bool
+}
+
+/// A shared prefix that waits in GPU memory while the group runs on another one.
+pub struct Parked {
+    pub toks: Vec<u32>
+    /// The step it was parked after, 0 when it was never used.
+    pub used: u64
 }
 
 /// What a decode step feeds one row.
@@ -100,6 +117,32 @@ pub fn can_join(prompt: [u32], shared: [u32], rest_max: u64) -> bool {
     prompt.len() > shared.len() && prompt.len() - shared.len() <= rest_max && common_prefix(prompt, shared) == shared.len()
 }
 
+/// The parked prefix to run `want` on, or `.None` to stay on `active`: the longest match among those that
+/// lose at most half of their tokens to it, or else the least recently used one. An empty slot, when there
+/// is one, takes `want` instead of a match that would lose more than `REST_MAX` tokens.
+pub fn pick_prefix(active: [u32], parked: [Parked], want: [u32]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let most = common_prefix(active, want)
+    let lost = active.len() - most
+    if 2 * most < active.len() { most = 0 }
+    for i in 0u64..parked.len() {
+        let n = common_prefix(parked[i].toks, want)
+        if n > most && 2 * n >= parked[i].toks.len() {
+            best = .Some(i)
+            most = n
+            lost = parked[i].toks.len() - n
+        }
+    }
+    if most > 0 && lost > REST_MAX {
+        if active.is_empty() { return .None }
+        for i in 0u64..parked.len() { if parked[i].toks.is_empty() { return .Some(i) } }
+    }
+    if most > 0 || active.is_empty() || parked.is_empty() { return best }
+    let old: u64 = 0
+    for i in 1u64..parked.len() { if parked[i].used < parked[old].used { old = i } }
+    .Some(old)
+}
+
 pub fn Engine.find(en: Engine, id: u64) -> Option<u64> {
     for i in 0u64..en.gens.len() { if en.gens[i].id == id { return .Some(i) } }
     .None
@@ -129,18 +172,19 @@ pub fn Engine.add(mut en: Engine, id: u64, api: Api, move a: Ask, created: i64) 
     let req_limit = if a.max_tokens == 0 { std.u32.MAX } else { a.max_tokens }
     let limit = context_room(a.prompt.len(), req_limit, en.trained)?
     let sampler: Option<bcpp.Sampler> = .None
-    if !a.sp.is_plain_greedy() {
+    if en.ink.is_empty() && !a.sp.is_plain_greedy() {
         let s = bcpp.Sampler.new(a.sp)
         for t in a.prompt { s.accept(t) }
         sampler = .Some(move s)
     }
     let reply = Reply.new(api, a.stream, a.usage, "${en.boot}_$id", en.host.model, created, a.prompt.len())
+    reply.think = a.think
     reply.begin()
     en.gens.push(Gen {
         id: id, phase: Phase.Waiting,
         limit: limit,
         prompt: a.prompt.clone(),
-        arrived: std.perf.now_ns(), slot: 0, fed: 0, last: 0, sampler: move sampler, dec: bcpp.Utf8Decoder.new(),
+        arrived: std.perf.now_ns(), slot: 0, fed: 0, last: 0, sampler: move sampler, sp: a.sp, dec: bcpp.Utf8Decoder.new(), reader: InkReader.new(), ignore_eos: a.ignore_eos && en.ink.len() > 0,
         filter: Filter.new(a.stops.clone(), a.tools, a.names.clone()), reply: move reply, sent: 0, seen: 0,
     })
 }
@@ -193,7 +237,7 @@ priv fn Engine.step(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Std
 }
 
 /// Starts the oldest request and those that fit with it. False while it still waits for company.
-priv fn Engine.start_group(mut en: Engine, now: u64) -> bool {
+priv fn Engine.start_group(mut en: Engine, now: u64) -> bool needs { bcpp.GpuSys } {
     let waiting: Vec<u64> = []
     let prompts: Vec<Vec<u32>> = []
     for i in 0u64..en.gens.len() {
@@ -205,16 +249,32 @@ priv fn Engine.start_group(mut en: Engine, now: u64) -> bool {
     if waiting.is_empty() || now - en.gens[waiting[0]].arrived < COALESCE_NS { return false }
     let (picked, share) = plan_group(prompts, en.slots.len(), en.rest_max())
     // Keep the part of the cache that this group needs too.
-    let had = en.gr.prefix_len.to_u64()
-    let keep = std.num.min(common_prefix(en.shared, prompts[0]), std.num.min(share, had))
-    en.gr.truncate(keep.to_u32()) ?? en.gr.reset()
+    if en.gr.len() > 0 {
+        en.use_prefix(prompts[0].view_of()[0..share])
+        let had = en.gr[0].prefix_len.to_u64()
+        let keep = std.num.min(common_prefix(en.shared, prompts[0]), std.num.min(share, had))
+        en.gr[0].truncate(keep.to_u32()) ?? en.gr[0].reset()
+    }
     en.shared = prompts[0].view_of()[0..share].to_vec()
-    en.kv_group(en.gr.prefix_len.to_u64())
+    if en.ink.len() > 0 { en.ink[0].turn(en.shared, en.slots.len()) } else { en.kv_group(en.gr[0].prefix_len.to_u64()) }
     for p in picked { en.place(waiting[p]) }
     true
 }
 
-priv fn Engine.rest_max(en: Engine) -> u64 { std.num.min(REST_MAX, en.tail.to_u64()) }
+/// Swaps in the prefix slot that `want` runs on. Only between groups, when no row reads the shared cache.
+priv fn Engine.use_prefix(mut en: Engine, want: [u32]) {
+    if en.parked.is_empty() { return }
+    let held = en.shared.view_of()[0..en.gr[0].prefix_len.to_u64()].to_vec()
+    let .Some(i) = pick_prefix(held, en.parked, want) else { return }
+    en.shared = en.parked[i].toks.clone()
+    en.parked[i] = Parked { toks: held, used: if held.is_empty() { 0 } else { en.steps } }
+    en.gr[0].swap_prefix(i, en.shared.len().to_u32())
+    // Blocks of this prefix that are on disk already are found there again.
+    en.kv_saved = 0
+}
+
+/// Of the private tokens of Inkling 2, half stay for the reply.
+priv fn Engine.rest_max(en: Engine) -> u64 { if en.ink.len() > 0 { std.num.min(INK_REST_MAX, en.tail.to_u64() / 2) } else { std.num.min(REST_MAX, en.tail.to_u64()) } }
 
 /// Lets waiting requests join the running group, oldest first.
 priv fn Engine.join(mut en: Engine, now: u64) {
@@ -245,11 +305,12 @@ priv fn Engine.place(mut en: Engine, i: u64) {
 }
 
 priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
-    if en.gr.prefix_len.to_u64() < en.shared.len() { en.kv_load() }
-    let have = en.gr.prefix_len.to_u64()
+    if en.ink.len() > 0 { return en.ink_compute()? }
+    if en.gr[0].prefix_len.to_u64() < en.shared.len() { en.kv_load() }
+    let have = en.gr[0].prefix_len.to_u64()
     if have < en.shared.len() {
         let to = std.num.min(en.shared.len(), have + bcpp.PREFILL_CHUNK.to_u64())
-        en.gr.prefill(en.shared.view_of()[have..to])?
+        en.gr[0].prefill(en.shared.view_of()[have..to])?
         return
     }
     let rows: u64 = 0
@@ -265,8 +326,8 @@ priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.
         f.pos[g.slot] = at.to_u32()
         f.tail[g.slot] = g.fed + 1
     }
-    en.gr.set_rows(rows.to_u32())?
-    let best = en.gr.decode_step(f.tok, f.pos, f.tail, rows.to_u32())?
+    en.gr[0].set_rows(rows.to_u32())?
+    let best = en.gr[0].decode_step(f.tok, f.pos, f.tail, rows.to_u32())?
     for i in 0u64..en.gens.len() {
         if en.gens[i].phase != Phase.Running { continue }
         en.gens[i].fed += 1
@@ -275,12 +336,44 @@ priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.
         let slot = en.gens[i].slot
         let t = best[slot]
         if en.gens[i].sampler is .Some(_) {
-            let row = en.gr.logits_row(slot.to_u32())?
+            let row = en.gr[0].logits_row(slot.to_u32())?
             t = draw(mut en.gens[i], mut row)?
         }
         en.accept(i, t)
     }
 }
+
+/// The same for Inkling 2. One step reads a chunk of the shared tokens, or it reads the private tokens of new requests and then
+/// makes tokens for all.
+priv fn Engine.ink_compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    if !en.ink[0].read_on(en.shared)? { return }
+    let base = en.shared.len()
+    let agents: Vec<u32> = []
+    let own: Vec<Vec<u32>> = []
+    for i in 0u64..en.gens.len() {
+        if en.gens[i].phase != Phase.Running || en.gens[i].fed > 0 { continue }
+        let rest = en.gens[i].prompt.view_of()[base..].to_vec()
+        // Long texts run one after another, so that the others need not wait for all of them.
+        if agents.len() > 0 && std.num.max(rest.len(), own[0].len()) > REST_MAX { break }
+        let s = en.gens[i].slot
+        en.ink[0].gr.sample(s, bcpp.InkDraw.of(en.gens[i].sp)?)?
+        en.ink[0].crew.lanes[s] = bcpp.InkLane { agent: s.to_u32(), token: rest[rest.len() - 1], pos: base + rest.len() - 1, room: en.gens[i].limit.to_u64() }
+        en.gens[i].fed = rest.len().to_u32()
+        agents.push(s.to_u32())
+        own.push(rest)
+    }
+    if agents.len() > 0 { en.ink[0].gr.fill_agents(agents, own, base)? }
+    // The rows of requests that ended or whose client left.
+    for s in 0u64..en.slots.len() { if en.slots[s] == 0 { en.ink[0].crew.lanes[s].room = 0 } }
+    let made = en.ink[0].round()?
+    for i in 0u64..en.gens.len() {
+        if en.gens[i].phase != Phase.Running { continue }
+        for o in made[en.gens[i].slot] { if en.gens[i].phase == Phase.Running { en.accept(i, o.pick) } }
+    }
+}
+
+/// Keeps the prompt on the SSD once nobody waits.
+pub fn Engine.idle(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } { if en.ink.len() > 0 && en.gens.is_empty() { en.ink[0].save() } }
 
 priv fn draw(mut g: Gen, mut row: Vec<f32>) -> u32 fails { bcpp.GpuError } {
     let t: u32 = 0
@@ -294,14 +387,19 @@ priv fn draw(mut g: Gen, mut row: Vec<f32>) -> u32 fails { bcpp.GpuError } {
 
 /// Adds token `t` to the reply of request `i`, and ends the reply when it is over.
 priv fn Engine.accept(mut en: Engine, i: u64, t: u32) {
-    if en.host.tok.is_eog(t) {
+    if en.host.tok.is_eog(t) && !en.gens[i].ignore_eos {
         en.end(i, Finish.Stop)
         return
     }
     en.gens[i].last = t
     en.gens[i].reply.made += 1
-    let text = en.gens[i].dec.push(en.host.tok.token_bytes(t))
-    let evs = en.gens[i].filter.push(text)
+    let evs: Vec<Ev> = []
+    if en.ink.len() > 0 && en.host.tok.special.contains(t) {
+        en.ink_mark(i, t)
+    } else {
+        let text = en.gens[i].dec.push(en.host.tok.token_bytes(t))
+        evs = if en.ink.len() > 0 { en.gens[i].reader.text(mut en.gens[i].filter, text) } else { en.gens[i].filter.push(text) }
+    }
     for ev in evs { en.gens[i].reply.event(ev) }
     if en.gens[i].filter.hit.clone() is .Some(s) {
         en.end(i, Finish.StopString(s))
@@ -310,8 +408,16 @@ priv fn Engine.accept(mut en: Engine, i: u64, t: u32) {
     }
 }
 
+/// Token `t` of Inkling 2 ends a part of the reply, or begins one.
+priv fn Engine.ink_mark(mut en: Engine, i: u64, t: u32) {
+    let text = en.gens[i].dec.finish()
+    for ev in en.gens[i].reader.text(mut en.gens[i].filter, text) { en.gens[i].reply.event(ev) }
+    for ev in en.gens[i].reader.mark(mut en.gens[i].filter, en.ink[0].marks, t) { en.gens[i].reply.event(ev) }
+}
+
 /// Ends request `i` and frees its row. The reply stays until the client has it.
 priv fn Engine.end(mut en: Engine, i: u64, why: Finish) {
+    if en.ink.len() > 0 { en.ink_mark(i, 0) }
     let tail = en.gens[i].dec.finish()
     let evs = en.gens[i].filter.push(tail)
     for ev in evs { en.gens[i].reply.event(ev) }
@@ -328,7 +434,7 @@ priv fn Engine.fail_running(mut en: Engine, message: str) {
         if en.gens[i].phase == Phase.Running { en.end(i, Finish.Error(message.clone())) }
     }
     en.shared = []
-    en.gr.reset()
+    if en.ink.len() > 0 { en.ink[0].reset() } else { en.gr[0].reset() }
     en.kv_group(0)
 }
 
@@ -345,13 +451,13 @@ priv fn Engine.kv_group(mut en: Engine, kept: u64) {
 priv fn Engine.kv_load(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } {
     if !en.kv.on() || en.kv_probed { return }
     en.kv_probed = true
-    let have = en.gr.prefix_len.to_u64()
+    let have = en.gr[0].prefix_len.to_u64()
     let n = KV_BLOCK.to_u64()
     if have % n != 0 { return }
     let t0 = std.perf.now_ns()
     let b = have / n
     while b < en.kv_keys.len() {
-        match en.kv.load(mut en.gr, b, en.kv_keys[b]) {
+        match en.kv.load(mut en.gr[0], b, en.kv_keys[b]) {
             .Hit => b += 1
             .Miss => break
             .Bad(why) => {
@@ -375,11 +481,11 @@ priv fn Engine.kv_load(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.
 /// Saves the next full block of `shared` that is in the GPU cache, or all of them when `all`.
 priv fn Engine.kv_save(mut en: Engine, all: bool) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } {
     if !en.kv.on() { return }
-    let ready = std.num.min(en.gr.prefix_len.to_u64() / KV_BLOCK.to_u64(), en.kv_keys.len())
+    let ready = std.num.min(en.gr[0].prefix_len.to_u64() / KV_BLOCK.to_u64(), en.kv_keys.len())
     let saved: u64 = 0
     while en.kv_saved < ready {
         let b = en.kv_saved
-        match en.kv.save(en.gr, b, en.kv_keys[b]) {
+        match en.kv.save(en.gr[0], b, en.kv_keys[b]) {
             .Saved => saved += 1
             .Had => {}
             .NoRoom => {

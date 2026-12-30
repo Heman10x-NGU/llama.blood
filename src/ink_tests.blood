@@ -1,0 +1,285 @@
+namespace bcpp
+
+test "Windows rejects Inkling 2 before reading weights or looking up kernels" {
+    if std.os.target() is .Windows {
+        provide { GpuSys, std.sys.Host } {
+            let g = Gpu.open()?
+            let msg = try {
+                let _m = InkModel.open(g, "missing-inkling-model", "", false)?
+                "accepted"
+            } catch { GpuError { message } => message }
+            assert msg == "Inkling 2 models are not supported on Windows yet"
+        }
+    }
+}
+
+priv const F32_4: str = "{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]}"
+
+/// The error of a header with this text and 16 bytes of data, or empty when it is good.
+priv fn header_error(text: str) -> str {
+    try {
+        let _n = ink_parse_header(std.bytes.of_str(text), 16)?
+        ""
+    } catch { GpuError { message } => message }
+}
+
+test "a safetensors header must cover the data once" {
+    assert header_error("{\"a\":$F32_4}") == ""
+    assert header_error("{\"__metadata__\":{\"format\":\"pt\"},\"a\":$F32_4}") == ""
+    assert header_error("{\"a\":{\"dtype\":\"U8\",\"shape\":[12],\"data_offsets\":[4,16]},\"b\":{\"dtype\":\"BF16\",\"shape\":[1,2],\"data_offsets\":[0,4]}}") == ""
+    assert header_error("{}") == "the tensors end at byte 0, but the file has 16 bytes of data"
+    assert header_error("{\"a\":{\"dtype\":\"U8\",\"shape\":[8],\"data_offsets\":[8,16]}}") == "the tensors leave a gap or overlap at byte 0"
+    assert header_error("{\"a\":$F32_4,\"b\":{\"dtype\":\"U8\",\"shape\":[8],\"data_offsets\":[8,16]}}") == "the tensors leave a gap or overlap at byte 16"
+}
+
+test "a safetensors header with a bad tensor is refused" {
+    assert header_error("{\"a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,12]}}") == "tensor a has bad data offsets"
+    assert header_error("{\"a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[16,0]}}") == "tensor a has bad data offsets"
+    assert header_error("{\"a\":{\"dtype\":\"F32\",\"shape\":[8],\"data_offsets\":[0,32]}}") == "tensor a has bad data offsets"
+    assert header_error("{\"a\":{\"dtype\":\"I4\",\"shape\":[4],\"data_offsets\":[0,16]}}") == "tensor a has the unknown type I4"
+    assert header_error("{\"a\":{\"dtype\":\"F32\",\"shape\":[0],\"data_offsets\":[0,0]}}") == "tensor a has a bad shape"
+    assert header_error("{\"a\":{\"dtype\":\"F32\",\"shape\":[1000000000,1000000000,1000000000],\"data_offsets\":[0,16]}}") == "tensor a has a bad shape"
+    assert header_error("{\"a\":$F32_4,\"a\":$F32_4}") == "tensor a is listed twice"
+    assert header_error("{\"a\":{\"dtype\":\"F32\",\"shape\":[-4],\"data_offsets\":[0,16]}}") == "the safetensors header is not valid JSON"
+    assert header_error("{\"a\":$F32_4") == "the safetensors header is not valid JSON"
+    assert header_error("[1]") == "the safetensors header is not valid JSON"
+}
+
+test "effort names have the values of the chat template" {
+    assert ink_effort("none")? == "0" && ink_effort("minimal")? == "0.1" && ink_effort("low")? == "0.2" && ink_effort("medium")? == "0.7"
+    assert ink_effort("")? == "0.9" && ink_effort("high")? == "0.9" && ink_effort("xhigh")? == "0.99" && ink_effort("max")? == "0.99"
+    let refused = try {
+        let _e = ink_effort("huge")?
+        false
+    } catch { GpuError { .. } => true }
+    assert refused
+}
+
+test "a snapshot belongs to one model, one text, and one length" {
+    let id: [u8; 32] = [7u8; 32]
+    let ids: Vec<u32> = [i for i in 0u32..600]
+    let key = ink_snap_key(id, ids)
+    let head = ink_snap_head(key, 600, 5000, [11u64, 12u64])
+    assert head.len() == 104
+    assert ink_snap_check(head, key, 600, 5000)? == [11u64, 12u64]
+    let other: [u8; 32] = [8u8; 32]
+    assert snap_error(head, ink_snap_key(other, ids), 600) == "wrong header"
+    assert snap_error(head, ink_snap_key(id, ids[0..599]), 600) == "wrong header"
+    assert snap_error(head, key, 599) == "wrong header"
+    assert snap_error(head[0..103], key, 600) == "short header"
+    for i in 0u64..104 {
+        let bad = head.clone()
+        bad[i] = bad[i] ^ 1u8
+        assert snap_error(bad, key, 600) == "wrong header"
+    }
+}
+
+test "a snapshot has all FULL positions, 1,024 SWA positions, and 3 of each convolution" {
+    assert ink_snap_bytes(1, false) == 4096 * 48 + 13312 * 48
+    assert ink_snap_bytes(1024, false) == 4096 * 48 * 1024 + 13312 * 48 * 3
+    assert ink_snap_bytes(1024, true) == ink_snap_bytes(1024, false) + 20480 * 1024
+    assert ink_snap_bytes(32768, true) == ink_snap_bytes(32768, false) + 20480 * 2048
+    assert ink_snap_bytes(32768, false) == 4096 * (8 * 32768 + 40 * 1024) + 13312 * 48 * 3
+}
+
+priv fn snap_error(head: [u8], key: [u8; 32], n: u64) -> str {
+    try {
+        let _d = ink_snap_check(head, key, n, 5000)?
+        ""
+    } catch { GpuError { message } => message }
+}
+
+priv fn row(pick: u32, pick_z: f32, next_z: f32) -> InkOut { InkOut { id: pick, id2: 0, top: pick_z, top2: 0.0f32, pick, pick_z, next_z, sum: 0.0f32 } }
+
+priv fn picks(v: Vec<InkOut>) -> Vec<u32> { [x.pick for x in v] }
+
+test "guesses stay up to the first wrong one, and the model's own token follows" {
+    let rows = [row(5, 2.0f32, 2.0f32), row(6, 3.0f32, 3.0f32), row(7, 1.0f32, 0.5f32), row(8, 4.0f32, 0.0f32)]
+    assert picks(ink_accept(rows, [5u32, 6, 7], .Exact).made) == [5u32, 6, 7, 8]
+    assert picks(ink_accept(rows, [5u32, 9, 7], .Exact).made) == [5u32, 6]
+    assert picks(ink_accept(rows, [9u32, 6, 7], .Exact).made) == [5u32]
+    let none: Vec<u32> = []
+    assert picks(ink_accept(rows[0..1], none, .Exact).made) == [5u32]
+    // Lax also keeps a guess whose logit is not below that of the draw. The third guess is below.
+    let lax = [row(5, 2.0f32, 2.5f32), row(6, 3.0f32, 3.0f32), row(7, 1.0f32, 0.5f32), row(8, 4.0f32, 0.0f32)]
+    assert picks(ink_accept(lax, [1u32, 6, 3], .Lax).made) == [1u32, 6, 7]
+    assert ink_accept(lax, [1u32, 6, 3], .Lax).made[0].pick_z == 2.5f32
+    assert picks(ink_accept(lax, [1u32, 6, 3], .Exact).made) == [5u32]
+}
+
+/// A row whose next token has the chance `p` and is `behind` the draw, token 5.
+priv fn racing(p: f64, behind: f64) -> InkOut { InkOut { p, behind, ..row(5, 2.0f32, 1.0f32) } }
+
+test "a soft guess stays when its head start covers what it is behind" {
+    // Without anything after it, a guess has the head start of the flag, here 0.35 nats. A likely guess after it adds to that.
+    let two = [racing(0.5, 0.4), racing(0.9, 0.3), row(8, 4.0f32, 0.0f32)]
+    let start = head_starts(two, 2, 0.35)
+    let after = 1.0 + 0.9 * (std.f64.exp(0.35) - 1.0)
+    assert std.f64.abs(start[1] - 0.35) < 1e-6 && std.f64.abs(start[0] - 0.35 - std.f64.ln(after)) < 1e-6
+    let kept = ink_accept(two, [1u32, 2], .Soft(0.35f32))
+    assert picks(kept.made) == [1u32, 2, 8]
+    assert std.f64.abs(kept.nats - ink_nats(0.5, start[0]) - ink_nats(0.9, start[1])) < 1e-6
+    // The same guess alone stays out, and still counts. At 0 nats only the model's own tokens stay.
+    let alone = ink_accept([two[0], two[2]], [1u32], .Soft(0.35f32))
+    assert picks(alone.made) == [5u32] && alone.nats > 0.0
+    let zero = ink_accept(two, [1u32, 2], .Soft(0.0f32))
+    assert picks(zero.made) == [5u32] && zero.nats == 0.0
+    // An agent that takes the best token has no chances, so nothing changes for it.
+    assert picks(ink_accept([row(5, 2.0f32, 1.9f32), row(8, 4.0f32, 0.0f32)], [1u32], .Soft(2.0f32)).made) == [5u32]
+}
+
+test "soft rounds move the distribution as far as they say" {
+    // One guess of token 0 in a race of three. How often each token wins must match the tilted probabilities.
+    let d = InkDraw { temperature: 1.0f32, top_k: 3, top_p: 1.0f32, min_p: 0.0f32, seed: 9 }
+    let from = [Cand { id: 0, logit: 0.0f32, p: 0.0f32 }, Cand { id: 1, logit: 1.0f32, p: 0.0f32 }, Cand { id: 2, logit: 0.5f32, p: 0.0f32 }]
+    let p = 1.0 / (1.0 + std.f64.exp(1.0) + std.f64.exp(0.5))
+    let won = 0.0f64
+    let nats = 0.0f64
+    for pos in 0u64..40_000 {
+        let k = ink_draw(from, d, pos)
+        let behind = d.score(from[k].logit, pos, from[k].id) - d.score(0.0f32, pos, 0)
+        let got = ink_accept([InkOut { p, behind, ..row(from[k].id, from[k].logit, 0.0f32) }, row(8, 4.0f32, 0.0f32)], [0u32], .Soft(0.6f32))
+        nats += got.nats
+        if got.made[0].pick == 0 { won += 1.0 }
+    }
+    let grown = p * std.f64.exp(0.6)
+    let want = grown / (1.0 - p + grown)
+    assert std.f64.abs(won / 40_000.0 - want) < 0.012
+    let kl = want * std.f64.ln(want / p) + (1.0 - want) * std.f64.ln((1.0 - want) / (1.0 - p))
+    assert std.f64.abs(nats / 40_000.0 - kl) < 1e-5
+}
+
+test "a round checks sure guesses, and doubtful ones only when they are cheap" {
+    let p = InkPace.new(4096)
+    let sure: Vec<InkGuess> = [InkGuess { id: i, sure: 0.99f32 } for i in 0u32..7]
+    let unsure: Vec<InkGuess> = [InkGuess { id: i, sure: 0.1f32 } for i in 0u32..7]
+    assert p.choose([sure.clone()], [7u64]) == [7u64]
+    assert p.choose([sure.clone()], [3u64]) == [3u64]
+    assert p.choose([unsure.clone()], [7u64]) == [0u64]
+    let both = p.choose([sure.clone(), unsure.clone()], [7u64, 7])
+    assert both[0] == 7 && both[1] <= 1
+    // The drafter can be too sure, or not sure enough.
+    for _i in 0u64..400 { p.saw_guess(0.99, false) }
+    assert p.choose([sure.clone()], [7u64]) == [0u64]
+    for _i in 0u64..400 { p.saw_guess(0.1, true) }
+    assert p.choose([unsure.clone()], [7u64])[0] > 0
+}
+
+test "the time of a step is learned, and lies between that of its neighbors" {
+    let p = InkPace.new(0)
+    assert p.step_ms(1) == 5.2 && p.step_ms(16) == 14.5 && p.step_ms(128) == 25.5 && p.step_ms(512) == 43.0
+    assert p.step_ms(24) > p.step_ms(16) && p.step_ms(24) < p.step_ms(32)
+    for _i in 0u64..60 { p.saw_step(16, 20.0) }
+    assert std.num.max(p.step_ms(16) - 20.0, 20.0 - p.step_ms(16)) < 0.1
+    // A slower step says something about the others too, but less.
+    assert p.step_ms(1) > 5.2 && p.step_ms(1) / 5.2 < p.step_ms(16) / 14.5
+    // Another prefix keeps that.
+    let before = p.step_ms(1)
+    p.turn(32768)
+    assert p.step_ms(1) > before && p.step_ms(1) < before * 1.25
+}
+
+test "filters keep the tokens that the sampler of the other models keeps" {
+    let rng = std.rand.seeded(3)
+    let settled: u64 = 0
+    for _t in 0u64..60 {
+        let spread = 1.0 + 6.0 * rng.unit()
+        let logits: Vec<f32> = [((rng.unit() + rng.unit() + rng.unit() - 1.5) * spread * 4.0).to_f32() for _i in 0u64..500]
+        let sum = 0.0f64
+        for x in logits { sum += std.f64.exp(x.to_f64() - 30.0) }
+        for d in [
+            InkDraw { temperature: 0.7f32, top_k: 40, top_p: 0.95f32, min_p: 0.05f32, seed: 1 }, InkDraw { temperature: 1.0f32, top_k: 0, top_p: 0.9f32, min_p: 0.0f32, seed: 1 },
+            InkDraw { temperature: 1.3f32, top_k: 0, top_p: 1.0f32, min_p: 0.02f32, seed: 1 }, InkDraw { temperature: 1.0f32, top_k: 200, top_p: 0.99f32, min_p: 0.0f32, seed: 1 },
+        ] {
+            let want = Sampler.new(SampleParams { temperature: d.temperature, top_k: d.top_k, top_p: d.top_p, min_p: d.min_p, repeat_penalty: 1.0f32, repeat_last_n: 64, seed: 0 }).dist(mut logits.clone())?
+            let all = top(logits, 500)
+            assert ink_keep(all, sum, d, true) is .Some(n) && n == want.len()
+            // 64 tokens give the same answer, or none.
+            if ink_keep(all[0..64], sum, d, false) is .Some(m) {
+                assert m == want.len()
+                settled += 1
+            } else { assert want.len() > 64 || d.top_k > 64 }
+        }
+    }
+    assert settled > 60
+}
+
+test "draws with filters follow the probabilities, and depend on the seed and the position alone" {
+    let from = [Cand { id: 11, logit: 2.0f32, p: 0.0f32 }, Cand { id: 7, logit: 1.0f32, p: 0.0f32 }, Cand { id: 200000, logit: 0.0f32, p: 0.0f32 }]
+    let d = InkDraw { temperature: 0.8f32, top_k: 3, top_p: 1.0f32, min_p: 0.0f32, seed: 42 }
+    let n: Vec<f64> = [0.0f64, 0.0, 0.0]
+    for pos in 0u64..40_000 { n[ink_draw(from, d, pos)] += 1.0 }
+    let w: Vec<f64> = [std.f64.exp(2.0 / 0.8), std.f64.exp(1.0 / 0.8), 1.0f64]
+    let off = 0.0f64
+    for i in 0u64..3 {
+        let want = 40_000.0 * w[i] / (w[0] + w[1] + w[2])
+        off += (n[i] - want) * (n[i] - want) / want
+    }
+    // Chi square with 2 degrees of freedom: 13.8 has a chance of 0.1%.
+    assert off < 13.8
+    let swapped = [from[2], from[0], from[1]]
+    for pos in 0u64..100 { assert swapped[ink_draw(swapped, d, pos)].id == from[ink_draw(from, d, pos)].id }
+}
+
+test "the speculation flags" {
+    let off = ink_spec_flags("/m/Ink", "", "", "")?
+    assert(off.0 is .Off && off.1 == "")
+    let on = ink_spec_flags("/m/Ink/", "dflash2", "", "")?
+    assert(on.0 is .Exact && on.1 == "/m/Ink-DFlash2")
+    let lax = ink_spec_flags("/m/Ink", "dflash2", "/d", "mze")?
+    assert(lax.0 is .Lax && lax.1 == "/d")
+    assert ink_spec("sb")? is .Soft(t) && t == 0.35f32
+    assert ink_spec("sb:0.6")? is .Soft(t) && t == 0.6f32
+    for bad in ["sb:", "sb:-1", "sb:9", "sb:x"] { assert((try ink_spec(bad)) is .Err(_)) }
+    assert((try ink_spec_flags("/m/Ink", "", "", "ze")) is .Err(_))
+    assert((try ink_spec_flags("/m/Ink", "eagle", "", "")) is .Err(_))
+    assert((try ink_spec_flags("/m/Ink", "dflash2", "", "fast")) is .Err(_))
+}
+
+/// Tokens 0 to n - 1.
+priv fn counted(n: u64) -> Vec<u32> { [i.to_u32() for i in 0u64..n] }
+
+/// The first `n` of `counted`, then others.
+priv fn branch(n: u64, more: u64) -> Vec<u32> {
+    let v = counted(n)
+    for i in 0u64..more { v.push(100_000 + i.to_u32()) }
+    v
+}
+
+test "a prompt goes on from the tokens that the caches hold" {
+    let h = InkHeld.new()
+    let all = counted(6000)
+    for at in [0u64, 2000, 4000] {
+        if at > 0 { h.marks.push(InkMark { len: at, low: h.low, history: [(at / 1000).to_u8()] }) }
+        h.add(all[at..at + 2000])
+    }
+    assert h.ids.len() == 6000 && h.low == 5988 && h.near == 1904
+    // The same text, longer or not.
+    assert h.turn(counted(7000)) is .None && h.ids.len() == 6000
+    assert h.turn(all) is .None && h.ids.len() == 6000
+    // Up to 9 tokens back, the convolution history is still there. The ring does not grow by that.
+    assert h.turn(branch(5995, 5)) is .None && h.ids.len() == 5995
+    assert h.turn(branch(5991, 5)) is .None && h.ids.len() == 5991
+    // Further back it starts from a mark, and the mark at 2,000 is too old: its window begins before the ring does.
+    let back = h.turn(branch(5990, 50))
+    assert (back ?? []) == [4u8] && h.ids.len() == 4000 && h.low == 3988 && h.marks.len() == 1
+    // The drafter's ring lost what the 6,000 tokens wrote over, until 2,048 new tokens replace it.
+    assert h.ring == 3952 && !h.whole()
+    h.add(branch(5990, 50)[4000..6040])
+    assert h.ids.len() == 6040 && h.near == 1944
+    assert h.ring == 3992 && h.whole()
+    // Before all marks, everything runs again.
+    assert h.turn(branch(3999, 9)) is .None && h.ids.len() == 0 && h.marks.len() == 0 && h.near == 0
+}
+
+test "few new tokens keep the older convolution history, and a snapshot has only what it needs" {
+    let h = InkHeld.new()
+    h.add(counted(100))
+    h.add([1u32, 2])
+    assert h.low == 88
+    for _i in 0u64..5 { h.add([1u32, 2]) }
+    assert h.ids.len() == 112 && h.low == 96
+    h.loaded(counted(5000))
+    assert h.turn(counted(5000)) is .None && h.ids.len() == 5000
+    assert h.turn(branch(4999, 3)) is .None && h.ids.len() == 0
+}

@@ -1,0 +1,126 @@
+/// Inkling 2 behind the scheduler: its caches, its rounds, and the parts of its replies.
+namespace llama_blood_server
+
+/// Tokens of prefill that a new snapshot must save. Loading a file takes about as long as this many tokens.
+priv const SNAP_GAIN: u64 = 2048
+/// Convolution histories to keep. Each takes 7 MB.
+priv const MARKS: u64 = 4
+
+/// The tokens that Inkling 2 marks the parts of a reply with.
+@derive(Copy)
+pub struct InkMarks { pub text: u32, pub think: u32, pub call: u32 }
+
+/// The part of the reply that the model writes now. The name of a role or of a tool comes before the mark of a part.
+@derive(Copy, Eq)
+pub enum InkPart { Name, Text, Think, Call }
+
+pub fn ink_marks(tok: bcpp.Tokenizer) -> InkMarks fails { bcpp.GpuError } {
+    let ids: Vec<u32> = []
+    for name in ["<|content_text|>", "<|content_thinking|>", "<|content_invoke_tool_json|>"] {
+        let .Some(id) = tok.special_id(name) else { fail bcpp.GpuError { message: "this vocabulary has no special token $name" } }
+        ids.push(id)
+    }
+    InkMarks { text: ids[0], think: ids[1], call: ids[2] }
+}
+
+/// A reply of Inkling 2 as it is read: the part, and the text of a call so far.
+pub struct InkReader { part: InkPart, call: str }
+
+pub fn InkReader.new() -> InkReader { InkReader { part: InkPart.Name, call: "" } }
+
+/// Adds `text` to the part that is open.
+pub fn InkReader.text(mut r: InkReader, mut f: Filter, text: str) -> Vec<Ev> {
+    if text.is_empty() { return [] }
+    match r.part {
+        .Name => []
+        .Text => f.push(text)
+        .Think => [Ev.Think(text.clone())]
+        .Call => {
+            r.call.push(text)
+            []
+        }
+    }
+}
+
+/// Ends the open part, and begins the one that the token `t` marks. Every other token ends a part too.
+pub fn InkReader.mark(mut r: InkReader, mut f: Filter, m: InkMarks, t: u32) -> Vec<Ev> {
+    let out: Vec<Ev> = []
+    if r.part == InkPart.Text { out = f.finish() }
+    if r.part == InkPart.Call {
+        let raw = std.mem.take(mut r.call)
+        // A call that was cut off, or that is not JSON, is shown as it is.
+        if parse_call(raw) is .Some(c) { out.push(c) } else if !raw.is_empty() { out.push(Ev.Text(raw)) }
+    }
+    r.part = if t == m.text { InkPart.Text } else if t == m.think { InkPart.Think } else if t == m.call { InkPart.Call } else { InkPart.Name }
+    out
+}
+
+/// What Engine needs to run Inkling 2.
+pub struct InkRun {
+    pub gr: bcpp.InkGraph
+    pub crew: bcpp.InkCrew
+    pub marks: InkMarks
+    snaps: bcpp.InkSnaps
+    held: bcpp.InkHeld
+    /// The files were asked for the prefix of this group already.
+    asked: bool
+}
+
+pub fn InkRun.new(move gr: bcpp.InkGraph, move snaps: bcpp.InkSnaps, marks: InkMarks, spec: bcpp.InkSpec) -> InkRun {
+    InkRun { gr: move gr, crew: bcpp.InkCrew.new(0, spec, 0), marks, snaps: move snaps, held: bcpp.InkHeld.new(), asked: false }
+}
+
+/// Prepares for a group of up to `agents` requests that share the tokens `shared`.
+pub fn InkRun.turn(mut r: InkRun, shared: [u32], agents: u64) needs { bcpp.GpuSys } {
+    if r.held.turn(shared) is .Some(history) { if (try r.gr.rewind(history)) is .Err(_) { r.held = bcpp.InkHeld.new() } }
+    r.asked = false
+    // What the rounds of the last group learned about the GPU and the drafter stays.
+    let crew = bcpp.InkCrew.new(shared.len(), r.crew.spec, 0)
+    r.crew.pace.turn(shared.len())
+    crew.pace = r.crew.pace.clone()
+    r.crew = move crew
+    for a in 0u64..agents { r.crew.lanes.push(bcpp.InkLane { agent: a.to_u32(), token: 0, pos: 0, room: 0 }) }
+}
+
+/// Forgets what the caches hold, after an error.
+pub fn InkRun.reset(mut r: InkRun) {
+    r.held = bcpp.InkHeld.new()
+    for a in 0u64..r.crew.lanes.len() { r.crew.lanes[a].room = 0 }
+}
+
+/// Reads one more chunk of `shared`, first from a file when there is one. Returns whether that was all.
+pub fn InkRun.read_on(mut r: InkRun, shared: [u32]) -> bool needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } fails { bcpp.GpuError } {
+    if !r.asked {
+        r.asked = true
+        if r.snaps.longest(shared) > r.held.ids.len() {
+            r.held = bcpp.InkHeld.new()
+            let n = r.snaps.load(r.gr, shared)
+            r.held.loaded(shared[0..n])
+        }
+    }
+    let from = r.held.ids.len()
+    if from == shared.len() { return true }
+    let to = std.num.min(shared.len(), from + bcpp.INK_FILL_ROWS)
+    // The next prompt may leave this one near its end, and then goes on from here.
+    if from > 0 && shared.len() - from <= 3072 {
+        r.held.marks.push(bcpp.InkMark { len: from, low: r.held.low, history: r.gr.history()? })
+        if r.held.marks.len() > MARKS { let _old = try r.held.marks.remove(0) }
+    }
+    r.gr.fill(bcpp.INK_PREFIX, 0, shared[0..to], from, bcpp.INK_FILL)?
+    r.held.add(shared[from..to])
+    to == shared.len()
+}
+
+/// Keeps the prefix in a file when that saves the next start enough time.
+pub fn InkRun.save(mut r: InkRun) needs { bcpp.GpuSys, std.sys.Fs, std.sys.Stdio } {
+    let n = r.held.ids.len()
+    if n < r.snaps.longest(r.held.ids) + SNAP_GAIN || !r.held.whole() { return }
+    try {
+        if r.snaps.save(r.gr, r.held.ids)? { std.sys.Stdio.eprintln("kv cache: saved $n tokens, ${r.snaps.count()} files") }
+    } catch { bcpp.GpuError { message } => std.sys.Stdio.eprintln("kv cache: $message") }
+}
+
+pub fn InkRun.round(mut r: InkRun) -> Vec<Vec<bcpp.InkOut>> needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
+    r.gr.ring_from = r.held.ring
+    r.crew.round(mut r.gr)?
+}

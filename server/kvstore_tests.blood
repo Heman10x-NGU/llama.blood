@@ -131,9 +131,12 @@ test "a saved block loads back byte for byte with private modes" {
         assert st.save(a, 0, keys[0]) is .Had
         let path = st.path_of(keys[0])
         assert std.sys.Fs.stat(path)?.len == S1.file_len()
-        assert mode_of(path)? == 384u16
-        assert mode_of(dir)? == 448u16
-        assert mode_of(std.path.parent(path)?)? == 448u16
+        // Windows reports synthetic mode bits. The server refuses persistent caching there.
+        if !std.os.windows() {
+            assert mode_of(path)? == 384u16
+            assert mode_of(dir)? == 448u16
+            assert mode_of(std.path.parent(path)?)? == 448u16
+        }
         let b = bcpp.Graph.open(g, m, 512, 8, 1)?
         assert st.load(mut b, 0, keys[0]) is .Hit
         assert b.prefix_len == 256

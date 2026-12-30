@@ -130,6 +130,26 @@ test "a banned token is never drawn among 32000 equal winners" {
     assert sg.sample(mut g)? == 0
 }
 
+test "sorting every token ranks the way the heap does" {
+    // Ties, -0 beside +0, both kinds of ban, and the float extremes, among random logits.
+    let r = std.rand.seeded(11)
+    let l: Vec<f32> = [0.0f32, -0.0f32, 1.0f32, 1.0f32, -std.f32.MAX, std.f32.MAX, -1.0f32, -0.0f32, -1.0f32 / 0.0f32]
+    for i in 0u32..3000 {
+        let x = (r.unit() * 8.0f64 - 4.0f64).to_f32()
+        // Every third logit is rounded to a quarter, so ties are common.
+        l.push(if i % 3 == 0 { std.f32.floor(x * 4.0f32) / 4.0f32 } else { x })
+    }
+    for k in [1u64, 2u64, 9u64, 100u64, 750u64, 3009u64] {
+        let a = top_heap(l, k)
+        let b = top_sorted(l, k)
+        assert a.len() == k && b.len() == k
+        for i in 0u64..k {
+            assert a[i].id == b[i].id
+            assert a[i].logit.to_bits() == b[i].logit.to_bits()
+        }
+    }
+}
+
 test "ban rejects an id outside the logits" {
     let l: Vec<f32> = [1.0f32, 2.0f32]
     let bad: Vec<u32> = [2u32]

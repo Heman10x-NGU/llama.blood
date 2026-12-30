@@ -20,8 +20,8 @@ import time
 import modal
 
 CUDA_TAG = "12.6.3-devel-ubuntu24.04"
-BLOOD = "0.0.28"
-BLOOD_SHA256 = "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+BLOOD = "0.0.25"
+BLOOD_SHA256 = "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
 LLAMA_TAG = "b13707"
 LLAMA_COMMIT = "6db905fd7330a1684474c418282effaf8f418a6a"
 # File: SHA-256 and Hugging Face path. The same files as on the Mac (tests/fetch_models_v2.sh).
@@ -97,7 +97,7 @@ def warm():
 
 # Only what a build and the checks need. models/, site/, and old binaries stay here.
 src = base
-for d in ("cli", "src", "gate0", "gate1", "server", "tests", "tools"):
+for d in ("src", "gate0", "gate1", "server", "tests", "tools"):
     src = src.add_local_dir(d, f"/src/{d}", copy=True, ignore=["**/__pycache__", "fixtures", "**/kernels_fatbin.h", "**/kernels.fatbin"])
 for f in ("workspace.blood", "package.lock"):
     src = src.add_local_file(f, f"/src/{f}", copy=True)
@@ -273,7 +273,7 @@ RAW = {"kernels-frozen": lambda: frozen("kernel_cases.py {m1} {m3}", " 0 failed"
        for n, m, b in (("1b", M1, BOS), ("3b", M3, BOS), ("qwen3-4b", Q4, ()), ("8b", M8, BOS))}
 
 
-@app.function(image=built, timeout=GPU_TIMEOUT, gpu="L4", cpu=4, memory=24576, volumes={"/models": models}, scaledown_window=2, max_containers=1)
+@app.function(image=built, timeout=900, gpu="L4", cpu=4, memory=24576, volumes={"/models": models}, scaledown_window=2, max_containers=1)
 def l4(stage: str) -> float:
     t = time.monotonic()
     (STAGES | RAW)[stage]()
