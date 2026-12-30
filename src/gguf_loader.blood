@@ -194,8 +194,13 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     if head_dim == 0 || head_dim % 2 != 0 {
         fail GpuError { message: "invalid head_dim $head_dim in GGUF metadata" }
     }
-    let q_dim = heads * head_dim
-    let kv_dim = kv_heads * head_dim
+    let q_dim_u64 = heads.to_u64() * head_dim.to_u64()
+    let kv_dim_u64 = kv_heads.to_u64() * head_dim.to_u64()
+    if q_dim_u64 > 0xFFFF_FFFFu64 || kv_dim_u64 > 0xFFFF_FFFFu64 {
+        fail GpuError { message: "attention dimension overflow in GGUF metadata ($heads x $head_dim, $kv_heads x $head_dim)" }
+    }
+    let q_dim = q_dim_u64.to_u32()
+    let kv_dim = kv_dim_u64.to_u32()
 
     let token_embd = need_tensor(index, refs, "token_embd.weight")?
     // Q4_1 has a matrix product kernel but no embed kernel.

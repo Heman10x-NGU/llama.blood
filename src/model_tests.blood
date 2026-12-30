@@ -216,3 +216,41 @@ test "rejects a truncated file and a bad magic number on disk" {
         assert e_bad.contains("bad magic")
     }
 }
+
+
+priv fn push_test_gguf_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+priv fn push_test_gguf_u32(mut b: std.bytes.Bytes, k: str, v: u32) {
+    push_test_gguf_str(mut b, k)
+    b.push_u32_le(4u32)
+    b.push_u32_le(v)
+}
+
+priv fn build_attn_dim_gguf(heads: u32, kv_heads: u32, head_dim: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3u32)
+    b.push_u64_le(0u64)
+    b.push_u64_le(7u64)
+    push_test_gguf_str(mut b, "general.architecture")
+    b.push_u32_le(8u32)
+    push_test_gguf_str(mut b, "llama")
+    push_test_gguf_u32(mut b, "llama.block_count", 1u32)
+    push_test_gguf_u32(mut b, "llama.embedding_length", 64u32)
+    push_test_gguf_u32(mut b, "llama.feed_forward_length", 64u32)
+    push_test_gguf_u32(mut b, "llama.attention.head_count", heads)
+    push_test_gguf_u32(mut b, "llama.attention.head_count_kv", kv_heads)
+    push_test_gguf_u32(mut b, "llama.attention.key_length", head_dim)
+    while (b.len() % 32u64) != 0u64 { b.push_byte(0u8) }
+    b.into_vec()
+}
+
+test "rejects overflowing attention dimensions without trapping" {
+    let h_q = build_attn_dim_gguf(65536u32, 65536u32, 65536u32)
+    assert parse_error(h_q, h_q.len() + 64u64).contains("attention dimension overflow")
+    let h_kv = build_attn_dim_gguf(131072u32, 65536u32, 65536u32)
+    assert parse_error(h_kv, h_kv.len() + 64u64).contains("attention dimension overflow")
+}
