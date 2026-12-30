@@ -1,3 +1,4 @@
+#requires -Version 7.0
 # Build the optional Win32 CPU backend without replacing the upstream CUDA build.
 # Run in an x64 Developer PowerShell after fetching the matching Blood packages.
 [CmdletBinding()]
@@ -59,15 +60,23 @@ try {
         ($Output -replace '^[A-Za-z]:[\\/]','') -match '[:<>|"*?\x00-\x1f]') {
         throw 'Use an ordinary local output path, not a device, stream, UNC or drive-relative path.'
     }
+    $device = '^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3])$'
+    foreach ($part in (($Output -replace '^[A-Za-z]:[\\/]','') -split '[\\/]')) {
+        if ($part -in @('.','..')) { continue }
+        if (-not $part -or $part -match '[ .]$' -or $part.Split('.')[0].TrimEnd() -match $device) {
+            throw 'Reserved or ambiguous output path component.'
+        }
+    }
     $destination = if ([IO.Path]::IsPathRooted($Output)) { [IO.Path]::GetFullPath($Output) }
         else { [IO.Path]::GetFullPath((Join-Path $root $Output)) }
     if ($destination -notmatch '^[A-Za-z]:[\\/]') { throw 'Output must be on a local drive.' }
+    if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($destination)).DriveType -eq [IO.DriveType]::Network) { throw 'Mapped network output drives are unsupported.' }
     if ([IO.Path]::GetExtension($destination) -ne '.exe') { throw 'Output must have an .exe extension.' }
     if (Test-Path -LiteralPath $destination) { throw "Output already exists: $destination" }
     $parent = [IO.DirectoryInfo]::new([IO.Path]::GetDirectoryName($destination))
     if (-not $parent.Exists) { throw 'The output parent directory must exist.' }
     foreach ($part in ($destination.Substring(3) -split '[\\/]')) {
-        if ($part -match '[ .]$' -or $part.Split('.')[0] -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$') {
+        if ($part -match '[ .]$' -or $part.Split('.')[0].TrimEnd() -match $device) {
             throw 'Reserved or ambiguous output path component.'
         }
     }

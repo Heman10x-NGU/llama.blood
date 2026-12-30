@@ -69,7 +69,7 @@ The Windows CLI built with Blood 0.0.25 imports one Winsock function, `closesock
 
 **Windows x64 without an NVIDIA GPU (optional experimental CPU build)**
 
-The default Windows build above stays on CUDA. Use the [official Blood 0.0.25 Windows x64 toolchain](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Git for Windows, Windows `tar.exe`, and native x64 Visual Studio Developer PowerShell (matching Clang and LLD installed). Fetch the pinned packages first and opt in:
+The default Windows build above stays on CUDA. Use the [official Blood 0.0.25 Windows x64 toolchain](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Git for Windows, Windows `tar.exe`, and native x64 PowerShell 7 with the Visual Studio developer environment loaded (matching Clang and LLD installed). Fetch the pinned packages first and opt in:
 
 ```powershell
 blood pkg fetch
