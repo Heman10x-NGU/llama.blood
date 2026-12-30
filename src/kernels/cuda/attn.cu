@@ -230,12 +230,19 @@ static __device__ __forceinline__ void attn_prefix(const float *q, const __half 
                                                    const AttnParams &p, const Consts &c) {
     const uint32_t g = blockIdx.y, start = blockIdx.z * c.chunk;
     const uint32_t n = start < p.prefix_len ? min(c.chunk, p.prefix_len - start) : 0;
-    // A windowed layer never sees this part, so the block does nothing.
-    if (p.swa_window > 0 && start + n + p.swa_window <= p.pos0 + 1) return;
+    // A windowed layer never sees this part. The merge reads every part up to n_parts, so the part
+    // must say "empty" here; otherwise it would carry the last global layer's result.
+    if (p.swa_window > 0 && start + n + p.swa_window <= p.pos0 + 1) {
+        float2 *ms = part_ms + (size_t)blockIdx.z * c.rows * c.heads;
+        for (uint32_t i = threadIdx.x; i < c.rows * c.heads; i += blockDim.x) ms[i] = make_float2(-INFINITY, 0.0f);
+        return;
+    }
     const size_t row = (size_t)blockIdx.x * B * c.heads + g * R, out = (size_t)blockIdx.z * c.rows * c.heads + row;
     const size_t kv = ((size_t)g * p.prefix_cap + start) * D;
+    // p.pos0 is an absolute position; this block's token indices start at 0, so the start is relative.
     const uint32_t first = p.swa_window > 0 && p.pos0 + 1 > p.swa_window ? p.pos0 + 1 - p.swa_window : 0;
-    attend<B, R, D, D>(q + row * D, k + kv, v + kv, c.heads, n, p.scale, SeenAll{first, n},
+    const uint32_t rel = first > start ? first - start : 0;
+    attend<B, R, D, D>(q + row * D, k + kv, v + kv, c.heads, n, p.scale, SeenAll{rel, n},
                        StorePart{part_o + out * D, part_ms + out, B, c.heads, D});
 }
 
@@ -247,7 +254,8 @@ static __device__ __forceinline__ void attn_tail(const float *q, const __half *k
     const uint32_t g = blockIdx.x, a = blockIdx.y, n = tail_len[a];
     const size_t row = (size_t)a * c.heads + g * R, out = (size_t)p.n_prefix_parts * c.rows * c.heads + row;
     const size_t kv = (size_t)a * p.agent_stride + (size_t)g * p.tail_cap * D;
-    attend<1, R, D, TAIL_THREADS>(q + row * D, k + kv, v + kv, c.heads, n, p.scale, SeenAll{0, n},
+    const uint32_t tstart = p.swa_window > 0 && n > p.swa_window ? n - p.swa_window : 0;
+    attend<1, R, D, TAIL_THREADS>(q + row * D, k + kv, v + kv, c.heads, n, p.scale, SeenAll{tstart, n},
                                   StorePart{part_o + out * D, part_ms + out, 1, c.heads, D});
 }
 
