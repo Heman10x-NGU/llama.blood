@@ -180,8 +180,8 @@ pub fn Tokenizer.from_head(head: [u8]) -> Tokenizer fails { GpuError } {
         "llama-bpe" => (3u64, false, false)
         "qwen2" => (1u64, false, false)
         "tekken" => (1u64, true, false)
-        "inkling2" | "gpt-4o" => (3u64, true, true)
-        _ => fail GpuError { message: "unsupported pre-tokenizer $pre, want llama-bpe, qwen2, tekken, inkling2, or gpt-4o" }
+        "inkling2" | "gpt-4o" | "llama4" => (3u64, true, true)
+        _ => fail GpuError { message: "unsupported pre-tokenizer $pre, want llama-bpe, qwen2, tekken, inkling2, gpt-4o, or llama4" }
     }
     let .Some(toks) = gguf.get_array_info(head, "tokenizer.ggml.tokens") else {
         fail GpuError { message: "missing GGUF key tokenizer.ggml.tokens" }

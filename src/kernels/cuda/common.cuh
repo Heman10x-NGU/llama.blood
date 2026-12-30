@@ -38,12 +38,12 @@ struct Consts { uint32_t rows, heads, kv_heads, head_dim, chunk; };
 
 // The same fields as in ../common.metal.
 struct MmParams { uint32_t n_in, n_out, n_rows, row_bytes; };
-struct AttnParams { uint32_t prefix_len, prefix_cap, tail_cap, agent_stride, n_prefix_parts, n_parts; float scale; uint32_t pos0; };
+struct AttnParams { uint32_t prefix_len, prefix_cap, tail_cap, agent_stride, n_prefix_parts, n_parts; float scale; uint32_t pos0, swa_window; };
 struct NormParams { uint32_t n_rows, n_embd; float eps; };
 struct RopeParams { uint32_t n_rows, n_heads, head_dim, head_stride; };
 struct VecParams { uint32_t n, n_rows, row_bytes; };
 
-static_assert(sizeof(Consts) == 20 && sizeof(MmParams) == 16 && sizeof(AttnParams) == 32, "parameter layout");
+static_assert(sizeof(Consts) == 20 && sizeof(MmParams) == 16 && sizeof(AttnParams) == 36, "parameter layout");
 static_assert(sizeof(NormParams) == 12 && sizeof(RopeParams) == 16 && sizeof(VecParams) == 12, "parameter layout");
 
 // Blocks are only 2-byte aligned.

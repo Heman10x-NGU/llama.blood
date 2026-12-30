@@ -19,6 +19,7 @@ pub struct OpsPipes {
     priv add: Pipe
     priv argmax: Pipe
     priv em_iq3_s: Option<Pipe>
+    priv rms_norm_now: Option<Pipe>
 }
 
 pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuError } {
@@ -27,6 +28,9 @@ pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuE
     // it, so other files still run there.
     let em_iq3_s: Option<Pipe> = .None
     if (try g.pipeline("embed_iq3_s", c)) is .Ok(pipe) { em_iq3_s = .Some(pipe) }
+    // Only CUDA has the weightless norm; a backend without it says so when a model needs it.
+    let rms_norm_now: Option<Pipe> = .None
+    if (try g.pipeline("rms_norm_now", c)) is .Ok(pipe) { rms_norm_now = .Some(pipe) }
     OpsPipes {
         embed: g.pipeline("embed_q6_K", c)?,
         em_q4_0: g.pipeline("embed_q4_0", c)?,
@@ -44,16 +48,23 @@ pub fn OpsPipes.open(g: Gpu, s: Shape) -> OpsPipes needs { GpuSys } fails { GpuE
         add: g.pipeline("add", c)?,
         argmax: g.pipeline("argmax", c)?,
         em_iq3_s: em_iq3_s,
+        rms_norm_now: rms_norm_now,
     }
 }
 
-/// Additional pipelines for Muse Glimmer. Only opened for that architecture on Vulkan.
-@derive(Copy)
-pub struct GlimmerPipes {
-    priv kv_store: Pipe
-    priv sigmoid_mul: Pipe
-    priv logit_softcap: Pipe
+/// Weightless RMS norm. Glimmer's embedding norm and its two post-norms have no learned scale.
+pub fn OpsPipes.enc_rms_norm_now(p: OpsPipes, e: Enc, x: At, out: At, n: u32, n_embd: u32, eps: f32) needs { GpuSys } fails { GpuError } {
+    let .Some(pipe) = p.rms_norm_now else { fail GpuError { message: "a weightless RMS norm needs an NVIDIA GPU: this backend has no kernel for it" } }
+    e.pipe(pipe)?
+    e.buf(0, x.buf, x.off)?
+    e.buf(1, out.buf, out.off)?
+    e.params(2, [n, n_embd, eps.to_bits()])?
+    e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
 }
+
+/// The pipelines only Muse Glimmer uses: an unrotated KV store, the attention gate, and the logit shape.
+@derive(Copy)
+pub struct GlimmerPipes { priv kv_store: Pipe, priv sigmoid_mul: Pipe, priv logit_softcap: Pipe }
 
 pub fn GlimmerPipes.open(g: Gpu, s: Shape) -> GlimmerPipes needs { GpuSys } fails { GpuError } {
     let c = s.consts()
@@ -103,16 +114,6 @@ pub fn OpsPipes.enc_rms_norm(p: OpsPipes, e: Enc, x: At, w: At, out: At, n: u32,
     e.pipe(p.rms_norm)?
     e.buf(0, x.buf, x.off)?
     e.buf(1, w.buf, w.off)?
-    e.buf(2, out.buf, out.off)?
-    e.params(3, [n, n_embd, eps.to_bits()])?
-    e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
-}
-
-/// Weightless RMS norm: out [n, n_embd] = rms_norm(x [n, n_embd]).
-pub fn OpsPipes.enc_rms_norm_no_weight(p: OpsPipes, e: Enc, x: At, out: At, n: u32, n_embd: u32, eps: f32) needs { GpuSys } fails { GpuError } {
-    e.pipe(p.rms_norm)?
-    e.buf(0, x.buf, x.off)?
-    // The Vulkan RMSNorm treats an unbound weight as ones.
     e.buf(2, out.buf, out.off)?
     e.params(3, [n, n_embd, eps.to_bits()])?
     e.dispatch([n, 1u32, 1u32], [256u32, 1u32, 1u32])?
