@@ -57,6 +57,10 @@ blood build bcpp.main --release -o blood_cpp
 blood build llama_blood_server.main --release -o llama-blood-server
 ```
 
+**Linux x86-64, one command (no root)**
+
+`bash tools/install_linux.sh` checks the host, compiles the kernels for this GPU's compute capability, builds both binaries, and runs `./blood_cpp selfcheck` before copying anything. It installs into `~/.local/bin` unless `--prefix DIR` says otherwise, and it never changes the global Blood default (it sets `BLOOD_TOOLCHAIN` for its own build only). `--dry-run` checks and prints the steps, `--uninstall` removes exactly the files it installed, and a failed step leaves an earlier install as it was. The only network use is `blood pkg fetch` for the locked packages; `--no-fetch` skips it.
+
 **Windows x64 with an NVIDIA GPU (experimental)**
 
 1. Install Blood 0.0.25, Git for Windows, Visual Studio C++ Build Tools with Clang and the Windows SDK, and a compatible CUDA Toolkit.
