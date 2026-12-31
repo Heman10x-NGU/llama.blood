@@ -1,0 +1,107 @@
+/// VRAM budget estimation and step-down planning for `Graph.open`.
+/// Pure host arithmetic so callers and tests need no GPU.
+namespace bcpp
+
+/// Conservative fixed headroom for allocator alignment, CUDA graph instantiation, and compositor jitter.
+pub const VRAM_HEADROOM_BYTES: u64 = 67_108_864
+/// Minimum shared-prefix context when stepping down (matches one 256-token KV cache block).
+pub const MIN_CTX: u32 = 256
+/// Minimum per-agent private tail capacity when stepping down.
+pub const MIN_TAIL: u32 = 128
+
+/// Result of planning `(agents, ctx, tail)` against available GPU memory.
+@derive(Copy, Eq)
+pub enum FitPlan {
+    Fits
+    Shrink { agents: u32, ctx: u32, tail: u32, need_bytes: u64 }
+    TooSmall { min_bytes: u64, avail_bytes: u64 }
+}
+
+/// Decode row count `Graph.open` allocates for `agents`: 1, 8, or 16.
+priv fn graph_rows(agents: u32) -> u32 {
+    if agents > 8 { 16u32 } else if agents > 1 { 8u32 } else { 1u32 }
+}
+
+/// Sum of the exact buffer sizes `Graph.open` allocates for `(ctx, tail, agents)`.
+priv fn graph_raw_bytes(c: Config, ctx: u32, tail: u32, agents: u32) -> u64 {
+    let rows = graph_rows(agents)
+    let cap_p = if ctx > 0 { ctx } else { 1u32 }
+    let cap_t = if tail > 0 { tail } else { 1u32 }
+    let l = c.layers.to_u64()
+    let gd = c.kv_heads.to_u64() * c.head_dim.to_u64()
+    let hd = c.heads.to_u64() * c.head_dim.to_u64()
+    let e = c.n_embd.to_u64()
+    let f = c.n_ff.to_u64()
+    let r = rows.to_u64()
+    let nb: u64 = if r > PREFILL_CHUNK.to_u64() { r } else { PREFILL_CHUNK.to_u64() }
+    let max_parts = (cap_p.to_u64() + PREFIX_CHUNK.to_u64() - 1) / PREFIX_CHUNK.to_u64() + 1
+
+    let inv_freq = (c.head_dim.to_u64() / 2) * 4
+    let shared_kv = 4 * l * gd * cap_p.to_u64()
+    let tail_kv = 4 * r * l * gd * cap_t.to_u64()
+    let activations = nb * (3 * e + 3 * hd + 2 * gd + 3 * f) * 4
+    let logits = r * c.n_vocab.to_u64() * 4
+    let parts = max_parts * r * (hd * 4 + c.heads.to_u64() * 8)
+    let small = (3 * nb + 2 * r) * 4
+    inv_freq + shared_kv + tail_kv + activations + logits + parts + small
+}
+
+/// Estimated GPU bytes needed by `Graph.open(g, m, ctx, tail, agents)`, including shared K/V,
+/// per-agent tail K/V, activation/workspace buffers, and a conservative allocator safety margin.
+pub fn graph_kv_bytes(c: Config, ctx: u32, tail: u32, agents: u32) -> u64 {
+    let raw = graph_raw_bytes(c, ctx, tail, agents)
+    raw + raw / 20 + VRAM_HEADROOM_BYTES
+}
+
+/// Largest power of two strictly less than `n`, or 0 when `n <= 1`.
+priv fn prev_pow2(n: u32) -> u32 {
+    if n <= 1 { return 0u32 }
+    let p: u32 = 1
+    while p <= n / 2 { p = p * 2 }
+    if p == n { p / 2 } else { p }
+}
+
+/// Plans whether `(want_agents, want_ctx, want_tail)` fits in `avail_bytes` of free GPU memory.
+/// When over budget, steps down `agents` first, then `ctx` in power-of-two steps down to
+/// `MIN_CTX`, then `tail` in power-of-two steps down to `MIN_TAIL`.
+pub fn fit_vram_budget(c: Config, avail_bytes: u64, want_ctx: u32, want_tail: u32, want_agents: u32) -> FitPlan {
+    let ctx0 = if want_ctx > 0 { want_ctx } else { 1u32 }
+    let tail0 = if want_tail > 0 { want_tail } else { 1u32 }
+    let agents0 = if want_agents == 0 { 1u32 } else if want_agents > 16 { 16u32 } else { want_agents }
+
+    if graph_kv_bytes(c, ctx0, tail0, agents0) <= avail_bytes { return FitPlan.Fits }
+
+    // 1. Reduce agents while keeping ctx and tail.
+    for a in [16u32, 8, 4, 2, 1] {
+        if a < agents0 {
+            let need = graph_kv_bytes(c, ctx0, tail0, a)
+            if need <= avail_bytes {
+                return FitPlan.Shrink { agents: a, ctx: ctx0, tail: tail0, need_bytes: need }
+            }
+        }
+    }
+
+    // 2. At 1 agent, reduce ctx in power-of-two steps down to min(ctx0, MIN_CTX).
+    let min_ctx = std.num.min(ctx0, MIN_CTX)
+    let c_try = prev_pow2(ctx0)
+    while c_try >= min_ctx && c_try > 0 {
+        let need = graph_kv_bytes(c, c_try, tail0, 1)
+        if need <= avail_bytes {
+            return FitPlan.Shrink { agents: 1, ctx: c_try, tail: tail0, need_bytes: need }
+        }
+        c_try = prev_pow2(c_try)
+    }
+
+    // 3. At 1 agent and minimum ctx, reduce tail in power-of-two steps down to min(tail0, MIN_TAIL).
+    let min_tail = std.num.min(tail0, MIN_TAIL)
+    let t_try = prev_pow2(tail0)
+    while t_try >= min_tail && t_try > 0 {
+        let need = graph_kv_bytes(c, min_ctx, t_try, 1)
+        if need <= avail_bytes {
+            return FitPlan.Shrink { agents: 1, ctx: min_ctx, tail: t_try, need_bytes: need }
+        }
+        t_try = prev_pow2(t_try)
+    }
+
+    FitPlan.TooSmall { min_bytes: graph_kv_bytes(c, min_ctx, min_tail, 1), avail_bytes: avail_bytes }
+}
