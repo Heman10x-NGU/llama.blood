@@ -178,12 +178,15 @@ pub fn effort_of(x: Option<std.json.Value>) -> str fails { Refused } {
     name
 }
 
-/// Text of an earlier assistant turn. Qwen3's template drops the thinking part of old turns.
+/// Text of an earlier assistant turn. Qwen3's template drops the thinking part of old turns and the newlines
+/// after it. Spaces and tabs stay, since they can be the indentation of the first line.
 pub fn old_reply(style: bcpp.ChatStyle, text: str) -> str {
     if style != bcpp.ChatStyle.ChatMl { return text.clone() }
     let i = std.text.rfind(text, "</think>") ?? std.u64.MAX
     if i == std.u64.MAX { return text.clone() }
-    text[i + 8..text.len()].trim_start()
+    let from = i + 8
+    while from < text.len() && text.byte(from) == '\n' { from += 1 }
+    text[from..text.len()].clone()
 }
 
 /// The tool style of the loaded model, `Off` when there are no tools.
