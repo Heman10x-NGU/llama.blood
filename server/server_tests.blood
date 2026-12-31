@@ -93,6 +93,17 @@ test "a bare tool call is parsed at the end of the reply" {
     let two = Filter.new([], ToolStyle.Bare, ["add"])
     assert run_filter(mut two, ["<|python_tag|>", "{\"name\": \"add\"}; {\"name\": \"add\"}"]) == "||[add {}][add {}]"
     assert two.calls == 2
+    let split = Filter.new([], ToolStyle.Bare, ["add"])
+    assert run_filter(mut split, ["<|", "python_tag|>", "{\"name\": \"add\"}"]) == "|||[add {}]"
+    assert split.calls == 1
+    let empty_stop = Filter.new([""], ToolStyle.Off, [])
+    assert run_filter(mut empty_stop, ["hi"]) == "hi|"
+    let false_prefix = Filter.new([], ToolStyle.Bare, ["add"])
+    assert run_filter(mut false_prefix, ["<|", "other", " text"]) == "|<|other| text|"
+    assert false_prefix.calls == 0
+    let spaced_prefix = Filter.new([], ToolStyle.Bare, ["add"])
+    assert run_filter(mut spaced_prefix, ["<| ", "text"]) == "<| |text|"
+    assert spaced_prefix.calls == 0
 }
 
 test "a bare reply that is no known call stays text" {
