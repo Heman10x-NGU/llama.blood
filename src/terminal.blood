@@ -1,0 +1,33 @@
+/// Keeps model text from controlling the terminal it is printed on.
+namespace bcpp
+
+/// The text to print. On a terminal, characters that could move the cursor, run an escape sequence or reorder the line
+/// are written out as visible escapes. Newlines and tabs stay, and carriage returns are dropped so that CRLF text reads
+/// normally. Anywhere else the text is unchanged. Every such character is one codepoint, so text may come in pieces.
+pub fn printable(move text: str, terminal: bool) -> str {
+    if !terminal { return text }
+    let bytes = std.bytes.of_str(text)
+    let out: str = ""
+    let run: u64 = 0
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b != 9 && b != 10 && b != 13 { continue }
+        out.push(std.text.escape_term_hazards(text[run..i].clone()))
+        if b != 13 { out.push(text[i..i + 1]) }
+        run = i + 1
+    }
+    out.push(std.text.escape_term_hazards(text[run..text.len()].clone()))
+    out
+}
+
+test "printable writes terminal controls out and keeps ordinary text" {
+    assert printable("a\u{1B}]0;t\u{7}b\u{9B}2Jc\u{8}\u{7F}\n\u{202E}d", true) == "a\\x1b]0;t\\x07b\\u{009b}2Jc\\x08\\x7f\n\\u{202e}d"
+    let plain: str = "fn f() {\n\treturn \"é漢🦙\" // 👩\u{200D}💻 e\u{301} שלום \\n\n}\n"
+    assert printable(plain.clone(), true) == plain
+    assert printable("one\r\ntwo\rx", true) == "one\ntwox"
+}
+
+test "printable leaves text for a pipe or a file alone" {
+    let raw: str = "a\u{1B}[31mred\r\n\u{9B}\u{202E}\t\u{0}"
+    assert printable(raw.clone(), false) == raw
+}

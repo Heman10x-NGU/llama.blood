@@ -14,10 +14,8 @@ priv fn selfcheck() needs { GpuSys, std.sys.Stdio } fails { GpuError } {
 priv fn info(path: str) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
     let g = Gpu.open()?
     let m = Model.open(g, path)?
-    let text = m.info_text()
-    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
-        std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
-    }
+    // Tensor names come from the model file.
+    out(printable(m.info_text(), std.sys.Stdio.is_tty(1i32)))?
 }
 
 /// The directory of an Inkling 2 model when `--inkling` is among the arguments, which it then removes.
@@ -234,6 +232,7 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
     let t1 = std.perf.now_ns()
     let generated: Vec<u32> = []
     let dec = Utf8Decoder.new()
+    let terminal = std.sys.Stdio.is_tty(1i32)
     let cur = ids[np - 1]
     let steps: u64 = 0
     for s in 0u32..n {
@@ -251,7 +250,7 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
         steps += 1
         if !a.ignore_eos && tok.is_eog(t) { break }
         generated.push(t)
-        if !a.json { out(dec.push(tok.token_bytes(t)))? }
+        if !a.json { out(printable(dec.push(tok.token_bytes(t)), terminal))? }
         cur = t
     }
     let t2 = std.perf.now_ns()
@@ -345,9 +344,10 @@ priv fn agents(model: str, prefix_file: str, suffix_file: str, n: u32, ignore_eo
         ts.push("]")
         out("{\"prefix_len\": ${ag.prefix_len}, \"suffix_lens\": ${json_ids(lens)}, \"tokens\": $ts, \"prefill_ms\": ${ms(ag.prefill_ns)}, \"decode_ms\": ${ms(decode_ns)}, \"steps\": ${ag.steps}, \"step_ms\": ${ms(median_ns(ag.step_ns))}, \"step_gpu_ms\": ${ms(median_ns(ag.step_gpu_ns))}}\n")?
     } else {
+        let terminal = std.sys.Stdio.is_tty(1i32)
         for a in 0u64..ag.generated.len() {
             let dec = Utf8Decoder.new()
-            let text = dec.push(tok.decode(ag.generated[a]))
+            let text = printable(dec.push(tok.decode(ag.generated[a])), terminal)
             out("--- agent $a ---\n$text${dec.finish()}\n")?
         }
     }
@@ -421,7 +421,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty,
             0u8
         } catch {
             GpuError { message } => {
-                std.sys.Stdio.eprintln("error: $message")
+                // Messages can quote the model file.
+                std.sys.Stdio.eprintln(printable("error: $message", std.sys.Stdio.is_tty(2i32)))
                 1u8
             }
         }
