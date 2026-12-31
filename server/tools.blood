@@ -46,11 +46,14 @@ pub struct Filter {
 }
 
 pub fn Filter.new(move stops: Vec<str>, style: ToolStyle, move names: Vec<str>) -> Filter {
-    Filter { hit: .None, calls: 0, stops: move stops, held: "", style: style, names: move names, buf: "", in_call: false, bare: BareState.Undecided }
+    let clean_stops: Vec<str> = []
+    for st in move stops { if !st.is_empty() { clean_stops.push(move st) } }
+    Filter { hit: .None, calls: 0, stops: move clean_stops, held: "", style: style, names: move names, buf: "", in_call: false, bare: BareState.Undecided }
 }
 
 /// Length of the longest end of `s` that starts `mark` without completing it.
 priv fn partial(s: str, mark: str) -> u64 {
+    if mark.is_empty() { return 0 }
     let k = std.num.min(s.len(), mark.len() - 1)
     while k > 0 {
         let same = true
@@ -137,9 +140,13 @@ priv fn Filter.tools(mut f: Filter, text: str, mut out: Vec<Ev>) {
         .Bare => {
             f.buf.push(text)
             if f.bare == BareState.Undecided {
-                let t = f.buf.trim()
+                let t = f.buf.trim_start()
                 if t.is_empty() { return }
-                f.bare = if t.starts_with("{") || t.starts_with(PYTHON_TAG) { BareState.Held } else { BareState.Plain }
+                if t.starts_with("{") || t.starts_with(PYTHON_TAG) {
+                    f.bare = BareState.Held
+                } else if !PYTHON_TAG.starts_with(t) {
+                    f.bare = BareState.Plain
+                }
             }
             if f.bare == BareState.Plain { push_text(mut out, std.mem.take(mut f.buf)) }
         }
