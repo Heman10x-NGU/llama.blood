@@ -15,6 +15,13 @@ pub fn AttnTailPipes.open(g: Gpu, s: Shape) -> AttnTailPipes needs { GpuSys } fa
     }
 }
 
+/// The same pipelines, reading tails that `OpsPipes.store_q8` wrote.
+pub fn AttnTailPipes.tail_q8(p: AttnTailPipes, g: Gpu, s: Shape) -> AttnTailPipes needs { GpuSys } fails { GpuError } {
+    let out = p
+    out.tail = g.pipeline("attn_tail_q8_r${s.heads / s.kv_heads}_d${s.head_dim}", s.consts())?
+    out
+}
+
 /// Writes part `a.n_prefix_parts` of part_o and part_ms: agent `b` attends to its first
 /// `tail_len[b]` tail tokens. k and v are bound at the layer, as in PLAN.md section 4.3.
 pub fn AttnTailPipes.enc_tail(p: AttnTailPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, part_o: At, part_ms: At, tail_len: At) needs { GpuSys } fails { GpuError } {

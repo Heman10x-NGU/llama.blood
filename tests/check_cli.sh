@@ -41,4 +41,6 @@ mkdir "$tmp/inkdir"
 check 1 err "is a directory with no tokenizer.json" ./blood_cpp tokenize "$tmp/inkdir" "$tmp/prefix.txt"
 printf '{}' >"$tmp/inkdir/tokenizer.json"
 check 1 err "$tmp/inkdir/tokenizer.json is not a tokenizer.json" ./blood_cpp tokenize "$tmp/inkdir" "$tmp/prefix.txt"
+check 1 err "does not work with Inkling 2" ./blood_cpp agents "$tmp" --inkling --tail-q8
+check 1 err "does not work with Inkling 2" ./llama-blood-server "$tmp" --tail-q8
 if [ "$bad" -eq 0 ]; then echo PASS; else echo FAIL; exit 1; fi

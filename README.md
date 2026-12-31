@@ -495,9 +495,9 @@ Any API key works. [Use it from your tools](#use-it-from-your-tools) has the set
 | `POST /v1/messages/count_tokens` | Prompt size in tokens |
 | `GET /v1/models`, `GET /health` | The loaded model, and the number of running and waiting requests |
 
-Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request), `--agents 16` (requests that run at once, up to 64 for Inkling 2), `--prefix-slots 1` (shared prompts kept in GPU memory, below), `--chat-template`, `--no-think`, `--allow-origin URL`, and `--kv-cache-dir DIR` with `--kv-cache-size GB` (below).
+Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request), `--tail-q8` (below), `--agents 16` (requests that run at once, up to 64 for Inkling 2), `--prefix-slots 1` (shared prompts kept in GPU memory, below), `--chat-template`, `--no-think`, `--allow-origin URL`, and `--kv-cache-dir DIR` with `--kv-cache-size GB` (below).
 
-**How requests share the GPU.** Requests that arrive within 5 ms of each other and start with the same tokens run together, and read the shared part together, up to 8 requests per read. A later request joins them when it starts with the same shared part and has at most 256 tokens after it. Every other request waits for the running group to end. Two cases to know:
+**How requests share the GPU.** Requests that arrive within 5 ms of each other and start with the same tokens run together, and read the shared part together, up to 8 requests per read. A later request joins them when it starts with the same shared part and has at most 256 tokens after it. Every other request waits for the running group to end. On NVIDIA, a group reads its private tokens up to 512 at a time until its shortest prompt is read. After that, and on a Mac, each step reads one per request. The replies are the same either way. Two cases to know:
 
 - A request that starts alone shares nearly its whole prompt with nobody, so a request with a different question waits for it, even when both have the same system prompt.
 - Agents with long private histories take turns.
@@ -511,6 +511,7 @@ Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request)
 **Limits**
 
 - The prompt tokens after the shared part and the reply together fit in `--tail`, so a reply has at most 1,024 tokens by default. Longer ones end with `length` or `max_tokens`. A larger `--tail` takes more memory for each agent.
+- On CUDA, `--tail-q8` keeps those private tokens in 8 bits, which takes 47% less memory for them. Replies can then differ from the FP16 default. The shared prompt and the files of `--kv-cache-dir` stay FP16. `blood_cpp agents` takes the flag too. Metal and Inkling 2 refuse it.
 - `tool_choice` `"none"` works. Any other value acts as `"auto"`.
 - Text only. A request with an image gets a 400 error.
 - A GPU error after the reply has begun arrives as an error in the body, with status 200.
