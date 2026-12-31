@@ -1,0 +1,412 @@
+/// Qwen3-VL vision encoder (`mmproj` GGUF, F16/F32, B=1) running on `vit_qwen3vl.metal`.
+namespace bcpp
+
+@derive(Copy)
+priv struct VitLayer {
+    ln1_w: TensorRef
+    ln1_b: TensorRef
+    attn_qkv_w: TensorRef
+    attn_qkv_b: TensorRef
+    attn_out_w: TensorRef
+    attn_out_b: TensorRef
+    ln2_w: TensorRef
+    ln2_b: TensorRef
+    ffn_up_w: TensorRef
+    ffn_up_b: TensorRef
+    ffn_down_w: TensorRef
+    ffn_down_b: TensorRef
+    has_ds: bool
+    ds_norm_w: TensorRef
+    ds_norm_b: TensorRef
+    ds_fc1_w: TensorRef
+    ds_fc1_b: TensorRef
+    ds_fc2_w: TensorRef
+    ds_fc2_b: TensorRef
+}
+
+pub struct VitModel {
+    pub buf: Buf
+    pub n_layers: u32
+    pub n_embd: u32
+    pub n_ff: u32
+    pub n_heads: u32
+    pub patch_size: u32
+    pub merge_size: u32
+    pub proj_dim: u32
+    pub eps: f32
+    pub src_grid: u32
+    priv patch_w0: TensorRef
+    priv patch_w1: TensorRef
+    priv patch_b: TensorRef
+    priv pos_emb: TensorRef
+    priv post_ln_w: TensorRef
+    priv post_ln_b: TensorRef
+    priv mm0_w: TensorRef
+    priv mm0_b: TensorRef
+    priv mm2_w: TensorRef
+    priv mm2_b: TensorRef
+    priv layers: Vec<VitLayer>
+}
+
+pub struct VitOut {
+    pub vis_embd: Buf
+    pub ds: Vec<Buf>
+    pub gh_m: u32
+    pub gw_m: u32
+    pub n_vis: u32
+}
+
+priv fn vit_empty_ref() -> TensorRef { TensorRef { off: 0, ggml_type: 0, n_in: 0, n_out: 0, row_bytes: 0 } }
+
+priv fn vit_to_ref(t: gguf.TensorInfo, data_offset: u64) -> TensorRef {
+    let n_out: u64 = if t.n_dims >= 2 { t.dims[1] } else { 1u64 }
+    TensorRef {
+        off: data_offset + t.offset,
+        ggml_type: t.elem_type,
+        n_in: t.dims[0].to_u32(),
+        n_out: n_out.to_u32(),
+        row_bytes: (t.byte_len / n_out).to_u32(),
+    }
+}
+
+priv fn vit_need(index: Map<str, u64>, refs: [TensorRef], name: str) -> TensorRef fails { GpuError } {
+    let .Some(i) = index.lookup(name) else { fail GpuError { message: "mmproj missing tensor $name" } }
+    refs[i]
+}
+
+priv fn vit_need_f32(index: Map<str, u64>, refs: [TensorRef], name: str) -> TensorRef fails { GpuError } {
+    let r = vit_need(index, refs, name)?
+    if r.ggml_type != 0 { fail GpuError { message: "mmproj tensor $name must be F32, got type ${r.ggml_type}" } }
+    r
+}
+
+priv fn vit_need_f16(index: Map<str, u64>, refs: [TensorRef], name: str) -> TensorRef fails { GpuError } {
+    let r = vit_need(index, refs, name)?
+    if r.ggml_type != 1 { fail GpuError { message: "mmproj tensor $name must be F16, got type ${r.ggml_type}" } }
+    r
+}
+
+/// Dispatch an F16 linear + bias layer: reuses `mul_mm_pre_f16` (simdgroup_matrix) + `vit_add_bias`
+/// whenever `w.n_in % 32 == 0` (91/118 mmproj matrices), else falls back to `vit_linear_f16_bias`.
+priv fn enc_vit_lin(e: Enc, p_mm: Pipe, p_bias: Pipe, p_lin: Pipe, wbuf: Buf, w: TensorRef, b: TensorRef, x: Buf, y: Buf, n_rows: u32) needs { GpuSys } fails { GpuError } {
+    if w.n_in % 32u32 == 0u32 {
+        e.pipe(p_mm)?
+        e.buf(0, wbuf, w.off)?
+        e.buf(1, x, 0)?
+        e.buf(2, y, 0)?
+        e.params(3, [w.n_in, w.n_out, n_rows, w.row_bytes])?
+        e.dispatch([(w.n_out + 63u32) / 64u32, (n_rows + 63u32) / 64u32, 1u32], [256u32, 1u32, 1u32])?
+        e.barrier()?
+        e.pipe(p_bias)?
+        e.buf(0, y, 0)?
+        e.buf(1, wbuf, b.off)?
+        e.params(2, [w.n_in, w.n_out, n_rows, 1u32])?
+        e.dispatch([(w.n_out + 63u32) / 64u32, n_rows, 1u32], [64u32, 1u32, 1u32])?
+    } else {
+        e.pipe(p_lin)?
+        e.buf(0, x, 0)?
+        e.buf(1, wbuf, w.off)?
+        e.buf(2, wbuf, b.off)?
+        e.buf(3, y, 0)?
+        e.params(4, [w.n_in, w.n_out, n_rows, 1u32])?
+        e.dispatch([(w.n_out + 3u32) / 4u32, n_rows, 1u32], [128u32, 1u32, 1u32])?
+    }
+}
+
+pub fn VitModel.open(g: Gpu, path: str) -> VitModel needs { GpuSys } fails { GpuError } {
+    let file_len: u64 = 0
+    let buf = g.map_file(path, mut file_len)?
+    let head = read_head(buf, file_len)?
+    let info = gguf.inspect(head, file_len)
+    if !info.is_ok() { fail GpuError { message: "invalid mmproj GGUF header" } }
+    let arch = gguf.get_str(head, "general.architecture") ?? ""
+    if arch != "clip" { fail GpuError { message: "mmproj architecture must be clip, got $arch" } }
+    let ptype = gguf.get_str(head, "clip.projector_type") ?? ""
+    if ptype != "qwen3vl_merger" { fail GpuError { message: "mmproj projector_type must be qwen3vl_merger, got $ptype" } }
+
+    let index: Map<str, u64> = Map.new()
+    let refs: Vec<TensorRef> = []
+    let it = gguf.TensorIter.new(info)
+    while it.next(head) is .Some(t) {
+        let .Some(name) = t.name.to_str(head) else { fail GpuError { message: "mmproj tensor name not UTF-8" } }
+        if t.elem_type != 0 && t.elem_type != 1 {
+            fail GpuError { message: "mmproj tensor $name must be F32 or F16 (got ${t.elem_type}); use mmproj-F16.gguf" }
+        }
+        index.insert(name, refs.len())
+        refs.push(vit_to_ref(t, info.data_offset))
+    }
+
+    let n_layers = gguf.get_u32(head, "clip.vision.block_count") ?? 27
+    let n_embd = gguf.get_u32(head, "clip.vision.embedding_length") ?? 1152
+    let n_ff = gguf.get_u32(head, "clip.vision.feed_forward_length") ?? 4304
+    let n_heads = gguf.get_u32(head, "clip.vision.attention.head_count") ?? 16
+    let patch_size = gguf.get_u32(head, "clip.vision.patch_size") ?? 16
+    let merge_size = gguf.get_u32(head, "clip.vision.spatial_merge_size") ?? 2
+    let proj_dim = gguf.get_u32(head, "clip.vision.projection_dim") ?? 4096
+    let eps = gguf.get_f32(head, "clip.vision.attention.layer_norm_epsilon") ?? 1.0e-6f32
+    if merge_size != 2 { fail GpuError { message: "expected spatial_merge_size=2, got $merge_size" } }
+
+    let pos_emb = vit_need_f32(index, refs, "v.position_embd.weight")?
+    let src_grid: u32 = 0
+    while (src_grid + 1u32) * (src_grid + 1u32) <= pos_emb.n_out { src_grid += 1u32 }
+    if src_grid * src_grid != pos_emb.n_out {
+        fail GpuError { message: "v.position_embd.weight count ${pos_emb.n_out} is not a square grid" }
+    }
+
+    let none = vit_empty_ref()
+    let layers: Vec<VitLayer> = []
+    for l in 0u32..n_layers {
+        let p = "v.blk.$l."
+        let ds_p = "v.deepstack.$l."
+        let has_ds = index.contains("${ds_p}norm.weight")
+        layers.push(VitLayer {
+            ln1_w: vit_need_f32(index, refs, "${p}ln1.weight")?,
+            ln1_b: vit_need_f32(index, refs, "${p}ln1.bias")?,
+            attn_qkv_w: vit_need_f16(index, refs, "${p}attn_qkv.weight")?,
+            attn_qkv_b: vit_need_f32(index, refs, "${p}attn_qkv.bias")?,
+            attn_out_w: vit_need_f16(index, refs, "${p}attn_out.weight")?,
+            attn_out_b: vit_need_f32(index, refs, "${p}attn_out.bias")?,
+            ln2_w: vit_need_f32(index, refs, "${p}ln2.weight")?,
+            ln2_b: vit_need_f32(index, refs, "${p}ln2.bias")?,
+            ffn_up_w: vit_need_f16(index, refs, "${p}ffn_up.weight")?,
+            ffn_up_b: vit_need_f32(index, refs, "${p}ffn_up.bias")?,
+            ffn_down_w: vit_need_f16(index, refs, "${p}ffn_down.weight")?,
+            ffn_down_b: vit_need_f32(index, refs, "${p}ffn_down.bias")?,
+            has_ds: has_ds,
+            ds_norm_w: if has_ds { vit_need_f32(index, refs, "${ds_p}norm.weight")? } else { none },
+            ds_norm_b: if has_ds { vit_need_f32(index, refs, "${ds_p}norm.bias")? } else { none },
+            ds_fc1_w: if has_ds { vit_need_f16(index, refs, "${ds_p}fc1.weight")? } else { none },
+            ds_fc1_b: if has_ds { vit_need_f32(index, refs, "${ds_p}fc1.bias")? } else { none },
+            ds_fc2_w: if has_ds { vit_need_f16(index, refs, "${ds_p}fc2.weight")? } else { none },
+            ds_fc2_b: if has_ds { vit_need_f32(index, refs, "${ds_p}fc2.bias")? } else { none },
+        })
+    }
+
+    VitModel {
+        buf: buf,
+        n_layers: n_layers,
+        n_embd: n_embd,
+        n_ff: n_ff,
+        n_heads: n_heads,
+        patch_size: patch_size,
+        merge_size: merge_size,
+        proj_dim: proj_dim,
+        eps: eps,
+        src_grid: src_grid,
+        patch_w0: vit_need_f16(index, refs, "v.patch_embd.weight")?,
+        patch_w1: vit_need_f16(index, refs, "v.patch_embd.weight.1")?,
+        patch_b: vit_need_f32(index, refs, "v.patch_embd.bias")?,
+        pos_emb: pos_emb,
+        post_ln_w: vit_need_f32(index, refs, "v.post_ln.weight")?,
+        post_ln_b: vit_need_f32(index, refs, "v.post_ln.bias")?,
+        mm0_w: vit_need_f16(index, refs, "mm.0.weight")?,
+        mm0_b: vit_need_f32(index, refs, "mm.0.bias")?,
+        mm2_w: vit_need_f16(index, refs, "mm.2.weight")?,
+        mm2_b: vit_need_f32(index, refs, "mm.2.bias")?,
+        layers: layers,
+    }
+}
+
+/// Encodes an `OVRGB` raw image file (`magic "OVRGB\0\0\0"`, u32 width, u32 height, then planar
+/// CHW float32 RGB normalized `(px/255 - 0.5)/0.5`). Both dimensions must be multiples of 32.
+pub fn VitModel.encode_file(vm: VitModel, g: Gpu, path: str) -> VitOut needs { GpuSys } fails { GpuError } {
+    let img_len: u64 = 0
+    let img_buf = g.map_file(path, mut img_len)?
+    if img_len < 16 { fail GpuError { message: "image-raw file too small: $path" } }
+    let hdr: Vec<u8> = Vec.filled(16, 0u8)
+    img_buf.read(0, mut hdr)?
+    if hdr[0] != 79u8 || hdr[1] != 86u8 || hdr[2] != 82u8 || hdr[3] != 71u8 || hdr[4] != 66u8 {
+        fail GpuError { message: "bad OVRGB magic in $path" }
+    }
+    let w = std.bytes.load_u32_le(hdr, 8)
+    let h = std.bytes.load_u32_le(hdr, 12)
+    let unit = vm.patch_size * vm.merge_size
+    if w == 0 || h == 0 || w % unit != 0 || h % unit != 0 {
+        fail GpuError { message: "image-raw size ${w}x${h} must be nonzero multiples of $unit" }
+    }
+    let need_bytes = 16u64 + 3u64 * w.to_u64() * h.to_u64() * 4u64
+    if img_len < need_bytes {
+        fail GpuError { message: "image-raw truncated: got $img_len bytes, want $need_bytes" }
+    }
+
+    let gw = w / vm.patch_size
+    let gh = h / vm.patch_size
+    let n_pos = gw * gh
+    let gw_m = gw / vm.merge_size
+    let gh_m = gh / vm.merge_size
+    let n_vis = gw_m * gh_m
+    let e = vm.n_embd
+    let f = vm.n_ff
+    let hd = e / vm.n_heads
+    let m_dim = e * 4u32
+    let p_dim = vm.proj_dim
+
+    let no_c: [u32; 0] = []
+    let p_patch = g.pipeline("vit_patch_embed", no_c)?
+    let p_ln = g.pipeline("vit_layernorm", no_c)?
+    let p_lin = g.pipeline("vit_linear_f16_bias", no_c)?
+    let p_mm_f16 = g.pipeline("mul_mm_pre_f16", no_c)?
+    let p_bias = g.pipeline("vit_add_bias", no_c)?
+    let p_rope = g.pipeline("vit_rope_qkv", no_c)?
+    let p_attn = g.pipeline("vit_attn", no_c)?
+    let p_gelu = g.pipeline("vit_gelu", no_c)?
+    let p_add = g.pipeline("add", no_c)?
+
+    let np = n_pos.to_u64()
+    let nv = n_vis.to_u64()
+    let x = g.buffer(np * e.to_u64() * 4)?
+    let xn = g.buffer(np * e.to_u64() * 4)?
+    let qkv = g.buffer(np * 3u64 * e.to_u64() * 4)?
+    let att = g.buffer(np * e.to_u64() * 4)?
+    let o = g.buffer(np * e.to_u64() * 4)?
+    let ff = g.buffer(np * f.to_u64() * 4)?
+    let m_norm = g.buffer(nv * m_dim.to_u64() * 4)?
+    let m_mid = g.buffer(nv * m_dim.to_u64() * 4)?
+    let vis_embd = g.buffer(nv * p_dim.to_u64() * 4)?
+    let ds: Vec<Buf> = []
+
+    let e0 = g.begin()?
+    // Patch embed + temporal merge + 2D bilinear pos emb.
+    e0.pipe(p_patch)?
+    e0.buf(0, img_buf, 16)?
+    e0.buf(1, vm.buf, vm.patch_w0.off)?
+    e0.buf(2, vm.buf, vm.patch_w1.off)?
+    e0.buf(3, vm.buf, vm.patch_b.off)?
+    e0.buf(4, vm.buf, vm.pos_emb.off)?
+    e0.buf(5, x, 0)?
+    e0.params(6, [gw, gh, vm.patch_size, e, vm.src_grid])?
+    e0.dispatch([(e + 63u32) / 64u32, n_pos, 1u32], [64u32, 1u32, 1u32])?
+    e0.barrier()?
+
+    let scale_bits = (1.0f32 / std.f32.sqrt(hd.to_f32())).to_bits()
+    let eps_bits = vm.eps.to_bits()
+    let total_pairs = vm.n_heads * (hd / 2u32)
+    let ne_tot = n_pos * e
+    let nf_tot = n_pos * f
+    let nm_tot = n_vis * m_dim
+
+    for li in 0u64..vm.layers.len() {
+        let ly = vm.layers[li]
+        // LN1
+        e0.pipe(p_ln)?
+        e0.buf(0, x, 0)?
+        e0.buf(1, vm.buf, ly.ln1_w.off)?
+        e0.buf(2, vm.buf, ly.ln1_b.off)?
+        e0.buf(3, xn, 0)?
+        e0.params(4, [n_pos, e, eps_bits])?
+        e0.dispatch([n_pos, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e0.barrier()?
+        // QKV linear + bias (reuse simdgroup_matrix mul_mm_pre_f16)
+        enc_vit_lin(e0, p_mm_f16, p_bias, p_lin, vm.buf, ly.attn_qkv_w, ly.attn_qkv_b, xn, qkv, n_pos)?
+        e0.barrier()?
+        // 2D ViT RoPE in-place
+        e0.pipe(p_rope)?
+        e0.buf(0, qkv, 0)?
+        e0.params(1, [n_pos, vm.n_heads, hd, 3u32 * e])?
+        e0.params(2, [gw])?
+        e0.dispatch([(total_pairs + 63u32) / 64u32, n_pos, 1u32], [64u32, 1u32, 1u32])?
+        e0.barrier()?
+        // Bidirectional self-attention (zero-barrier register-resident online softmax)
+        e0.pipe(p_attn)?
+        e0.buf(0, qkv, 0)?
+        e0.buf(1, att, 0)?
+        e0.params(2, [n_pos, vm.n_heads, hd, scale_bits])?
+        e0.dispatch([(n_pos + 3u32) / 4u32, vm.n_heads, 1u32], [128u32, 1u32, 1u32])?
+        e0.barrier()?
+        // Out projection + bias
+        enc_vit_lin(e0, p_mm_f16, p_bias, p_lin, vm.buf, ly.attn_out_w, ly.attn_out_b, att, o, n_pos)?
+        e0.barrier()?
+        // Residual 1: x += o
+        e0.pipe(p_add)?
+        e0.buf(0, x, 0)?
+        e0.buf(1, o, 0)?
+        e0.buf(2, x, 0)?
+        e0.params(3, [ne_tot, 1u32, 0u32])?
+        e0.dispatch([((ne_tot / 4u32) + 255u32) / 256u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e0.barrier()?
+        // LN2
+        e0.pipe(p_ln)?
+        e0.buf(0, x, 0)?
+        e0.buf(1, vm.buf, ly.ln2_w.off)?
+        e0.buf(2, vm.buf, ly.ln2_b.off)?
+        e0.buf(3, xn, 0)?
+        e0.params(4, [n_pos, e, eps_bits])?
+        e0.dispatch([n_pos, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e0.barrier()?
+        // FFN up + GELU + FFN down
+        enc_vit_lin(e0, p_mm_f16, p_bias, p_lin, vm.buf, ly.ffn_up_w, ly.ffn_up_b, xn, ff, n_pos)?
+        e0.barrier()?
+        e0.pipe(p_gelu)?
+        e0.buf(0, ff, 0)?
+        e0.buf(1, ff, 0)?
+        e0.params(2, [nf_tot, 1u32, 0u32])?
+        e0.dispatch([((nf_tot / 4u32) + 255u32) / 256u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e0.barrier()?
+        enc_vit_lin(e0, p_mm_f16, p_bias, p_lin, vm.buf, ly.ffn_down_w, ly.ffn_down_b, ff, o, n_pos)?
+        e0.barrier()?
+        // Residual 2: x += o
+        e0.pipe(p_add)?
+        e0.buf(0, x, 0)?
+        e0.buf(1, o, 0)?
+        e0.buf(2, x, 0)?
+        e0.params(3, [ne_tot, 1u32, 0u32])?
+        e0.dispatch([((ne_tot / 4u32) + 255u32) / 256u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+        e0.barrier()?
+        // Optional DeepStack merger (postshuffle norm over [n_vis, 4*e] -> fc1 -> gelu -> fc2)
+        if ly.has_ds {
+            let ds_buf = g.buffer(nv * p_dim.to_u64() * 4)?
+            e0.pipe(p_ln)?
+            e0.buf(0, x, 0)?
+            e0.buf(1, vm.buf, ly.ds_norm_w.off)?
+            e0.buf(2, vm.buf, ly.ds_norm_b.off)?
+            e0.buf(3, m_norm, 0)?
+            e0.params(4, [n_vis, m_dim, eps_bits])?
+            e0.dispatch([n_vis, 1u32, 1u32], [256u32, 1u32, 1u32])?
+            e0.barrier()?
+            enc_vit_lin(e0, p_mm_f16, p_bias, p_lin, vm.buf, ly.ds_fc1_w, ly.ds_fc1_b, m_norm, m_mid, n_vis)?
+            e0.barrier()?
+            e0.pipe(p_gelu)?
+            e0.buf(0, m_mid, 0)?
+            e0.buf(1, m_mid, 0)?
+            e0.params(2, [nm_tot, 1u32, 0u32])?
+            e0.dispatch([((nm_tot / 4u32) + 255u32) / 256u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+            e0.barrier()?
+            enc_vit_lin(e0, p_mm_f16, p_bias, p_lin, vm.buf, ly.ds_fc2_w, ly.ds_fc2_b, m_mid, ds_buf, n_vis)?
+            e0.barrier()?
+            ds.push(ds_buf)
+        }
+    }
+
+    // Final post_ln over [n_pos, e], then 2x2 merge view [n_vis, 4*e] -> mm.0 -> gelu -> mm.2.
+    e0.pipe(p_ln)?
+    e0.buf(0, x, 0)?
+    e0.buf(1, vm.buf, vm.post_ln_w.off)?
+    e0.buf(2, vm.buf, vm.post_ln_b.off)?
+    e0.buf(3, xn, 0)?
+    e0.params(4, [n_pos, e, eps_bits])?
+    e0.dispatch([n_pos, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e0.barrier()?
+    enc_vit_lin(e0, p_mm_f16, p_bias, p_lin, vm.buf, vm.mm0_w, vm.mm0_b, xn, m_mid, n_vis)?
+    e0.barrier()?
+    e0.pipe(p_gelu)?
+    e0.buf(0, m_mid, 0)?
+    e0.buf(1, m_mid, 0)?
+    e0.params(2, [nm_tot, 1u32, 0u32])?
+    e0.dispatch([((nm_tot / 4u32) + 255u32) / 256u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+    e0.barrier()?
+    enc_vit_lin(e0, p_mm_f16, p_bias, p_lin, vm.buf, vm.mm2_w, vm.mm2_b, m_mid, vis_embd, n_vis)?
+    e0.submit()?
+    let _span = e0.wait()?
+
+    x.release()
+    xn.release()
+    qkv.release()
+    att.release()
+    o.release()
+    ff.release()
+    m_norm.release()
+    m_mid.release()
+    img_buf.release()
+
+    VitOut { vis_embd: vis_embd, ds: ds, gh_m: gh_m, gw_m: gw_m, n_vis: n_vis }
+}

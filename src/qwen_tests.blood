@@ -381,3 +381,19 @@ test "tokenizer rejects wrong element types for tokens, token_type, and merges" 
     g3.flag("tokenizer.ggml.add_bos_token", false)
     assert vocab_error(g3.head()).contains("tokenizer.ggml.merges")
 }
+
+test "a Qwen3-VL header loads with split rotation and Q/K norms" {
+    let g = tiny_keys("qwen3vl")
+    g.flag("tokenizer.ggml.add_bos_token", false)
+    g.i32s("qwen3vl.rope.dimension_sections", [24u32, 20, 20, 0])
+    tiny_tensors(mut g)
+    g.tensor("blk.0.attn_q_norm.weight", 0, [32u64])
+    g.tensor("blk.0.attn_k_norm.weight", 0, [32u64])
+    let (e, got) = parsed(g)
+    assert e == "none"
+    let .Some(c) = got else { assert false; return }
+    assert c.split_rope && c.layers == 1 && c.heads == 4 && c.kv_heads == 2 && c.head_dim == 32
+    let h = g.head()
+    let m = try { parse_meta(h, h.len() + g.data)? } catch { GpuError { .. } => { assert false; return } }
+    assert m.weights.layers[0].attn_q_norm.n_in == 32 && m.weights.layers[0].attn_k_norm.n_in == 32
+}

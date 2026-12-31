@@ -21,6 +21,8 @@ static const char bc_msl[] = {
 #embed "kernels/attn_tail.metal"
     ,
 #embed "kernels/ops.metal"
+    ,
+#embed "kernels/vit_qwen3vl.metal"
     , 0};
 
 static _Thread_local char bc_err[2048];
