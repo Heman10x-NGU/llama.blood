@@ -136,7 +136,7 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let .Some(arch) = gguf.get_str(head, "general.architecture") else {
         fail GpuError { message: "missing GGUF key general.architecture" }
     }
-    if arch != "llama" && arch != "qwen3" { fail GpuError { message: "unsupported architecture $arch, want llama or qwen3" } }
+    if arch != "llama" && arch != "qwen3" && arch != "qwen3vl" { fail GpuError { message: "unsupported architecture $arch, want llama, qwen3, or qwen3vl" } }
 
     let names: Vec<str> = []
     // Tensor name to its place in `refs`.
@@ -219,13 +219,14 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let output_norm = need_vector(index, refs, "output_norm.weight", n_embd)?
     let output = if index.contains("output.weight") { need_weight(index, refs, "output.weight", n_embd, n_vocab)? } else { token_embd }
 
+    let is_qwen3 = arch == "qwen3" || arch == "qwen3vl"
     let layers: Vec<Layer> = []
     for l in 0u32..n_layers {
         let p = "blk.$l."
         layers.push(Layer {
             attn_norm: need_vector(index, refs, "${p}attn_norm.weight", n_embd)?,
-            attn_q_norm: if arch == "qwen3" { need_vector(index, refs, "${p}attn_q_norm.weight", head_dim)? } else { none },
-            attn_k_norm: if arch == "qwen3" { need_vector(index, refs, "${p}attn_k_norm.weight", head_dim)? } else { none },
+            attn_q_norm: if is_qwen3 { need_vector(index, refs, "${p}attn_q_norm.weight", head_dim)? } else { none },
+            attn_k_norm: if is_qwen3 { need_vector(index, refs, "${p}attn_k_norm.weight", head_dim)? } else { none },
             attn_q: need_weight(index, refs, "${p}attn_q.weight", n_embd, q_dim)?,
             attn_k: need_weight(index, refs, "${p}attn_k.weight", n_embd, kv_dim)?,
             attn_v: need_weight(index, refs, "${p}attn_v.weight", n_embd, kv_dim)?,
@@ -242,7 +243,7 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     // A file that never adds BOS may leave its ID out (some Qwen3 files do). EOS then fills the unused field.
     let eos = need_u32(head, "tokenizer.ggml.eos_token_id")?
     let config = Config {
-        split_rope: arch == "qwen3",
+        split_rope: is_qwen3,
         layers: n_layers,
         n_embd: n_embd,
         n_ff: n_ff,

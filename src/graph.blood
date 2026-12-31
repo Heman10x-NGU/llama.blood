@@ -336,6 +336,108 @@ pub fn Graph.prefill(mut gr: Graph, tokens: [u32]) needs { GpuSys } fails { GpuE
     }
 }
 
+/// Multimodal prefill for Qwen3-VL: replaces rows `[vis_start, vis_start + vis.n_vis)` with
+/// `vis.vis_embd`, injects `vis.ds[li]` after layers `0..vis.ds.len()`, and applies IMRoPE.
+pub fn Graph.prefill_mm(mut gr: Graph, tokens: [u32], pos_t: [u32], pos_h: [u32], pos_w: [u32], vis_start: u64, vis: VitOut, sections: [u32; 4]) needs { GpuSys } fails { GpuError } {
+    let total = tokens.len()
+    if gr.prefix_len.to_u64() + total > gr.cap_p.to_u64() {
+        fail GpuError { message: "prefill_mm of $total tokens overflows the shared cache (${gr.prefix_len} of ${gr.cap_p} used)" }
+    }
+    if pos_t.len() != total || pos_h.len() != total || pos_w.len() != total {
+        fail GpuError { message: "prefill_mm pos_t/pos_h/pos_w length mismatch" }
+    }
+    let no_c: [u32; 0] = []
+    let p_copy_vis = gr.g.pipeline("vit_copy_vis", no_c)?
+    let p_add_vis = gr.g.pipeline("vit_add_vis", no_c)?
+    let p_rope_q_im = gr.g.pipeline("rope_q_imrope", no_c)?
+    let p_kv_im = gr.g.pipeline("kv_store_imrope", no_c)?
+    let pos_thw = gr.g.buffer(PREFILL_CHUNK.to_u64() * 3u64 * 4u64)?
+    let c = gr.config
+    let s = gr.shape
+    let layer_bytes = 2 * c.kv_heads.to_u64() * gr.cap_p.to_u64() * c.head_dim.to_u64()
+    let nl = gr.layers.len()
+    let vis_end = vis_start + vis.n_vis.to_u64()
+    let i: u64 = 0
+    while i < total {
+        let end = if i + PREFILL_CHUNK.to_u64() < total { i + PREFILL_CHUNK.to_u64() } else { total }
+        let cn = (end - i).to_u32()
+        let pos0 = gr.prefix_len
+        gr.check_ids(tokens[i..end])?
+        gr.put_u32s(gr.tokens, tokens[i..end])?
+        let rbs: Vec<u32> = [pos0 + j for j in 0u32..cn]
+        gr.put_u32s(gr.row_base, rbs)?
+        gr.io.clear()
+        for k in i..end {
+            gr.io.push_u32_le(pos_t[k])
+            gr.io.push_u32_le(pos_h[k])
+            gr.io.push_u32_le(pos_w[k])
+        }
+        pos_thw.write(0, gr.io)?
+
+        let ov0 = if i > vis_start { i } else { vis_start }
+        let ov1 = if end < vis_end { end } else { vis_end }
+        let ov_n: u32 = if ov0 < ov1 { (ov1 - ov0).to_u32() } else { 0u32 }
+        let src_off: u32 = if ov_n > 0 { (ov0 - vis_start).to_u32() } else { 0u32 }
+        let dst_off: u32 = if ov_n > 0 { (ov0 - i).to_u32() } else { 0u32 }
+
+        let a = AttnParams {
+            prefix_len: pos0 + cn, prefix_cap: gr.cap_p, tail_cap: 0, agent_stride: 0,
+            n_prefix_parts: 0, n_parts: 0, scale: 1.0f32 / std.f32.sqrt(c.head_dim.to_f32()), pos0: pos0,
+        }
+        let e = gr.g.begin()?
+        gr.ops.enc_embed(e, gr.w, gr.token_embd, at(gr.tokens, 0), at(gr.x, 0), cn)?
+        e.barrier()?
+        if ov_n > 0 {
+            e.pipe(p_copy_vis)?
+            e.buf(0, vis.vis_embd, 0)?
+            e.buf(1, gr.x, 0)?
+            e.params(2, [ov_n, c.n_embd, src_off, dst_off])?
+            e.dispatch([(c.n_embd + 63u32) / 64u32, ov_n, 1u32], [64u32, 1u32, 1u32])?
+            e.barrier()?
+        }
+        if nl > 0 {
+            gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.layers[0].attn_norm.off), at(gr.xn, 0), cn, c.n_embd, c.norm_eps)?
+            e.barrier()?
+        }
+        for li in 0u64..nl {
+            let ly = gr.layers[li]
+            let kv_off = li * layer_bytes
+            gr.mat(e, ly.attn_q, gr.xn, gr.q, cn, true)?
+            gr.mat(e, ly.attn_k, gr.xn, gr.k, cn, true)?
+            gr.mat(e, ly.attn_v, gr.xn, gr.v, cn, true)?
+            e.barrier()?
+            gr.enc_qk_norm(e, ly, cn)?
+            enc_rope_q_imrope(p_rope_q_im, e, s, at(gr.q, 0), at(gr.qr, 0), at(gr.inv_freq, 0), at(pos_thw, 0), sections, cn)?
+            enc_kv_store_imrope(p_kv_im, e, s, at(gr.k, 0), at(gr.v, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off),
+                at(gr.inv_freq, 0), at(pos_thw, 0), at(gr.row_base, 0), cn, gr.cap_p * c.head_dim, c.head_dim, sections)?
+            e.barrier()?
+            gr.tail.enc_prefill(e, s, a, at(gr.qr, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off), at(gr.att, 0), cn)?
+            e.barrier()?
+            gr.mat(e, ly.attn_output, gr.att, gr.o, cn, true)?
+            e.barrier()?
+            let has_ds = ov_n > 0 && li < vis.ds.len() && li + 1 < nl
+            if has_ds {
+                gr.enc_ffn(e, li, cn, true, 0u64)?
+                e.pipe(p_add_vis)?
+                e.buf(0, vis.ds[li], 0)?
+                e.buf(1, gr.x, 0)?
+                e.params(2, [ov_n, c.n_embd, src_off, dst_off])?
+                e.dispatch([(c.n_embd + 63u32) / 64u32, ov_n, 1u32], [64u32, 1u32, 1u32])?
+                e.barrier()?
+                gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.layers[li + 1].attn_norm.off), at(gr.xn, 0), cn, c.n_embd, c.norm_eps)?
+                e.barrier()?
+            } else {
+                let next_norm = if li + 1 < nl { gr.layers[li + 1].attn_norm.off } else { 0u64 }
+                gr.enc_ffn(e, li, cn, true, next_norm)?
+            }
+        }
+        gr.finish(e)?
+        gr.prefix_len += cn
+        i = end
+    }
+    pos_thw.release()
+}
+
 /// Keeps the first `n` tokens of the shared cache. Later prefills overwrite the rest.
 pub fn Graph.truncate(mut gr: Graph, n: u32) fails { GpuError } {
     if n > gr.prefix_len { fail GpuError { message: "cannot truncate a prefix of ${gr.prefix_len} tokens to $n" } }

@@ -197,7 +197,29 @@ priv struct GenArgs {
     have_system: bool
     template: str
     no_think: bool
+    mmproj: str
+    image_raw: str
     sp: SampleParams
+}
+
+priv fn push_text_pos(ids: [u32], from: u64, mut pos_t: Vec<u32>, mut pos_h: Vec<u32>, mut pos_w: Vec<u32>, mut cur_pos: u32) {
+    for _k in from..ids.len() {
+        pos_t.push(cur_pos)
+        pos_h.push(cur_pos)
+        pos_w.push(cur_pos)
+        cur_pos += 1u32
+    }
+}
+
+priv fn read_mrope_sections(head: [u8]) -> [u32; 4] {
+    let out: [u32; 4] = [24u32, 20u32, 20u32, 0u32]
+    if gguf.get_array_info(head, "qwen3vl.rope.dimension_sections") is .Some(arr) {
+        if (arr.elem_type == .Int32 || arr.elem_type == .Uint32) && arr.count >= 3 && arr.data_offset + arr.count * 4 <= head.len() {
+            let n = if arr.count < 4 { arr.count } else { 4u64 }
+            for i in 0u64..n { out[i] = std.bytes.load_u32_le(head, arr.data_offset + i * 4) }
+        }
+    }
+    out
 }
 
 /// Decodes up to `n` tokens after the prompt and writes each one as it arrives. The prompt minus
@@ -210,15 +232,73 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
     tok.check_model(m.config.n_vocab)?
     let text = if a.have_prompt { a.prompt.clone() } else { read_file(a.file)? }
     let ids: Vec<u32> = []
-    if a.chat {
+    let pos_t: Vec<u32> = []
+    let pos_h: Vec<u32> = []
+    let pos_w: Vec<u32> = []
+    let vis_start: u64 = 0
+    let have_vis = a.image_raw != ""
+    let decode_pos0: u32 = 0
+    let vis_opt: Option<VitOut> = .None
+    if have_vis {
+        let vm = VitModel.open(g, a.mmproj)?
+        let tv0 = std.perf.now_ns()
+        let vo = vm.encode_file(g, a.image_raw)?
+        let tv1 = std.perf.now_ns()
+        std.sys.Stdio.eprintln("vit encoded ${vo.gw_m}x${vo.gh_m} (${vo.n_vis} tokens) in ${ms(tv1 - tv0)} ms")
+        let b = ChatBuf { ids: [], plain: "" }
+        let cur_pos: u32 = 0
+        if a.have_system {
+            let p0 = b.ids.len()
+            b.mark(tok, "<|im_start|>")?
+            b.text("system\n")
+            b.text(a.system.clone())
+            b.mark(tok, "<|im_end|>")?
+            b.text("\n")
+            b.flush(tok)
+            push_text_pos(b.ids, p0, mut pos_t, mut pos_h, mut pos_w, mut cur_pos)
+        }
+        let p1 = b.ids.len()
+        b.mark(tok, "<|im_start|>")?
+        b.text("user\n")
+        b.mark(tok, "<|vision_start|>")?
+        b.flush(tok)
+        push_text_pos(b.ids, p1, mut pos_t, mut pos_h, mut pos_w, mut cur_pos)
+        let .Some(img_pad_id) = tok.special_id("<|image_pad|>") else {
+            fail GpuError { message: "vocabulary lacks <|image_pad|>" }
+        }
+        vis_start = b.ids.len()
+        for sy in 0u32..vo.gh_m {
+            for sx in 0u32..vo.gw_m {
+                b.ids.push(img_pad_id)
+                pos_t.push(cur_pos)
+                pos_h.push(cur_pos + sy)
+                pos_w.push(cur_pos + sx)
+            }
+        }
+        cur_pos += if vo.gh_m > vo.gw_m { vo.gh_m } else { vo.gw_m }
+        let p2 = b.ids.len()
+        b.mark(tok, "<|vision_end|>")?
+        b.text(text)
+        b.mark(tok, "<|im_end|>")?
+        b.text("\n")
+        b.mark(tok, "<|im_start|>")?
+        b.text("assistant\n")
+        b.flush(tok)
+        push_text_pos(b.ids, p2, mut pos_t, mut pos_h, mut pos_w, mut cur_pos)
+        ids = b.ids
+        decode_pos0 = cur_pos - 1u32
+        vis_opt = .Some(vo)
+    } else if a.chat {
         let style = chat_style_for(m.head, a.template)?
         let msgs: Vec<ChatMsg> = []
         if a.have_system { msgs.push(ChatMsg { role: ChatRole.System, text: a.system.clone() }) }
         msgs.push(ChatMsg { role: ChatRole.User, text: text })
         ids = chat_encode(tok, style, msgs)?
         if a.no_think { chat_no_think(tok, style, mut ids)? }
+        decode_pos0 = (ids.len() - 1).to_u32()
     } else {
         ids = tok.encode(text, tok.add_bos)
+        decode_pos0 = (ids.len() - 1).to_u32()
     }
     let np = ids.len()
     if np == 0 { fail GpuError { message: "the prompt has no tokens" } }
@@ -230,14 +310,19 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
     let gr = Graph.open(g, m, (np - 1).to_u32(), n + 1, 1)?
     gr.set_eog(tok.eog)?
     let t0 = std.perf.now_ns()
-    gr.prefill(ids[0..np - 1])?
+    if vis_opt is .Some(vo) {
+        let sections = read_mrope_sections(m.head)
+        gr.prefill_mm(ids[0..np - 1], pos_t[0..np - 1], pos_h[0..np - 1], pos_w[0..np - 1], vis_start, vo, sections)?
+    } else {
+        gr.prefill(ids[0..np - 1])?
+    }
     let t1 = std.perf.now_ns()
     let generated: Vec<u32> = []
     let dec = Utf8Decoder.new()
     let cur = ids[np - 1]
     let steps: u64 = 0
     for s in 0u32..n {
-        let pos = (np - 1).to_u32() + s
+        let pos = decode_pos0 + s
         let t: u32 = 0
         if sampling {
             let _argmax = gr.decode_step([cur], [pos], [s + 1], 1)?
@@ -265,11 +350,11 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
 
 /// Parses `generate` flags, in any order after MODEL.
 priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
-    let usage = "usage: blood_cpp generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template $CHAT_TEMPLATE_NAMES] [--no-think] $SAMPLE_USAGE [--ignore-eos] [--json]\n  Greedy unless --chat or a sampling flag is given; then llama.cpp's defaults apply (temp 0.8, top-k 40, top-p 0.95, min-p 0.05).\n  --no-think makes Qwen3 answer without thinking first.\n  --top-k 0 keeps the whole vocabulary and costs about 13 ms per token."
+    let usage = "usage: blood_cpp generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template $CHAT_TEMPLATE_NAMES] [--no-think] [--mmproj PATH --image-raw PATH] $SAMPLE_USAGE [--ignore-eos] [--json]\n  Greedy unless --chat or a sampling flag is given; then llama.cpp's defaults apply (temp 0.8, top-k 40, top-p 0.95, min-p 0.05).\n  --no-think makes Qwen3 answer without thinking first.\n  --top-k 0 keeps the whole vocabulary and costs about 13 ms per token."
     if args.len() < 2 { fail GpuError { message: usage } }
     let ga = GenArgs {
         model: args[1].clone(), file: "", prompt: "", have_prompt: false, n: 0, ignore_eos: false, json: false,
-        chat: false, system: "", have_system: false, template: "", no_think: false, sp: SampleParams.greedy(),
+        chat: false, system: "", have_system: false, template: "", no_think: false, mmproj: "", image_raw: "", sp: SampleParams.greedy(),
     }
     let sf = SampleFlags.new(llama_defaults())
     let have_n = false
@@ -290,6 +375,10 @@ priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fa
             } else if f == "--chat-template" {
                 ga.template = v
                 have_template = true
+            } else if f == "--mmproj" {
+                ga.mmproj = v
+            } else if f == "--image-raw" {
+                ga.image_raw = v
             } else if f == "-n" {
                 ga.n = std.num.parse_u32(v) catch { _ => fail GpuError { message: "-n wants a number, got $v" } }
                 have_n = true
@@ -301,7 +390,8 @@ priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fa
         i += 1
     }
     if (ga.file == "") == !ga.have_prompt || !have_n { fail GpuError { message: usage } }
-    if (ga.have_system || have_template || ga.no_think) && !ga.chat { fail GpuError { message: "--system, --chat-template, and --no-think need --chat" } }
+    if (ga.have_system || have_template || ga.no_think || ga.image_raw != "") && !ga.chat { fail GpuError { message: "--system, --chat-template, --no-think, and --image-raw need --chat" } }
+    if (ga.image_raw != "") != (ga.mmproj != "") { fail GpuError { message: "--image-raw and --mmproj must be used together" } }
     ga.sp = sf.params(ga.chat)?
     generate(ga)?
 }
