@@ -15,6 +15,7 @@ layout(push_constant, scalar) uniform PC {
     uint n_heads;
     uint head_dim;
     uint head_stride;
+    uint row_unit;
 } pc;
 
 void main() {
@@ -41,7 +42,7 @@ void main() {
     vec2 r = rot_pair(k0, k1, f, p);
     k0 = r.x;
     k1 = r.y;
-    uint64_t dst_bytes = (uint64_t(U32Buf(pc.row_base).d[row]) + uint64_t(g) * uint64_t(pc.head_stride) + uint64_t(d)) * 2ul;
+    uint64_t dst_bytes = (uint64_t(U32Buf(pc.row_base).d[row]) * uint64_t(pc.row_unit) + uint64_t(g) * uint64_t(pc.head_stride) + uint64_t(d)) * 2ul;
     U16BufW kc = U16BufW(pc.k_cache + dst_bytes);
     U16BufW vc = U16BufW(pc.v_cache + dst_bytes);
     kc.d[0] = uint16_t(f32_to_f16_rne(k0));

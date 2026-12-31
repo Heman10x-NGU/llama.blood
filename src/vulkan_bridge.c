@@ -622,7 +622,7 @@ static int find_spv(const char *name) {
 static const struct { const char *name, *sig; uint32_t lx; } k_fixed[] = {
     { "rms_norm", "ppp3", 256 }, { "swiglu", "ppp3", 256 }, { "add", "ppp3", 256 },
     { "add_rms_norm", "pppp3", 256 }, { "rope_q", "pppp4", 64 }, { "rope_q_split", "pppp4", 64 },
-    { "kv_store", "ppppppp4", 64 }, { "kv_store_split", "ppppppp4", 64 }, { "argmax", "pp3", 256 },
+    { "kv_store", "ppppppp41", 64 }, { "kv_store_split", "ppppppp41", 64 }, { "argmax", "pp3", 256 },
 };
 
 int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t name_len,
