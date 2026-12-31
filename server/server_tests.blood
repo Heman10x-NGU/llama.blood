@@ -239,6 +239,21 @@ priv fn verdict(host: Option<str>, origin: Option<str>, post: bool, ct: Option<s
     }
 }
 
+priv fn host_status(port: u16, host: str) -> u16 {
+    match refuse(Access { port: port, origins: [] }, .Some(host.clone()), .None, false, .None) {
+        .Some(r) => r.status
+        .None => 200
+    }
+}
+
+test "a Host header without a port means port 80" {
+    for h in ["localhost", "LOCALHOST", "127.0.0.1", "localhost:80", "127.0.0.1:80"] {
+        assert host_status(80, h) == 200
+        assert host_status(8080, h) == 403
+    }
+    for h in ["evil.test", "evil.test:80", "localhost:8080", "localhost.evil.test", "localhost:", ""] { assert host_status(80, h) == 403 }
+}
+
 test "Host, Origin, and Content-Type are checked" {
     assert verdict(.Some("127.0.0.1:8080"), .None, false, .None) == 200
     assert verdict(.Some("LocalHost:8080"), .None, false, .None) == 200
