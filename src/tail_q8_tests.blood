@@ -1,0 +1,198 @@
+namespace bcpp
+
+priv const QM1: str = "models/l32-1b-q4_0.gguf"
+
+priv fn on_mac() -> bool { std.os.target() is .MacOs }
+
+/// `n` floats in -1 to 1, the same for the same seed.
+priv fn ramble(n: u64, seed: u32) -> Vec<f32> {
+    let x = seed
+    let out: Vec<f32> = []
+    for _i in 0u64..n {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223)
+        out.push((x >> 8).to_f32() / 8388608.0f32 - 1.0f32)
+    }
+    out
+}
+
+priv fn f32_buf(g: Gpu, v: [f32]) -> Buf needs { GpuSys } fails { GpuError } { u32_buf(g, [x.to_bits() for x in v])? }
+
+priv fn u32_buf(g: Gpu, v: [u32]) -> Buf needs { GpuSys } fails { GpuError } {
+    let bytes: Vec<u8> = []
+    for x in v { bytes.push_u32_le(x) }
+    let b = g.buffer(bytes.len())?
+    b.write(0, bytes)?
+    b
+}
+
+priv fn read_all(b: Buf, len: u64) -> Vec<u8> needs { GpuSys } fails { GpuError } {
+    let out: Vec<u8> = Vec.filled(len, 0u8)
+    b.read(0, mut out)?
+    out
+}
+
+priv fn half_at(b: [u8], i: u64) -> f32 { std.f16.from_bits(std.bytes.load_u16_le(b, 2 * i)).to_f32() }
+
+priv fn floats(b: Buf, n: u64) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    let raw = read_all(b, n * 4)?
+    [std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4)) for i in 0u64..n]
+}
+
+/// Stores the same tails in both formats, compares every value, then attends to both and compares the results.
+priv fn check_shape(g: Gpu, r: u32, d: u32, split: bool) needs { GpuSys } fails { GpuError } {
+    let kv: u32 = 2
+    let cap: u32 = 104
+    let lens: Vec<u32> = [1u32, 2, 7, 33, 64, 100, 104, 0]
+    let s = Shape { rows: 8, heads: kv * r, kv_heads: kv, head_dim: d, chunk: PREFIX_CHUNK }
+    let stride = kv * cap * d
+    let elems = 8 * stride.to_u64()
+    let pos: Vec<u32> = []
+    let base: Vec<u32> = []
+    for a in 0u32..8 { for t in 0u32..lens[a.to_u64()] { pos.push(t); base.push(a * stride + t * d) } }
+    let n = pos.len().to_u32()
+    let width = n.to_u64() * (kv * d).to_u64()
+    let k = f32_buf(g, ramble(width, 1))?
+    let v = f32_buf(g, ramble(width, 2))?
+    let inv = f32_buf(g, [1.0f32 / (1 + i).to_f32() for i in 0u32..d / 2])?
+    let (pb, bb, lb) = (u32_buf(g, pos)?, u32_buf(g, base)?, u32_buf(g, lens)?)
+    let q = ramble(8 * (s.heads * d).to_u64(), 3)
+    let qb = f32_buf(g, q)?
+    let caches: Vec<Buf> = []
+    let outs: Vec<Vec<f32>> = []
+    let sums: Vec<Vec<f32>> = []
+    let rows = 8 * s.heads.to_u64()
+    for q8 in [false, true] {
+        let ops = OpsPipes.open(g, s)?
+        if split { ops = ops.split_rope() }
+        let tail = AttnTailPipes.open(g, s)?
+        if q8 {
+            ops = ops.store_q8(g, s, split)?
+            tail = tail.tail_q8(g, s)?
+        }
+        let bytes = if q8 { elems / 16 * 17 } else { elems * 2 }
+        let (kc, vc) = (g.buffer(bytes)?, g.buffer(bytes)?)
+        let (po, ms) = (g.buffer(rows * d.to_u64() * 4)?, g.buffer(rows * 8)?)
+        let a = AttnParams { prefix_len: 0, prefix_cap: 1, tail_cap: cap, agent_stride: stride, n_prefix_parts: 0, n_parts: 1, scale: 1.0f32 / std.f32.sqrt(d.to_f32()), pos0: 0 }
+        let e = g.begin()?
+        ops.enc_kv_store(e, s, At { buf: k, off: 0 }, At { buf: v, off: 0 }, At { buf: kc, off: 0 }, At { buf: vc, off: 0 }, At { buf: inv, off: 0 }, At { buf: pb, off: 0 }, At { buf: bb, off: 0 }, n, cap * d)?
+        e.barrier()?
+        tail.enc_tail(e, s, a, At { buf: qb, off: 0 }, At { buf: kc, off: 0 }, At { buf: vc, off: 0 }, At { buf: po, off: 0 }, At { buf: ms, off: 0 }, At { buf: lb, off: 0 })?
+        e.submit()?
+        let _t = e.wait()?
+        caches.push(kc)
+        caches.push(vc)
+        outs.push(floats(po, rows * d.to_u64())?)
+        sums.push(floats(ms, rows * 2)?)
+    }
+    // Every value is within half a code step, plus the rounding of the FP16 value and of the scale, both under 0.001 here.
+    let head = (cap * d).to_u64()
+    let worst: f32 = 0.0
+    for c in 0u64..2 {
+        let f16s = read_all(caches[c], elems * 2)?
+        let codes = read_all(caches[2 + c], elems / 16 * 17)?
+        for i in 0u64..elems {
+            let at = i / head * (head / 16 * 17)
+            let scale = half_at(codes[at + head..at + head / 16 * 17], i % head / 32)
+            let code = codes[at + i % head].to_i32()
+            let got = (if code > 127 { code - 256 } else { code }).to_f32() * scale
+            let err = std.f32.abs(got - half_at(f16s, i))
+            assert err <= scale / 2.0f32 + 0.001f32
+            worst = std.num.max(worst, err)
+        }
+    }
+    assert worst > 0.0f32
+    // With every K and V off by at most `worst`, a score moves by at most ds = scale * |q|_1 * worst, so a weight moves by a
+    // factor within exp(2 ds), and the mean of V, whose values are below 1.5, by at most worst + 1.5 * (exp(2 ds) - 1).
+    for row in 0u64..rows {
+        let (z0, z1) = (sums[0][2 * row + 1], sums[1][2 * row + 1])
+        assert (z0 == 0.0f32) == (lens[row / s.heads.to_u64()] == 0) && (z1 == 0.0f32) == (z0 == 0.0f32)
+        if z0 == 0.0f32 { continue }
+        let l1: f32 = 0.0
+        for i in 0u64..d.to_u64() { l1 += std.f32.abs(q[row * d.to_u64() + i]) }
+        let ds = l1 * worst / std.f32.sqrt(d.to_f32())
+        let most = worst + 1.5f32 * (std.f32.exp(2.0f32 * ds) - 1.0f32) + 0.001f32
+        for i in row * d.to_u64()..(row + 1) * d.to_u64() { assert std.f32.abs(outs[0][i] / z0 - outs[1][i] / z1) <= most }
+    }
+}
+
+test "8-bit tails round trip and attend like FP16 in every shape" {
+    if on_mac() { return }
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        for d in [64u32, 128] { for r in [2u32, 3, 4, 8] { for split in [false, true] { check_shape(g, r, d, split)? } } }
+    }
+}
+
+/// Logits of every agent after feeding `tails` on top of a shared prefix of 300 tokens.
+priv fn tail_logits(g: Gpu, m: Model, tails: Vec<Vec<u32>>) -> Vec<Vec<f32>> needs { GpuSys } fails { GpuError } {
+    let n = tails.len()
+    let gr = Graph.open(g, m, 300, 41, n.to_u32())?
+    gr.prefill([1000 + (i * 7919) % 20000 for i in 0u32..300])?
+    for t in 0u32..40 {
+        let _x = gr.decode_step([tails[a][t.to_u64()] for a in 0u64..n], Vec.filled(n, 300 + t), Vec.filled(n, t + 1), n.to_u32())?
+    }
+    [gr.logits_row(a.to_u32())? for a in 0u64..n]
+}
+
+/// ln of the sum of exp(v).
+priv fn log_sum(v: [f32]) -> f64 {
+    let top = v[0]
+    for x in v { top = std.num.max(top, x) }
+    let z: f64 = 0.0
+    for x in v { z += std.f64.exp((x - top).to_f64()) }
+    top.to_f64() + std.f64.ln(z)
+}
+
+/// KL divergence of the distribution of logits `b` from that of `a`.
+priv fn kl(a: [f32], b: [f32]) -> f64 {
+    let (la, lb) = (log_sum(a), log_sum(b))
+    let sum: f64 = 0.0
+    for i in 0u64..a.len() {
+        let pa = a[i].to_f64() - la
+        sum += std.f64.exp(pa) * (pa - (b[i].to_f64() - lb))
+    }
+    sum
+}
+
+test "16 agents with 8-bit tails share a prefix, match lone agents, and stay close to FP16" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let m = Model.open(g, QM1)?
+        let tails: Vec<Vec<u32>> = [[1000 + (a * 977 + t * 6101) % 20000 for t in 0u32..40] for a in 0u32..16]
+        let f16s = if on_mac() { [] } else { tail_logits(g, m, tails.clone())? }
+        m.tail_q8 = true
+        if on_mac() {
+            let e = try { let _x = Graph.open(g, m, 16, 8, 1)?; "none" } catch { GpuError { message } => message }
+            assert e.contains("--tail-q8")
+            return
+        }
+        let q8 = tail_logits(g, m, tails.clone())?
+        for a in 0u64..16 {
+            // Not equal, so the 8-bit path ran. The layout study saw at most 0.02 at one position.
+            let x = kl(f16s[a], q8[a])
+            assert q8[a] != f16s[a] && x < 0.05
+        }
+        for a in [0u64, 7, 15] {
+            let alone = tail_logits(g, m, [tails[a].clone()])?
+            assert kl(alone[0], q8[a]) < 0.05
+        }
+    }
+}
+
+test "8-bit tails take 17/32 of the FP16 memory" {
+    if on_mac() { return }
+    provide { GpuSys } {
+        let used: Vec<u64> = []
+        for q8 in [false, true] {
+            let g = Gpu.open()?
+            let m = Model.open(g, QM1)?
+            m.tail_q8 = q8
+            let before = g.info(2)
+            let _gr = Graph.open(g, m, 16, 64, 16)?
+            used.push(g.info(2) - before)
+        }
+        // 1B: 16 rows, 16 layers, 8 KV heads of 64, 64 tokens, K and V.
+        let elems: u64 = 16 * 16 * 8 * 64 * 64 * 2
+        assert used[0] - used[1] == elems * 2 - elems / 16 * 17
+    }
+}

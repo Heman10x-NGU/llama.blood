@@ -43,11 +43,38 @@ static __device__ __forceinline__ float group_sum(float v) {
     return v;
 }
 
+// Where the K or V of one KV head is. k8, v4 and v2 give 8, 4 or 2 values from element `at` as halves; `at` is a
+// multiple of that count.
+struct CacheF16 {
+    const __half *p;
+    __device__ __forceinline__ uint4 k8(size_t at) const { return *(const uint4 *)(p + at); }
+    __device__ __forceinline__ uint2 v4(size_t at) const { return *(const uint2 *)(p + at); }
+    __device__ __forceinline__ uint32_t v2(size_t at) const { return *(const uint32_t *)(p + at); }
+};
+// kv_store_q8 writes it: signed codes, and one scale per 32 of them.
+struct CacheQ8 {
+    const uint8_t *p; const __half *scales;
+    // Codes i and i + 1 of the word c, times the scale of element `at`.
+    __device__ __forceinline__ uint32_t two(uint32_t c, uint32_t i, size_t at) const {
+        const uint32_t v = (c ^ 0x80808080u) >> (8 * i);
+        return as_u32(__hmul2(int_pair((v & 0xFFu) | (v & 0xFF00u) << 8, 128.0f), twice(scales[at / 32])));
+    }
+    __device__ __forceinline__ uint4 k8(size_t at) const {
+        const uint2 c = *(const uint2 *)(p + at);
+        return make_uint4(two(c.x, 0, at), two(c.x, 2, at), two(c.y, 0, at), two(c.y, 2, at));
+    }
+    __device__ __forceinline__ uint2 v4(size_t at) const {
+        const uint32_t c = *(const uint32_t *)(p + at);
+        return make_uint2(two(c, 0, at), two(c, 2, at));
+    }
+    __device__ __forceinline__ uint32_t v2(size_t at) const { return two(*(const uint16_t *)(p + at), 0, at); }
+};
+
 // B * R rows of D columns, T threads. Row r sees tokens 0 to seen(r % B) - 1, all below `total`. When it
 // sees none, its q is not read, because it can lie past the last query. store(r, c, o, m, z) gets the sum
 // o = Σ w * v of column c, with w = exp(score - m) and z = Σ w.
-template <uint32_t B, uint32_t R, uint32_t D, uint32_t T, class Seen, class Store>
-static __device__ __forceinline__ void attend(const float *q, const __half *k, const __half *v, uint32_t heads, uint32_t total,
+template <uint32_t B, uint32_t R, uint32_t D, uint32_t T, class Cache, class Seen, class Store>
+static __device__ __forceinline__ void attend(const float *q, const Cache &k, const Cache &v, uint32_t heads, uint32_t total,
                                               float scale, const Seen &seen, const Store &store) {
     constexpr uint32_t M = B * R, W = T / 32;
     constexpr uint32_t N = (M + 7) / 8 < ATTN_TILES ? (M + 7) / 8 : ATTN_TILES;
@@ -79,9 +106,9 @@ static __device__ __forceinline__ void attend(const float *q, const __half *k, c
 #pragma unroll
                 for (uint32_t h = 0; h < 2; h++) {
                     tok[u][h] = t0 + 16 * (warp * ATTN_TOK + u) + 8 * h + g;
-                    const uint4 *p = (const uint4 *)(k + (size_t)(tok[u][h] < total ? tok[u][h] : t0) * D + D / 4 * t);
+                    const size_t p = (size_t)(tok[u][h] < total ? tok[u][h] : t0) * D + D / 4 * t;
 #pragma unroll
-                    for (uint32_t i = 0; i < D / 32; i++) kw[u][h][i] = p[i];
+                    for (uint32_t i = 0; i < D / 32; i++) kw[u][h][i] = k.k8(p + 8 * i);
                 }
             }
             // Columns 2j and 2j + 1 of this thread for tile j, of the four tokens it holds in step i.
@@ -91,13 +118,13 @@ static __device__ __forceinline__ void attend(const float *q, const __half *k, c
 #pragma unroll
                 for (uint32_t j = 0; j < 4; j++) {
                     const uint32_t at = t0 + 16 * i + 4 * t + j;
-                    const __half *p = v + (size_t)(at < total ? at : t0) * D + warp * DW + 2 * DT * g;
+                    const size_t p = (size_t)(at < total ? at : t0) * D + warp * DW + 2 * DT * g;
                     if (DT == 2) {
-                        const uint2 e = *(const uint2 *)p;
+                        const uint2 e = v.v4(p);
                         vw[i][j][0] = e.x;
                         vw[i][j][DT - 1] = e.y;
                     } else {
-                        vw[i][j][0] = *(const uint32_t *)p;
+                        vw[i][j][0] = v.v2(p);
                     }
                 }
             }
@@ -228,19 +255,24 @@ static __device__ __forceinline__ void attn_prefix(const float *q, const __half 
     const uint32_t n = start < p.prefix_len ? min(c.chunk, p.prefix_len - start) : 0;
     const size_t row = (size_t)blockIdx.x * B * c.heads + g * R, out = (size_t)blockIdx.z * c.rows * c.heads + row;
     const size_t kv = ((size_t)g * p.prefix_cap + start) * D;
-    attend<B, R, D, D>(q + row * D, k + kv, v + kv, c.heads, n, p.scale, SeenAll{n},
+    attend<B, R, D, D>(q + row * D, CacheF16{k + kv}, CacheF16{v + kv}, c.heads, n, p.scale, SeenAll{n},
                        StorePart{part_o + out * D, part_ms + out, B, c.heads, D});
 }
 
 // Grid: (KV heads, agents). Writes part p.n_prefix_parts.
 #define TAIL_THREADS 128u // matches enc_attn_tail.blood
-template <uint32_t R, uint32_t D>
-static __device__ __forceinline__ void attn_tail(const float *q, const __half *k, const __half *v, float *part_o, float2 *part_ms,
+static __device__ __forceinline__ CacheF16 tail_cache(const __half *p, size_t at, size_t) { return {p + at}; }
+static __device__ __forceinline__ CacheQ8 tail_cache(const uint8_t *p, size_t at, size_t n) {
+    p += at / 16 * 17;
+    return {p, (const __half *)(p + n)};
+}
+template <uint32_t R, uint32_t D, class T>
+static __device__ __forceinline__ void attn_tail(const float *q, const T *k, const T *v, float *part_o, float2 *part_ms,
                                                  const AttnParams &p, const uint32_t *tail_len, const Consts &c) {
     const uint32_t g = blockIdx.x, a = blockIdx.y, n = tail_len[a];
     const size_t row = (size_t)a * c.heads + g * R, out = (size_t)p.n_prefix_parts * c.rows * c.heads + row;
-    const size_t kv = (size_t)a * p.agent_stride + (size_t)g * p.tail_cap * D;
-    attend<1, R, D, TAIL_THREADS>(q + row * D, k + kv, v + kv, c.heads, n, p.scale, SeenAll{n},
+    const size_t n_head = (size_t)p.tail_cap * D, kv = (size_t)a * p.agent_stride + g * n_head;
+    attend<1, R, D, TAIL_THREADS>(q + row * D, tail_cache(k, kv, n_head), tail_cache(v, kv, n_head), c.heads, n, p.scale, SeenAll{n},
                                   StorePart{part_o + out * D, part_ms + out, 1, c.heads, D});
 }
 
@@ -264,7 +296,7 @@ static __device__ __forceinline__ void attn_prefill(const float *q, const __half
     if (q0 >= n) return;
     const uint32_t count = min(8u, n - q0);
     const size_t row = ((size_t)q0 * c.heads + g * R) * D, kv = (size_t)g * p.prefix_cap * D;
-    attend<8, R, D, D>(q + row, k + kv, v + kv, c.heads, p.pos0 + q0 + count, p.scale, SeenCausal{p.pos0 + q0, count},
+    attend<8, R, D, D>(q + row, CacheF16{k + kv}, CacheF16{v + kv}, c.heads, p.pos0 + q0 + count, p.scale, SeenCausal{p.pos0 + q0, count},
                        StoreOut{out + row, count, c.heads, D});
 }
 
@@ -281,6 +313,9 @@ static __device__ __forceinline__ void attn_prefill(const float *q, const __half
     ATTN_TAIL(1, R, D)                                                                                       \
     ATTN_TAIL(8, R, D)                                                                                       \
     ATTN_TAIL(16, R, D)                                                                                      \
+    extern "C" __global__ __launch_bounds__(TAIL_THREADS) void attn_tail_q8_r##R##_d##D(const float *q, const uint8_t *k, \
+        const uint8_t *v, float *part_o, float2 *part_ms, AttnParams p, const uint32_t *tail_len, Consts c) { \
+        attn_tail<R, D>(q, k, v, part_o, part_ms, p, tail_len, c); }                                         \
     extern "C" __global__ __launch_bounds__(D) void attn_prefill_r##R##_d##D(ATTN_ARGS, float *out,          \
         AttnParams p, uint32_t n, Consts c) { attn_prefill<R, D>(q, k, v, out, p, n, c); }
 ATTN_KERNELS(2, 64)

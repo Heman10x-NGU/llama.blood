@@ -7,7 +7,7 @@
 // last. Grid is groups, block is threads per group.
 //
 //   kernel               arguments by index                                         grid; block
-//   mul_mm_dec_*_r{1,8,16}  w x y MmParams                                          n_out/16 (r16: n_out/32); r1 128,
+//   mul_mm_dec_*_r{1,8,16}  w x y MmParams                                          n_out/16 (r16: n_out/32), ceil(n_rows/r); r1 128,
 //                                                                                   r16 256, r8 512 for Q4_0 and Q4_1, else 256
 //   mul_mm_pre_*         w x y MmParams                                             ceil(n_out/64), ceil(n_rows/64); 256
 //   embed_*              tokens w out VecParams{n_in, n, row_bytes}                 ceil(n_in/256), n; 256
@@ -15,12 +15,14 @@
 //   add_rms_norm         x res w out NormParams                                     n; 256
 //   rope_q[_split]       q_in q_out inv_freq pos RopeParams{.., 0}                  ceil(H*D/2/64), n; 64
 //   kv_store[_split]     k v k_cache v_cache inv_freq pos row_base RopeParams u32 row_unit  ceil(G*D/2/64), n; 64
+//   kv_store_q8[_split]  the same, for 8-bit tails                                  the same
 //   swiglu, add          a b out VecParams{count, 1, 0}                             ceil(count/4/256); 256
 //   argmax               logits tokens VecParams{n_vocab, n_rows, 0}                n_rows; 1024
 //   attn_prefix_b*_r*_d* q k v part_o part_ms AttnParams                            2 if rows is 16 else 1, G, n_prefix_parts; D
 //                        (b8 also serves 16 rows, as two 8-agent slices on grid.x; 512 prefix tokens per part)
 //   attn_merge           part_o part_ms out AttnParams                              rows*H; D/4
 //   attn_tail_b*_r*_d*   q k v part_o part_ms AttnParams tail_len                   G, rows; 128
+//   attn_tail_q8_r*_d*   the same, for 8-bit tails and any number of rows           the same
 //                        (the parameter block is index 5 and the tail_len buffer is index 6)
 //   attn_prefill_r*_d*   q k v out AttnParams u32 n                                 G, ceil(n/8); D
 //                        (two parameter blocks, index 4 and index 5)

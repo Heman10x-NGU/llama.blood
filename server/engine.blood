@@ -2,7 +2,7 @@
 /// `Engine.pull` drives it. Nothing here runs on another thread.
 namespace llama_blood_server
 
-/// Longest private rest of a prompt. It is read one token per step, so a longer one is slower than a turn of its own.
+/// Longest private rest of a prompt. While a reply runs it is read one token per step, so a longer one is slower than a turn of its own.
 pub const REST_MAX: u64 = 256
 /// The same for Inkling 2, which reads the rests in chunks.
 pub const INK_REST_MAX: u64 = 4096
@@ -317,6 +317,8 @@ priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.
     for s in 0u64..en.slots.len() { if en.slots[s] != 0 { rows = s + 1 } }
     if rows == 0 { return }
     let base = en.shared.len()
+    en.gr[0].set_rows(rows.to_u32())?
+    if en.read_rests()? { return }
     // A free row between two busy ones runs a dummy token at the start of its own tail.
     let f = Feed { tok: Vec.filled(rows, 0u32), pos: Vec.filled(rows, base.to_u32()), tail: Vec.filled(rows, 1u32) }
     for g in en.gens {
@@ -326,7 +328,6 @@ priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.
         f.pos[g.slot] = at.to_u32()
         f.tail[g.slot] = g.fed + 1
     }
-    en.gr[0].set_rows(rows.to_u32())?
     let best = en.gr[0].decode_step(f.tok, f.pos, f.tail, rows.to_u32())?
     for i in 0u64..en.gens.len() {
         if en.gens[i].phase != Phase.Running { continue }
@@ -341,6 +342,33 @@ priv fn Engine.compute(mut en: Engine) needs { bcpp.GpuSys, std.sys.Fs, std.sys.
         }
         en.accept(i, t)
     }
+}
+
+/// Reads the next private prompt tokens of all requests in one chunk, the same number for each. False as soon as a request
+/// has only its last token left or makes tokens: then each decode step reads one token per request, so that no reply waits
+/// for a longer prompt.
+priv fn Engine.read_rests(mut en: Engine) -> bool needs { bcpp.GpuSys } fails { bcpp.GpuError } {
+    if !en.gr[0].reads_rests() { return false }
+    let n_run: u64 = 0
+    let n = bcpp.PREFILL_CHUNK.to_u64()
+    for g in en.gens {
+        if g.phase != Phase.Running { continue }
+        let at = en.shared.len() + g.fed.to_u64()
+        if at + 1 >= g.prompt.len() { return false }
+        n_run += 1
+        n = std.num.min(n, g.prompt.len() - 1 - at)
+    }
+    if n_run == 0 { return false }
+    n = std.num.min(n, bcpp.PREFILL_CHUNK.to_u64() / n_run)
+    let rests: Vec<bcpp.Rest> = []
+    for g in en.gens {
+        if g.phase != Phase.Running { continue }
+        let at = en.shared.len() + g.fed.to_u64()
+        rests.push(bcpp.Rest { row: g.slot.to_u32(), start: g.fed, toks: g.prompt.view_of()[at..at + n].to_vec() })
+    }
+    en.gr[0].read_rests(rests)?
+    for i in 0u64..en.gens.len() { if en.gens[i].phase == Phase.Running { en.gens[i].fed += n.to_u32() } }
+    true
 }
 
 /// The same for Inkling 2. One step reads a chunk of the shared tokens, or it reads the private tokens of new requests and then
