@@ -1,0 +1,103 @@
+namespace bcpp
+
+/// Llama 3.2 1B shape.
+priv fn cfg_1b() -> Config {
+    Config {
+        split_rope: false, layers: 16, n_embd: 2048, n_ff: 8192, heads: 32, kv_heads: 8,
+        head_dim: 64, n_vocab: 128256, bos: 128000, eos: 128001, rope_base: 500000.0f32,
+        norm_eps: 0.00001f32, data_offset: 0, context_length: 131072,
+    }
+}
+
+/// Llama 3.2 3B shape.
+priv fn cfg_3b() -> Config {
+    Config {
+        split_rope: false, layers: 28, n_embd: 3072, n_ff: 8192, heads: 24, kv_heads: 8,
+        head_dim: 128, n_vocab: 128256, bos: 128000, eos: 128001, rope_base: 500000.0f32,
+        norm_eps: 0.00001f32, data_offset: 0, context_length: 131072,
+    }
+}
+
+/// Qwen3 4B shape.
+priv fn cfg_4b() -> Config {
+    Config {
+        split_rope: true, layers: 36, n_embd: 2560, n_ff: 9728, heads: 32, kv_heads: 8,
+        head_dim: 128, n_vocab: 151936, bos: 151643, eos: 151645, rope_base: 1000000.0f32,
+        norm_eps: 0.000001f32, data_offset: 0, context_length: 40960,
+    }
+}
+
+test "graph_kv_bytes matches Graph.open row buckets and scales monotonically" {
+    let c = cfg_3b()
+    let b1 = graph_kv_bytes(c, 8192, 1024, 1)
+    let b2 = graph_kv_bytes(c, 8192, 1024, 2)
+    let b8 = graph_kv_bytes(c, 8192, 1024, 8)
+    let b16 = graph_kv_bytes(c, 8192, 1024, 16)
+    // Graph.open snaps 2..8 agents to 8 rows and 9..16 to 16 rows.
+    assert b2 == b8
+    assert b1 < b8 && b8 < b16
+    // Larger ctx and tail strictly increase estimated bytes.
+    assert graph_kv_bytes(c, 4096, 1024, 1) < b1
+    assert graph_kv_bytes(c, 8192, 512, 1) < b1
+    // Raw buffer size is strictly below budgeted size (headroom is always positive).
+    assert graph_raw_bytes(c, 8192, 1024, 16) + VRAM_HEADROOM_BYTES < b16
+}
+
+test "fit_vram_budget returns Fits at or above exact requirement" {
+    let c = cfg_1b()
+    let need = graph_kv_bytes(c, 8192, 1024, 16)
+    assert fit_vram_budget(c, need, 8192, 1024, 16) == FitPlan.Fits
+    assert fit_vram_budget(c, need + 1_000_000_000, 8192, 1024, 16) == FitPlan.Fits
+}
+
+test "fit_vram_budget steps down agents before ctx and tail" {
+    let c = cfg_3b()
+    let need_8 = graph_kv_bytes(c, 8192, 1024, 8)
+    let need_1 = graph_kv_bytes(c, 8192, 1024, 1)
+
+    // Fits 8 agents but not 16.
+    let p8 = fit_vram_budget(c, need_8 + 1_000_000, 8192, 1024, 16)
+    assert p8 == FitPlan.Shrink { agents: 8, ctx: 8192, tail: 1024, need_bytes: need_8 }
+
+    // Fits 1 agent (typical 4 GB RTX 3050 after loading 3B Q4_0 weights: ~1.4-1.5 GB free).
+    let p1 = fit_vram_budget(c, need_1 + 100_000_000, 8192, 1024, 16)
+    assert p1 == FitPlan.Shrink { agents: 1, ctx: 8192, tail: 1024, need_bytes: need_1 }
+}
+
+test "fit_vram_budget steps down ctx in power-of-two steps after agents reaches 1" {
+    let c = cfg_4b()
+    // Budget fits ctx=2048 at 1 agent, but not ctx=4096.
+    let need_2048 = graph_kv_bytes(c, 2048, 1024, 1)
+    let need_4096 = graph_kv_bytes(c, 4096, 1024, 1)
+    assert need_2048 < need_4096
+    let plan = fit_vram_budget(c, need_2048 + 10_000_000, 8192, 1024, 16)
+    assert plan == FitPlan.Shrink { agents: 1, ctx: 2048, tail: 1024, need_bytes: need_2048 }
+
+    // Non-power-of-two requested ctx snaps cleanly down to the next power of two.
+    let plan_odd = fit_vram_budget(c, need_2048 + 10_000_000, 6000, 1024, 1)
+    assert plan_odd == FitPlan.Shrink { agents: 1, ctx: 2048, tail: 1024, need_bytes: need_2048 }
+}
+
+test "fit_vram_budget steps down tail after ctx reaches MIN_CTX" {
+    let c = cfg_4b()
+    let need_t256 = graph_kv_bytes(c, MIN_CTX, 256, 1)
+    let need_t512 = graph_kv_bytes(c, MIN_CTX, 512, 1)
+    assert need_t256 < need_t512
+    let plan = fit_vram_budget(c, need_t256 + 1_000_000, 8192, 1024, 16)
+    assert plan == FitPlan.Shrink { agents: 1, ctx: MIN_CTX, tail: 256, need_bytes: need_t256 }
+}
+
+test "fit_vram_budget returns TooSmall when even minimum config exceeds VRAM" {
+    let c = cfg_4b()
+    let min_need = graph_kv_bytes(c, MIN_CTX, MIN_TAIL, 1)
+    assert fit_vram_budget(c, min_need - 1, 8192, 1024, 16) == FitPlan.TooSmall { min_bytes: min_need, avail_bytes: min_need - 1 }
+    assert fit_vram_budget(c, 0, 8192, 1024, 16) == FitPlan.TooSmall { min_bytes: min_need, avail_bytes: 0 }
+}
+
+test "fit_vram_budget preserves small user-requested ctx and tail minimums" {
+    let c = cfg_4b()
+    // User asked for ctx=128, tail=64 (both below MIN_CTX/MIN_TAIL): never upscales them.
+    let min_user = graph_kv_bytes(c, 128, 64, 1)
+    assert fit_vram_budget(c, min_user - 1, 128, 64, 1) == FitPlan.TooSmall { min_bytes: min_user, avail_bytes: min_user - 1 }
+    assert fit_vram_budget(c, min_user, 128, 64, 8) == FitPlan.Shrink { agents: 1, ctx: 128, tail: 64, need_bytes: min_user }
+}

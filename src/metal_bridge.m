@@ -51,6 +51,11 @@ uint64_t bc_device_info(uint64_t dev, uint32_t what) {
         case 1: return d.recommendedMaxWorkingSetSize;
         case 2: return d.currentAllocatedSize;
         case 3: return [d supportsFamily:MTLGPUFamilyApple9];
+        case 4: {
+            uint64_t max_ws = d.recommendedMaxWorkingSetSize;
+            uint64_t cur = d.currentAllocatedSize;
+            return max_ws > cur ? max_ws - cur : 0;
+        }
         case 5: return (uint64_t)getpagesize();
         default: return 0;
     }

@@ -63,6 +63,7 @@ enum { CU_FUNC_MAX_THREADS = 0, CU_FUNC_SHARED_BYTES = 1, CU_FUNC_MAX_DYNAMIC_SH
     X(cuStreamDestroy, "cuStreamDestroy_v2", (CUstream))                                            \
     X(cuMemAlloc, "cuMemAlloc_v2", (CUdeviceptr *, size_t))                                         \
     X(cuMemFree, "cuMemFree_v2", (CUdeviceptr))                                                     \
+    X(cuMemGetInfo, "cuMemGetInfo_v2", (size_t *, size_t *))                                        \
     X(cuMemAllocHost, "cuMemAllocHost_v2", (void **, size_t))                                       \
     X(cuMemFreeHost, "cuMemFreeHost", (void *))                                                     \
     X(cuMemsetD8, "cuMemsetD8_v2", (CUdeviceptr, unsigned char, size_t))                            \
@@ -267,6 +268,12 @@ uint64_t bc_device_info(uint64_t dev, uint32_t what) {
     switch (what) {
         case 0: case 1: return d->total;
         case 2: return atomic_load(&d->allocated);
+        case 4: {
+            size_t free_mem = 0, total_mem = 0;
+            if (cu.cuCtxSetCurrent(d->ctx) == 0 && cu.cuMemGetInfo(&free_mem, &total_mem) == 0) return (uint64_t)free_mem;
+            uint64_t alloc = atomic_load(&d->allocated);
+            return d->total > alloc ? d->total - alloc : 0;
+        }
         case 5: return bc_page_size();
         default: return 0;
     }

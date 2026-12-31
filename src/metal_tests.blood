@@ -37,6 +37,20 @@ test "bridge reports errors as text" {
     }
 }
 
+test "device info reports available GPU memory" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let total = g.info(1)
+        let avail = g.info(4)
+        assert total > 0 && avail > 0 && avail <= total
+        let before = g.info(2)
+        let b = g.buffer(16_777_216)?
+        assert g.info(2) >= before + 16_777_216
+        assert g.info(4) <= total
+        b.release()
+    }
+}
+
 test "model file maps from the repo root" {
     provide { GpuSys } {
         let g = Gpu.open()?
