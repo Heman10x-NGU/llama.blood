@@ -165,6 +165,34 @@ priv fn with_tool_markers(mut tok: Tokenizer) {
     }
 }
 
+test "chatml keeps the thinking after the last user message" {
+    provide { std.sys.Host } {
+        let tok = Tokenizer.from_file(CHAT_M1)?
+        with_tool_markers(mut tok)
+        let calls: Vec<ChatCall> = [ChatCall { name: "f", args: "{}" }]
+        let step = ChatMsg { role: ChatRole.Assistant, text: "  ok", thinking: "\nhm</think>\n", calls: calls.clone() }
+        let loop_msgs: Vec<ChatMsg> = [msg(.User, "a"), step.clone(), msg(.Tool, "1")]
+        // A vocabulary without the markers leaves the thinking out.
+        assert chat_text(tok, chat_encode(tok, ChatStyle.ChatMl, loop_msgs)?).contains("<|im_start|>assistant\n  ok\n<tool_call>")
+        for name in ["<think>", "</think>"] {
+            tok.special.push(tok.vocab.len().to_u32())
+            tok.vocab.push(std.bytes.of_str(name))
+        }
+        let ids = chat_encode(tok, ChatStyle.ChatMl, loop_msgs)?
+        assert chat_text(tok, ids).contains("<|im_start|>assistant\n<think>\nhm</think>\n</think>\n\n  ok\n<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call><|im_end|>\n")
+        // The marker inside the thinking stays plain text.
+        assert count_id(ids, tok.special_id("</think>") ?? 0) == 1
+        // The next user message makes it an old turn.
+        loop_msgs.push(msg(.Assistant, "b"))
+        loop_msgs.push(msg(.User, "c"))
+        assert !chat_text(tok, chat_encode(tok, ChatStyle.ChatMl, loop_msgs)?).contains("think>")
+        // Without thinking, only a reply at the very end gets a block.
+        let none = ChatMsg { role: ChatRole.Assistant, text: "", calls: calls }
+        assert !chat_text(tok, chat_encode(tok, ChatStyle.ChatMl, [msg(.User, "a"), none.clone(), msg(.Tool, "1")])?).contains("think>")
+        assert chat_text(tok, chat_encode(tok, ChatStyle.ChatMl, [msg(.User, "a"), msg(.Assistant, "b")])?).contains("assistant\n<think>\n\n</think>\n\nb<|im_end|>")
+    }
+}
+
 test "a tool list and tool turns follow each template" {
     provide { std.sys.Host } {
         let tok = Tokenizer.from_file(CHAT_M1)?

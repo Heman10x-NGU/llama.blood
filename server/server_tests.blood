@@ -292,6 +292,45 @@ test "bad request bodies are refused with a reason" {
     }
 }
 
+test "an old Qwen3 reply loses its thinking and keeps its indentation" {
+    let ml = bcpp.ChatStyle.ChatMl
+    assert old_reply(ml, "<think>\nhm\n</think>\n\n    return 1\n") == "    return 1\n"
+    assert old_reply(ml, "<think>\n\n</think>\n\n\tx") == "\tx"
+    assert old_reply(ml, "<think>a</think>b</think>\nc") == "c"
+    assert old_reply(ml, "<think>a</think>\n\n") == ""
+    assert old_reply(ml, "\n  plain") == "\n  plain"
+    assert old_reply(bcpp.ChatStyle.Llama3, "</think>\n x") == "</think>\n x"
+}
+
+test "the thinking of a Qwen3 reply is read from its text" {
+    let ml = bcpp.ChatStyle.ChatMl
+    assert old_thinking(ml, "<think>\n a\nb \n</think>\n\nc") == " a\nb "
+    assert old_thinking(ml, "a\n</think>b</think>c") == "a"
+    assert old_thinking(ml, "<think>\n\n</think>\n\nc") == ""
+    assert old_thinking(ml, "<think>cut off") == ""
+    assert old_thinking(bcpp.ChatStyle.Llama3, "<think>a</think>b") == ""
+}
+
+test "both APIs keep the thinking of a Qwen3 tool loop" {
+    provide { std.sys.Host } {
+        let h = host_1b()?
+        h.style = bcpp.ChatStyle.ChatMl
+        for name in ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"] {
+            h.tok.special.push(h.tok.vocab.len().to_u32())
+            h.tok.vocab.push(std.bytes.of_str(name))
+        }
+        let call = "\"tool_calls\":[{\"id\":\"1\",\"type\":\"function\",\"function\":{\"name\":\"w\",\"arguments\":\"{}\"}}]"
+        let head = "{\"messages\":[{\"role\":\"user\",\"content\":\"Weather?\"},{\"role\":\"assistant\","
+        let tail = "},{\"role\":\"tool\",\"tool_call_id\":\"1\",\"content\":\"sunny\"}]}"
+        let inline = openai_ask(mut h, parse_body(std.bytes.of_str("$head\"content\":\"<think>\\nhm\\n</think>\\n\\n\",$call$tail"))?, 1)?
+        let apart = openai_ask(mut h, parse_body(std.bytes.of_str("$head\"content\":null,\"reasoning_content\":\"hm\",$call$tail"))?, 1)?
+        let blocks = anthropic_ask(mut h, parse_body(std.bytes.of_str("{\"max_tokens\":9,\"messages\":[{\"role\":\"user\",\"content\":\"Weather?\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"hm\",\"signature\":\"\"},{\"type\":\"tool_use\",\"id\":\"1\",\"name\":\"w\",\"input\":{}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\",\"content\":\"sunny\"}]}]}"))?, 1, false)?
+        let text = std.text.from_utf8(h.tok.decode(inline.prompt))?
+        assert text.contains("<|im_start|>assistant\n<think>\nhm\n</think>\n\n<tool_call>\n")
+        assert inline.prompt == apart.prompt && inline.prompt == blocks.prompt
+    }
+}
+
 test "both APIs build the same prompt for the same conversation" {
     provide { std.sys.Host } {
         let h = host_1b()?

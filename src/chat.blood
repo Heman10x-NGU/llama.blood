@@ -30,7 +30,8 @@ pub struct ChatCall {
     pub args: str
 }
 
-/// `thinking` is the reasoning of an assistant message, and `name` the tool that a tool message comes from. Only Inkling 2 reads them.
+/// `thinking` is the reasoning of an assistant message, which Inkling 2 and Qwen3 read. `name` is the tool that a tool message
+/// comes from. Only Inkling 2 reads it.
 pub struct ChatMsg {
     pub role: ChatRole
     pub text: str
@@ -140,6 +141,27 @@ pub fn chat_encode(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg]) -> Vec<u32
     chat_encode_tools(tok, style, msgs, [])?
 }
 
+/// `s` without the newlines at its start and, with `both`, at its end.
+pub fn trim_newlines(s: str, both: bool) -> str {
+    let from: u64 = 0
+    let to = s.len()
+    while from < to && s.byte(from) == '\n' { from += 1 }
+    while both && to > from && s.byte(to - 1) == '\n' { to -= 1 }
+    s[from..to].clone()
+}
+
+/// The index after the last user message, where Qwen3's template starts to keep the thinking: the steps of a tool loop
+/// that still runs. A user message that only wraps a tool result does not count.
+priv fn open_turn(msgs: [ChatMsg]) -> u64 {
+    let i = msgs.len()
+    while i > 0 {
+        let m = msgs[i - 1]
+        if m.role == ChatRole.User && !(m.text.starts_with("<tool_response>") && m.text.ends_with("</tool_response>")) { return i }
+        i -= 1
+    }
+    msgs.len()
+}
+
 /// The text before the tool list in a Qwen3 system message.
 priv const CHATML_TOOLS_HEAD: str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>"
 
@@ -211,6 +233,8 @@ pub fn chat_encode_tools(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tool
         }
         .ChatMl => {
             let start: u64 = 0
+            let open = open_turn(msgs)
+            let thinks = tok.special_id("<think>") is .Some(_) && tok.special_id("</think>") is .Some(_)
             if tools.len() > 0 {
                 b.mark(tok, "<|im_start|>")?
                 b.text("system\n")
@@ -256,7 +280,14 @@ pub fn chat_encode_tools(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tool
                 b.mark(tok, "<|im_start|>")?
                 b.text(role_name(m.role))
                 b.text("\n")
-                b.text(m.text)
+                if thinks && m.role == ChatRole.Assistant && i >= open && (!m.thinking.is_empty() || i + 1 == msgs.len()) {
+                    b.mark(tok, "<think>")?
+                    b.text("\n${trim_newlines(m.thinking, true)}\n")
+                    b.mark(tok, "</think>")?
+                    b.text("\n\n${trim_newlines(m.text, false)}")
+                } else {
+                    b.text(m.text)
+                }
                 for k in 0u64..m.calls.len() {
                     if k > 0 || !m.text.is_empty() { b.text("\n") }
                     b.mark(tok, "<tool_call>")?

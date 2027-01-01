@@ -75,7 +75,9 @@ priv fn openai_message(h: Host, m: std.json.Value, mut msgs: Vec<bcpp.ChatMsg>, 
             }
             let thinking: str = ""
             for key in ["reasoning", "reasoning_content"] { if field(m, key) is .Some(_) { thinking = need_str(m, key)? } }
-            msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.Assistant, text: old_reply(h.style, text_of(content)?), thinking: thinking, calls: calls })
+            let text = text_of(content)?
+            if thinking.is_empty() { thinking = old_thinking(h.style, text) }
+            msgs.push(bcpp.ChatMsg { role: bcpp.ChatRole.Assistant, text: old_reply(h.style, text), thinking: thinking, calls: calls })
         }
         _ => fail bad("unknown message role $role")
     }

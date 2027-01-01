@@ -105,7 +105,10 @@ priv fn anthropic_message(h: Host, m: std.json.Value, mut msgs: Vec<bcpp.ChatMsg
     } else {
         text = text_of(content)?
     }
-    if who == bcpp.ChatRole.Assistant { text = old_reply(h.style, text) }
+    if who == bcpp.ChatRole.Assistant {
+        if thinking.is_empty() { thinking = old_thinking(h.style, text) }
+        text = old_reply(h.style, text)
+    }
     if had || !calls.is_empty() { msgs.push(bcpp.ChatMsg { role: who, text: text, thinking: thinking, calls: calls }) }
 }
 
