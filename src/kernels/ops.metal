@@ -261,3 +261,83 @@ kernel void argmax(device const float4 *logits [[buffer(0)]], device uint *token
         if (lane == 0) token[row] = bi;
     }
 }
+
+struct ShortConvParams { uint n; uint n_embd; uint l_cache; };
+struct HeadGateParams  { uint n; uint heads;  uint head_dim; };
+
+// Fused LFM3 ShortConv1d prefill: one thread per channel ch in 0..n_embd-1.
+kernel void shortconv_prefill(
+    device const float *bcx [[buffer(0)]],
+    device const float *conv_w [[buffer(1)]],
+    device float *state [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant ShortConvParams &p [[buffer(4)]],
+    uint ch [[thread_position_in_grid]])
+{
+    if (ch >= p.n_embd) return;
+    const uint E = p.n_embd;
+    const uint K = p.l_cache;
+    const uint d_conv = K - 1;
+    float s[16];
+    float w[16];
+    for (uint j = 0; j < d_conv; j++) s[j] = state[ulong(j) * E + ch];
+    for (uint j = 0; j < K; j++) w[j] = conv_w[ulong(ch) * K + j];
+
+    for (uint t = 0; t < p.n; t++) {
+        const ulong rb = ulong(t) * 3u * E;
+        const float b = bcx[rb + ch];
+        const float c = bcx[rb + E + ch];
+        const float x = bcx[rb + 2u * E + ch];
+        const float bx = b * x;
+        float acc = bx * w[d_conv];
+        for (uint j = 0; j < d_conv; j++) acc += s[j] * w[j];
+        out[ulong(t) * E + ch] = c * acc;
+        for (uint j = 0; j + 1 < d_conv; j++) s[j] = s[j + 1];
+        s[d_conv - 1] = bx;
+    }
+    for (uint j = 0; j < d_conv; j++) state[ulong(j) * E + ch] = s[j];
+}
+
+// Fused LFM3 ShortConv1d decode: one thread per (ch, row).
+kernel void shortconv_decode(
+    device const float *bcx [[buffer(0)]],
+    device const float *conv_w [[buffer(1)]],
+    device float *state [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant ShortConvParams &p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint ch = gid.x;
+    const uint row = gid.y;
+    if (ch >= p.n_embd || row >= p.n) return;
+    const uint E = p.n_embd;
+    const uint K = p.l_cache;
+    const uint d_conv = K - 1;
+    const ulong st_base = ulong(row) * d_conv * E;
+    const ulong rb = ulong(row) * 3u * E;
+    const float b = bcx[rb + ch];
+    const float c = bcx[rb + E + ch];
+    const float x = bcx[rb + 2u * E + ch];
+    const float bx = b * x;
+    float acc = bx * conv_w[ulong(ch) * K + d_conv];
+    for (uint j = 0; j < d_conv; j++) acc += state[st_base + ulong(j) * E + ch] * conv_w[ulong(ch) * K + j];
+    out[ulong(row) * E + ch] = c * acc;
+    for (uint j = 0; j + 1 < d_conv; j++) state[st_base + ulong(j) * E + ch] = state[st_base + ulong(j + 1) * E + ch];
+    state[st_base + ulong(d_conv - 1) * E + ch] = bx;
+}
+
+// Head-wise sigmoid attention gate: att[row, h, d] *= sigmoid(gate[row, h]).
+kernel void attn_head_gate(
+    device float *att [[buffer(0)]],
+    device const float *gate [[buffer(1)]],
+    constant HeadGateParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint idx = gid.x;
+    const uint row = gid.y;
+    const uint hd = p.heads * p.head_dim;
+    if (idx >= hd || row >= p.n) return;
+    const uint h = idx / p.head_dim;
+    const float g = 1.0f / (1.0f + precise::exp(-gate[ulong(row) * p.heads + h]));
+    att[ulong(row) * hd + idx] *= g;
+}

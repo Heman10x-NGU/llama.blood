@@ -19,6 +19,33 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef BC_CUDA_AS_BACKEND
+#include "bc_backend.h"
+#define bc_device_open       cuda_bc_device_open
+#define bc_device_info       cuda_bc_device_info
+#define bc_map_file          cuda_bc_map_file
+#define bc_upload_range      cuda_bc_upload_range
+#define bc_buffer_new        cuda_bc_buffer_new
+#define bc_buffer_write      cuda_bc_buffer_write
+#define bc_buffer_read       cuda_bc_buffer_read
+#define bc_buffer_copy       cuda_bc_buffer_copy
+#define bc_disk_free         cuda_bc_disk_free
+#define bc_library_new       cuda_bc_library_new
+#define bc_pipeline_new      cuda_bc_pipeline_new
+#define bc_pipeline_info     cuda_bc_pipeline_info
+#define bc_residency_new     cuda_bc_residency_new
+#define bc_cb_begin          cuda_bc_cb_begin
+#define bc_enc_pipeline      cuda_bc_enc_pipeline
+#define bc_enc_buffer        cuda_bc_enc_buffer
+#define bc_enc_u32s          cuda_bc_enc_u32s
+#define bc_enc_threadgroup_mem cuda_bc_enc_threadgroup_mem
+#define bc_enc_dispatch      cuda_bc_enc_dispatch
+#define bc_enc_barrier       cuda_bc_enc_barrier
+#define bc_cb_commit         cuda_bc_cb_commit
+#define bc_cb_wait           cuda_bc_cb_wait
+#define bc_release           cuda_bc_release
+#define bc_last_error        cuda_bc_last_error
+#endif
 #include "metal_bridge.h"
 
 #if __has_include("kernels/cuda/kernels_fatbin.h")
@@ -97,11 +124,21 @@ static struct {
 } cu;
 
 static _Thread_local char bc_err[2048];
-static int32_t bc_fail(const char *msg) { snprintf(bc_err, sizeof bc_err, "%s", msg ? msg : "unknown error"); return -1; }
+static int32_t bc_fail(const char *msg) {
+#ifdef BC_CUDA_AS_BACKEND
+    return bc_fail_msg(msg);
+#else
+    snprintf(bc_err, sizeof bc_err, "%s", msg ? msg : "unknown error");
+    return -1;
+#endif
+}
 static int32_t bc_fail_cu(CUresult r, const char *what) {
     const char *name = NULL;
     if (cu.cuGetErrorName(r, &name) != 0 || !name) name = "unknown CUDA error";
     snprintf(bc_err, sizeof bc_err, "%s: %s (%d)", what, name, r);
+#ifdef BC_CUDA_AS_BACKEND
+    bc_set_error(bc_err);
+#endif
     return -1;
 }
 // Returns from the calling function when a driver call fails.
@@ -855,3 +892,40 @@ void bc_release(uint64_t h) {
     }
     free(p);
 }
+
+#ifdef BC_CUDA_AS_BACKEND
+static const bc_backend_ops g_cuda_ops = {
+    .name = "cuda",
+    .device_open = cuda_bc_device_open,
+    .device_info = cuda_bc_device_info,
+    .map_file = cuda_bc_map_file,
+    .upload_range = cuda_bc_upload_range,
+    .buffer_new = cuda_bc_buffer_new,
+    .buffer_write = cuda_bc_buffer_write,
+    .buffer_read = cuda_bc_buffer_read,
+    .buffer_copy = cuda_bc_buffer_copy,
+    .library_new = cuda_bc_library_new,
+    .pipeline_new = cuda_bc_pipeline_new,
+    .pipeline_info = cuda_bc_pipeline_info,
+    .residency_new = cuda_bc_residency_new,
+    .cb_begin = cuda_bc_cb_begin,
+    .enc_pipeline = cuda_bc_enc_pipeline,
+    .enc_buffer = cuda_bc_enc_buffer,
+    .enc_u32s = cuda_bc_enc_u32s,
+    .enc_threadgroup_mem = cuda_bc_enc_threadgroup_mem,
+    .enc_dispatch = cuda_bc_enc_dispatch,
+    .enc_barrier = cuda_bc_enc_barrier,
+    .cb_commit = cuda_bc_cb_commit,
+    .cb_wait = cuda_bc_cb_wait,
+    .release = cuda_bc_release,
+};
+
+const bc_backend_ops *bc_cuda_ops(void) {
+#if BC_HAVE_KERNELS
+    return &g_cuda_ops;
+#else
+    (void)g_cuda_ops;
+    return NULL;
+#endif
+}
+#endif

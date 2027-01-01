@@ -1,0 +1,98 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+// Optimized Q6_K matmul using 16-bit aligned weight loads + vec4 X loads.
+// 128 threads = 8 output columns x 16 threads per workgroup (210B superblock = 105 uint16_t).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer WBuf { uint16_t w16[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { vec4 x4[]; };
+layout(set = 0, binding = 2) writeonly buffer YBuf { float y_data[]; };
+
+layout(push_constant) uniform PC {
+    uint n_in;
+    uint n_out;
+    uint n_rows;
+    uint row_bytes;
+    uint w_sub_off; // always even (multiple of 32)
+} pc;
+
+shared float s_red[8][16];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint grp = tid >> 4u;   // 0..7
+    uint lane = tid & 15u;  // 0..15
+    uint col = gl_WorkGroupID.x * 8u + grp;
+    bool active_col = col < pc.n_out;
+
+    uint nb = pc.n_in >> 8u;         // blocks of 256
+    uint total_chunks = nb * 8u;     // 8 quads of 32 weights per block
+    uint row_u16 = (pc.w_sub_off >> 1u) + (active_col ? col : 0u) * (pc.row_bytes >> 1u);
+    uint n_in4 = pc.n_in >> 2u;
+
+    for (uint r = 0u; r < pc.n_rows; r++) {
+        uint xbase4 = r * n_in4;
+        float acc = 0.0;
+        if (active_col) {
+            for (uint c = lane; c < total_chunks; c += 16u) {
+                uint b = c >> 3u;
+                uint q_idx = c & 7u;
+                uint h = q_idx >> 2u;        // 0..1
+                uint quad = q_idx & 3u;      // 0..3
+                uint bp = row_u16 + b * 105u; // 210 bytes = 105 uint16_t
+                float d = unpackHalf2x16(uint(w16[bp + 104u])).x;
+                uint lo_u16 = bp + 32u * h + (quad & 1u) * 16u;
+                uint hi_u16 = bp + 64u + 16u * h;
+                // Scales start at byte 192 = u16 offset 96; 2 int8 scales packed in 1 u16!
+                uint sc_word = uint(w16[bp + 96u + 4u * h + quad]);
+                int sc0 = bitfieldExtract(int(sc_word), 0, 8);
+                int sc1 = bitfieldExtract(int(sc_word), 8, 8);
+                float d0 = d * float(sc0);
+                float d1 = d * float(sc1);
+                uint lshift = (quad >= 2u) ? 4u : 0u;
+                uint hshift = 2u * quad;
+                uint xq4 = xbase4 + (b << 6u) + (h << 5u) + (quad << 3u);
+
+                float s0 = 0.0;
+                for (uint i = 0u; i < 4u; i++) {
+                    uint lp0 = uint(w16[lo_u16 + i * 2u]);
+                    uint lp1 = uint(w16[lo_u16 + i * 2u + 1u]);
+                    uint hp0 = uint(w16[hi_u16 + i * 2u]);
+                    uint hp1 = uint(w16[hi_u16 + i * 2u + 1u]);
+                    uint q0 = (((lp0 & 0xFFu) >> lshift) & 15u) | ((((hp0 & 0xFFu) >> hshift) & 3u) << 4u);
+                    uint q1 = (((lp0 >> 8u)   >> lshift) & 15u) | ((((hp0 >> 8u)   >> hshift) & 3u) << 4u);
+                    uint q2 = (((lp1 & 0xFFu) >> lshift) & 15u) | ((((hp1 & 0xFFu) >> hshift) & 3u) << 4u);
+                    uint q3 = (((lp1 >> 8u)   >> lshift) & 15u) | ((((hp1 >> 8u)   >> hshift) & 3u) << 4u);
+                    vec4 wv = vec4(float(q0), float(q1), float(q2), float(q3)) - 32.0;
+                    s0 += dot(wv, x4[xq4 + i]);
+                }
+                float s1 = 0.0;
+                for (uint i = 4u; i < 8u; i++) {
+                    uint lp0 = uint(w16[lo_u16 + i * 2u]);
+                    uint lp1 = uint(w16[lo_u16 + i * 2u + 1u]);
+                    uint hp0 = uint(w16[hi_u16 + i * 2u]);
+                    uint hp1 = uint(w16[hi_u16 + i * 2u + 1u]);
+                    uint q0 = (((lp0 & 0xFFu) >> lshift) & 15u) | ((((hp0 & 0xFFu) >> hshift) & 3u) << 4u);
+                    uint q1 = (((lp0 >> 8u)   >> lshift) & 15u) | ((((hp0 >> 8u)   >> hshift) & 3u) << 4u);
+                    uint q2 = (((lp1 & 0xFFu) >> lshift) & 15u) | ((((hp1 & 0xFFu) >> hshift) & 3u) << 4u);
+                    uint q3 = (((lp1 >> 8u)   >> lshift) & 15u) | ((((hp1 >> 8u)   >> hshift) & 3u) << 4u);
+                    vec4 wv = vec4(float(q0), float(q1), float(q2), float(q3)) - 32.0;
+                    s1 += dot(wv, x4[xq4 + i]);
+                }
+                acc += d0 * s0 + d1 * s1;
+            }
+        }
+        s_red[grp][lane] = acc;
+        barrier();
+        if (lane < 8u) s_red[grp][lane] += s_red[grp][lane + 8u];
+        barrier();
+        if (lane < 4u) s_red[grp][lane] += s_red[grp][lane + 4u];
+        barrier();
+        if (lane < 2u) s_red[grp][lane] += s_red[grp][lane + 2u];
+        barrier();
+        if (lane == 0u && active_col) y_data[r * pc.n_out + col] = s_red[grp][0] + s_red[grp][1];
+        barrier();
+    }
+}

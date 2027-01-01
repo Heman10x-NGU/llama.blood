@@ -1,0 +1,33 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer ABuf { float a_data[]; };
+layout(set = 0, binding = 1) readonly buffer BBuf { float b_data[]; };
+layout(set = 0, binding = 2) writeonly buffer OutBuf { float out_data[]; };
+
+layout(push_constant) uniform PC {
+    uint op; // 0 = add, 1 = swiglu, 2 = attn_head_gate
+    uint count;
+    uint heads;
+    uint head_dim;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (pc.op == 0u) {
+        if (idx >= pc.count) return;
+        out_data[idx] = a_data[idx] + b_data[idx];
+    } else if (pc.op == 1u) {
+        if (idx >= pc.count) return;
+        float g = a_data[idx];
+        out_data[idx] = (g / (1.0 + exp(-g))) * b_data[idx];
+    } else if (pc.op == 2u) {
+        uint row = gl_GlobalInvocationID.y;
+        uint hd = pc.heads * pc.head_dim;
+        if (idx >= hd || row >= pc.count) return;
+        uint h = idx / pc.head_dim;
+        float g = 1.0 / (1.0 + exp(-b_data[row * pc.heads + h]));
+        a_data[row * hd + idx] *= g;
+    }
+}

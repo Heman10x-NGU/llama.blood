@@ -1,0 +1,63 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BcxBuf { float bcx[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { float conv_w[]; };
+layout(set = 0, binding = 2) buffer StateBuf { float state[]; };
+layout(set = 0, binding = 3) writeonly buffer OutBuf { float out_data[]; };
+
+layout(push_constant) uniform PC {
+    uint is_decode;
+    uint n;
+    uint E;
+    uint K;
+    uint w_off;
+    uint st_off;
+} pc;
+
+void main() {
+    uint ch = gl_GlobalInvocationID.x;
+    if (ch >= pc.E) return;
+    uint d_conv = pc.K - 1u;
+    uint wbase = pc.w_off + ch * pc.K;
+
+    if (pc.is_decode == 0u) {
+        float s[16];
+        for (uint j = 0u; j < d_conv; j++) s[j] = state[pc.st_off + j * pc.E + ch];
+        float w[16];
+        for (uint j = 0u; j < pc.K; j++) w[j] = conv_w[wbase + j];
+
+        for (uint t = 0u; t < pc.n; t++) {
+            uint rb = t * 3u * pc.E;
+            float b = bcx[rb + ch];
+            float c = bcx[rb + pc.E + ch];
+            float x = bcx[rb + 2u * pc.E + ch];
+            float bx = b * x;
+            float acc = bx * w[d_conv];
+            for (uint j = 0u; j < d_conv; j++) acc += s[j] * w[j];
+            out_data[t * pc.E + ch] = c * acc;
+            for (uint j = 0u; j + 1u < d_conv; j++) s[j] = s[j + 1u];
+            s[d_conv - 1u] = bx;
+        }
+        for (uint j = 0u; j < d_conv; j++) state[pc.st_off + j * pc.E + ch] = s[j];
+    } else {
+        uint row = gl_GlobalInvocationID.y;
+        if (row >= pc.n) return;
+        uint rb = row * 3u * pc.E;
+        uint sb = pc.st_off + row * d_conv * pc.E;
+        float b = bcx[rb + ch];
+        float c = bcx[rb + pc.E + ch];
+        float x = bcx[rb + 2u * pc.E + ch];
+        float bx = b * x;
+        float acc = bx * conv_w[wbase + d_conv];
+        for (uint j = 0u; j < d_conv; j++) {
+            acc += state[sb + j * pc.E + ch] * conv_w[wbase + j];
+        }
+        out_data[row * pc.E + ch] = c * acc;
+        for (uint j = 0u; j + 1u < d_conv; j++) {
+            state[sb + j * pc.E + ch] = state[sb + (j + 1u) * pc.E + ch];
+        }
+        state[sb + (d_conv - 1u) * pc.E + ch] = bx;
+    }
+}

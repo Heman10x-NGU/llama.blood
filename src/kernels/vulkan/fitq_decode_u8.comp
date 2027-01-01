@@ -1,0 +1,107 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+// Pure-integer FITQ 2.0 ring decoder (u32 words -> u8 q) for GPU conformance verification.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InBuf   { uint words[]; };
+layout(set = 0, binding = 1) writeonly buffer OutBuf { uint8_t out_q[]; };
+
+layout(push_constant) uniform PC {
+    uint n_rings;
+    uint nvals;
+    uint code_id;
+    uint ring_words;
+    uint in_off;  // uint32 offset
+    uint out_off; // byte offset
+} pc;
+
+const uint K0[4] = uint[4](0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u);
+const uint K1[4] = uint[4](0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u);
+
+const uint T_V[15]     = uint[15](16u,16u, 8u, 8u, 8u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u);
+const uint T_L[15]     = uint[15](32u,32u,32u,32u,32u,32u,32u,32u,32u,24u,32u,32u,32u,24u,32u);
+const uint T_KSC[15]   = uint[15]( 8u,12u, 8u,10u,12u, 7u, 8u,10u, 8u, 6u, 8u,10u, 8u, 6u, 8u);
+const uint T_FB[15]    = uint[15]( 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 2u, 2u, 2u, 3u, 4u, 4u);
+const uint T_SC[15]    = uint[15]( 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 4u, 3u, 3u);
+const uint T_DELTA[15] = uint[15]( 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 8u, 4u, 4u, 4u, 7u, 4u, 4u);
+const uint T_FAM[15]   = uint[15]( 0u, 1u, 2u, 3u, 3u, 3u, 4u, 4u, 3u, 3u, 4u, 4u, 4u, 4u, 5u);
+
+uint extract_state(uint base, uint t, uint ns, uint kSc, uint L) {
+    uint B = ns * kSc;
+    uint Wc = (B + 31u) >> 5u;
+    int s0 = int((t + 1u) * kSc) - int(L);
+    while (s0 < 0) s0 += int(B);
+    uint us0 = uint(s0);
+    if (B == Wc * 32u) {
+        uint j = us0 >> 5u;
+        uint off = us0 & 31u;
+        uint w0 = words[base + j];
+        uint w1 = words[base + ((j + 1u == Wc) ? 0u : (j + 1u))];
+        uint hi = (off == 0u) ? w0 : ((w0 << off) | (w1 >> (32u - off)));
+        return hi >> (32u - L);
+    }
+    uint st = 0u;
+    for (uint i = 0u; i < L; i++) {
+        uint pos = (us0 + i) % B;
+        uint bit = (words[base + (pos >> 5u)] >> (31u - (pos & 31u))) & 1u;
+        st = (st << 1u) | bit;
+    }
+    return st;
+}
+
+uint extract_fine(uint wf_base, uint t, uint fb) {
+    if (fb == 1u) return (words[wf_base + (t >> 3u)] >> (t & 7u)) & 0x01010101u;
+    if (fb == 2u) return (words[wf_base + (t >> 2u)] >> (2u * (t & 3u))) & 0x03030303u;
+    if (fb == 4u) return (words[wf_base + (t >> 1u)] >> (4u * (t & 1u))) & 0x0F0F0F0Fu;
+    if (fb == 3u) {
+        uint g = t >> 3u;
+        uint s = t & 7u;
+        uint b0 = wf_base + 3u * g;
+        if (s == 0u) return words[b0] & 0x07070707u;
+        if (s == 1u) return (words[b0] >> 3u) & 0x07070707u;
+        if (s == 2u) return words[b0 + 1u] & 0x07070707u;
+        if (s == 3u) return (words[b0 + 1u] >> 3u) & 0x07070707u;
+        if (s == 4u) return words[b0 + 2u] & 0x07070707u;
+        if (s == 5u) return (words[b0 + 2u] >> 3u) & 0x07070707u;
+        if (s == 6u) return ((words[b0] >> 6u) & 0x03030303u) | ((words[b0 + 1u] >> 4u) & 0x04040404u);
+        return ((words[b0 + 1u] >> 7u) & 0x01010101u) | ((words[b0 + 2u] >> 5u) & 0x06060606u);
+    }
+    return 0u;
+}
+
+void main() {
+    uint ring = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    if (ring >= pc.n_rings) return;
+    uint cid = pc.code_id;
+    uint V = T_V[cid], L = T_L[cid], kSc = T_KSC[cid], fb = T_FB[cid], fam = T_FAM[cid];
+    uint ns = pc.nvals / V;
+    if (t >= ns) return;
+    uint Wc = (ns * kSc + 31u) >> 5u;
+    uint base = pc.in_off + ring * pc.ring_words;
+    uint st = extract_state(base, t, ns, kSc, L);
+    uint ph = t & 3u;
+    uint A = st * K0[ph];
+    uint B = st * K1[ph];
+    uint nq = V >> 2u;
+    for (uint qi = 0u; qi < nq; qi++) {
+        uint cw;
+        if (fam == 0u)      cw = (A >> (2u * qi)) & 0x03030303u;
+        else if (fam == 1u) { uint S = A - ((A >> 1u) & 0x55555555u); cw = (S >> (2u * qi)) & 0x03030303u; }
+        else if (fam == 2u) cw = (qi == 0u) ? (A & 0x0F0F0F0Fu) : ((A >> 4u) & 0x0F0F0F0Fu);
+        else if (fam == 3u) { uint X = (qi == 0u) ? A : B; cw = X - 15u * ((X >> 4u) & 0x0F0F0F0Fu); }
+        else if (fam == 4u) cw = (A - 15u * ((A >> 4u) & 0x0F0F0F0Fu)) + (B & 0x0F0F0F0Fu);
+        else                cw = (A - 15u * ((A >> 4u) & 0x0F0F0F0Fu)) + (B - 15u * ((B >> 4u) & 0x0F0F0F0Fu));
+        if (fb > 0u) {
+            uint fw = extract_fine(base + Wc, t, fb);
+            cw = T_SC[cid] * cw + T_DELTA[cid] * fw;
+        }
+        uint dst = pc.out_off + ring * pc.nvals + t * V + qi * 4u;
+        out_q[dst + 0u] = uint8_t(cw & 0xFFu);
+        out_q[dst + 1u] = uint8_t((cw >> 8u) & 0xFFu);
+        out_q[dst + 2u] = uint8_t((cw >> 16u) & 0xFFu);
+        out_q[dst + 3u] = uint8_t((cw >> 24u) & 0xFFu);
+    }
+}

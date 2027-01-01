@@ -1,0 +1,173 @@
+/// Unit tests for pure-Blood SHA-256, FITQ 2.0 format/manifest rules, and FITQ 2.0 compute kernels.
+namespace bcpp
+
+test "SHA-256 matches FIPS 180-4 test vectors" {
+    assert sha256_hex(std.bytes.of_str("")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_hex(std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+}
+
+test "FITQ 2.0 normative float-free weights_sha256 vector matches FORMAT.md and is shard-invariant" {
+    let sha11: str = ""
+    let sha22: str = ""
+    for _i in 0u32..32 { sha11.push("11"); sha22.push("22") }
+    let unit_f32 = std.f32.from_bits(0x3F40BFF2u32)
+    let t_signs = FitqTensor {
+        name: "L0.in.q", kind: "signs", layer: 0, role: "signs", shape: [16], shard: 0,
+        code_id: FITQ_CODE_SIGNS, effort: "", unit: 1.0f32, unit_bits: 1.0f32.to_bits(),
+        rot_in: 1, rot_out: 1, sign_in_name: "", sign_in_shard: 0, sign_in_off: 0,
+        dtype: "", block: 16, n_signs: 16, expected_sha256: sha11.clone(), part_spans: [],
+        data_off: 0, data_len: 4, scale_off: 0, scale_len: 0, out_signs_off: 0, out_signs_len: 0,
+    }
+    let t_packed = FitqTensor {
+        name: "model.layers.0.self_attn.q_proj.weight", kind: "packed", layer: 0, role: "attn",
+        shape: [16, 16], shard: 0, code_id: 0, effort: "1x", unit: unit_f32, unit_bits: 0x3F40BFF2u32,
+        rot_in: 16, rot_out: 1, sign_in_name: "L0.in.q", sign_in_shard: 0, sign_in_off: 0,
+        dtype: "", block: 0, n_signs: 0, expected_sha256: sha22.clone(), part_spans: [],
+        data_off: 0, data_len: 16, scale_off: 0, scale_len: 64, out_signs_off: 0, out_signs_len: 0,
+    }
+    let want = "a8b63ca070f293f2b25ca6b06b44407eb517d11efd519e218ae1449a9db55f57"
+    assert compute_v2_weights_sha256([t_signs, t_packed]) == want
+    // Re-sharding (changing shard indices and order) must produce the exact same digest.
+    let t_signs_s1 = FitqTensor {
+        name: "L0.in.q", kind: "signs", layer: 0, role: "signs", shape: [16], shard: 1,
+        code_id: FITQ_CODE_SIGNS, effort: "", unit: 1.0f32, unit_bits: 1.0f32.to_bits(),
+        rot_in: 1, rot_out: 1, sign_in_name: "", sign_in_shard: 0, sign_in_off: 0,
+        dtype: "", block: 16, n_signs: 16, expected_sha256: sha11, part_spans: [],
+        data_off: 0, data_len: 4, scale_off: 0, scale_len: 0, out_signs_off: 0, out_signs_len: 0,
+    }
+    let t_packed_s2 = FitqTensor {
+        name: "model.layers.0.self_attn.q_proj.weight", kind: "packed", layer: 0, role: "attn",
+        shape: [16, 16], shard: 2, code_id: 0, effort: "1x", unit: unit_f32, unit_bits: 0x3F40BFF2u32,
+        rot_in: 16, rot_out: 1, sign_in_name: "L0.in.q", sign_in_shard: 1, sign_in_off: 0,
+        dtype: "", block: 0, n_signs: 0, expected_sha256: sha22, part_spans: [],
+        data_off: 0, data_len: 16, scale_off: 0, scale_len: 64, out_signs_off: 0, out_signs_len: 0,
+    }
+    assert compute_v2_weights_sha256([t_packed_s2, t_signs_s1]) == want
+}
+
+test "FITQ 2.0 code ladder specs, row_words, A8 block sizing, and legacy v1 code refusals" {
+    let names: Vec<str> = [
+        "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5",
+        "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6",
+    ]
+    let ws: Vec<u32> = [4u32, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 40, 44, 48]
+    for i in 0u64..names.len() {
+        let .Some(cid) = fitq_code_id(names[i]) else { assert false; return }
+        assert cid == i.to_u32()
+        assert fitq_code_name(cid) == names[i]
+        let cs = fitq_code_spec(cid)
+        assert cs.w == ws[i]
+        assert fitq_ring_words(256, cs) == ws[i]
+    }
+    for old in ["t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6"] {
+        assert fitq_is_legacy_v1_code(old)
+        assert fitq_code_id(old) is .None
+    }
+    assert fitq_row_words(2048, fitq_code_spec(10)) == 8 * 32
+    assert fitq_row_words(288, fitq_code_spec(10)) == 32 + fitq_ring_words(32, fitq_code_spec(10))
+    assert fitq_eff_a8_block(128, 2048) == 128
+    assert fitq_eff_a8_block(128, 7680) == 128
+    assert fitq_eff_a8_block(128, 48) == 16
+    assert fitq_eff_a8_block(0, 512) == 512
+}
+
+test "FitqCheckpoint.open refuses legacy .fitq files and missing folders" {
+    provide { GpuSys, std.sys.Host } {
+        let g = Gpu.open()?
+        let e1 = try { let _c = FitqCheckpoint.open(g, "legacy_model.fitq")?; "none" } catch { GpuError { message } => message }
+        assert e1.contains("legacy FITQ 1.0")
+        let e2 = try { let _c = FitqCheckpoint.open(g, "/nonexistent/fitq_dir")?; "none" } catch { GpuError { message } => message }
+        assert e2.contains("cannot read")
+    }
+}
+
+test "FITQ 2.0 compute kernels round-trip rot_a8, mm_dec == mm_pre, unrot_out, and int8row embed" {
+    provide { GpuSys } {
+        let g = Gpu.open()?
+        let s = Shape { rows: 1, heads: 1, kv_heads: 1, head_dim: 64, chunk: 64 }
+        let fp = FitqPipes.open(g, s)?
+
+        // 1. int8row embed exactness: scale=2.0 (FP16 0x4000), u8=[128, 129, 127, 130] -> [0.0, 2.0, -2.0, 4.0]
+        let tok_b = g.buffer(4)?
+        let data_b = g.buffer(256)?
+        let sc_b = g.buffer(256)?
+        let emb_out = g.buffer(256)?
+        let tok_u: Vec<u8> = [0u8, 0, 0, 0]
+        tok_b.write(0, tok_u)?
+        let row_u8: Vec<u8> = [128u8, 129, 127, 130]
+        data_b.write(0, row_u8)?
+        let sc_f16: Vec<u8> = [0x00u8, 0x40] // 2.0f16
+        sc_b.write(0, sc_f16)?
+        let ee = g.begin()?
+        fp.enc_embed(ee, at(tok_b, 0), at(data_b, 0), at(sc_b, 0), at(emb_out, 0), 4, 1, 0, 0, 0, 0)?
+        ee.submit()?
+        let _se = ee.wait()?
+        let got_emb = read_f32(emb_out, 0, 4)?
+        assert got_emb[0] == 0.0f32 && got_emb[1] == 2.0f32 && got_emb[2] == -2.0f32 && got_emb[3] == 4.0f32
+
+        // 2. End-to-end rot_a8 + mm_dec vs mm_pre + unrot_out agreement across representative codes (incl. signed-XOR fq5/fq6 and plain8).
+        let m: u32 = 4
+        let n: u32 = 128
+        let k: u32 = 128
+        let x_b = g.buffer(m.to_u64() * k.to_u64() * 4)?
+        let sign_b = g.buffer(64)?
+        let xq_b = g.buffer(m.to_u64() * k.to_u64())?
+        let xsc_b = g.buffer(m.to_u64() * 4)?
+        let xbs_b = g.buffer(m.to_u64() * 4)?
+        let xws_b = g.buffer(m.to_u64() * 4)?
+        let w_b = g.buffer(16384)?
+        let srow_b = g.buffer(n.to_u64() * 4)?
+        let y_dec = g.buffer(m.to_u64() * n.to_u64() * 4)?
+        let y_pre = g.buffer(m.to_u64() * n.to_u64() * 4)?
+
+        let x_bytes: Vec<u8> = []
+        for idx in 0u32..(m * k) {
+            let v = (((idx * 37 + 13) % 97).to_f32() - 48.0f32) * 0.05f32
+            x_bytes.push_u32_le(v.to_bits())
+        }
+        x_b.write(0, x_bytes)?
+        let sign_bytes: Vec<u8> = []
+        for idx in 0u32..4 { sign_bytes.push_u32_le(0xA55A_3C3Cu32 ^ (idx * 0x1111_2222u32)) }
+        sign_b.write(0, sign_bytes)?
+        let w_bytes: Vec<u8> = []
+        for idx in 0u32..4096 { w_bytes.push_u32_le(((idx.to_u64() * 2654435761u64 + 0x12345678u64) & 0xFFFF_FFFFu64).to_u32()) }
+        w_b.write(0, w_bytes)?
+        let srow_bytes: Vec<u8> = []
+        for idx in 0u32..n { srow_bytes.push_u32_le((0.05f32 + 0.001f32 * idx.to_f32()).to_bits()) }
+        srow_b.write(0, srow_bytes)?
+
+        let e_rot = g.begin()?
+        fp.enc_rot_a8(e_rot, at(x_b, 0), at(sign_b, 0), at(xq_b, 0), at(xsc_b, 0), at(xbs_b, 0), at(xws_b, 0), m, k, 128, 128)?
+        e_rot.submit()?
+        let _sr = e_rot.wait()?
+
+        for cid in [0u32, 6u32, 8u32, 10u32, 12u32, 14u32, FITQ_CODE_PLAIN8] {
+            let ub = if cid == FITQ_CODE_PLAIN8 { 1.0f32.to_bits() } else { fitq_code_spec(cid).default_unit_bits }
+            let e1 = g.begin()?
+            fp.enc_mm(e1, at(w_b, 0), at(srow_b, 0), at(xq_b, 0), at(xsc_b, 0), at(xbs_b, 0), at(y_dec, 0), m, n, k, cid, ub, 128, false)?
+            e1.barrier()?
+            fp.enc_unrot_out(e1, at(y_dec, 0), at(sign_b, 0), m, n, 128)?
+            e1.submit()?
+            let _s1 = e1.wait()?
+
+            let e2 = g.begin()?
+            fp.enc_mm(e2, at(w_b, 0), at(srow_b, 0), at(xq_b, 0), at(xsc_b, 0), at(xbs_b, 0), at(y_pre, 0), m, n, k, cid, ub, 128, true)?
+            e2.barrier()?
+            fp.enc_unrot_out(e2, at(y_pre, 0), at(sign_b, 0), m, n, 128)?
+            e2.submit()?
+            let _s2 = e2.wait()?
+
+            let yd = read_f32(y_dec, 0, (m * n).to_u64())?
+            let yp = read_f32(y_pre, 0, (m * n).to_u64())?
+            for j in 0u64..yd.len() {
+                assert std.f32.is_finite(yd[j]) && std.f32.is_finite(yp[j])
+                let diff = if yd[j] > yp[j] { yd[j] - yp[j] } else { yp[j] - yd[j] }
+                assert diff < 1e-4f32
+            }
+        }
+        tok_b.release(); data_b.release(); sc_b.release(); emb_out.release()
+        x_b.release(); sign_b.release(); xq_b.release(); xsc_b.release(); xbs_b.release(); xws_b.release()
+        w_b.release(); srow_b.release(); y_dec.release(); y_pre.release()
+    }
+}

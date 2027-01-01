@@ -1,0 +1,227 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+// FITQ 2.0 parallel input Sylvester Hadamard rotation + Block-B dynamic INT8 activation quantization (A8).
+// Normative FP32 ties-to-even (roundEven) with 1e-8 amax floor (FORMAT.md §4).
+// Dispatched with (nb = K / b_a8, M, 1) workgroups so all K-blocks run in parallel across all EUs!
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf     { float x_in[]; };
+layout(set = 0, binding = 1) readonly buffer SignBuf  { uint sign_in[]; };
+layout(set = 0, binding = 2) writeonly buffer XQBuf   { int x_q_i32[]; };
+layout(set = 0, binding = 3) writeonly buffer ScBuf   { float x_scale[]; };
+layout(set = 0, binding = 4) writeonly buffer BSumBuf { int x_bsum[]; };
+layout(set = 0, binding = 5) writeonly buffer WSumBuf { float x_wsum[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint K;
+    uint rot_in;
+    uint b_a8;       // 0 => whole-token K
+    uint x_off;      // float offset
+    uint sign_off;   // uint offset
+    uint xq_off;     // int32 offset
+    uint sc_off;     // float offset
+    uint bsum_off;   // int32 offset
+    uint wsum_off;   // float offset
+} pc;
+
+shared float sh_v[128];
+shared float sh_max[128];
+shared int   sh_q[128];
+shared int   sh_sum[128];
+
+void fwht_128(uint tid, uint b) {
+    if (b <= 1u) return;
+    for (uint h = 1u; h < b; h <<= 1u) {
+        uint blk_mask = (h << 1u) - 1u;
+        uint local = tid & blk_mask;
+        float a, c;
+        if (local < h) {
+            a = sh_v[tid];
+            c = sh_v[tid + h];
+        } else {
+            a = sh_v[tid - h];
+            c = sh_v[tid];
+        }
+        barrier();
+        sh_v[tid] = (local < h) ? (a + c) : (a - c);
+        barrier();
+    }
+    sh_v[tid] *= inversesqrt(float(b));
+    barrier();
+}
+
+void main() {
+    uint b = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint b_a8 = (pc.b_a8 == 0u) ? pc.K : pc.b_a8;
+    uint nb = pc.K / b_a8;
+    if (m >= pc.M || b >= nb) return;
+    uint tid = gl_LocalInvocationID.x;
+
+    uint x_row = pc.x_off + m * pc.K;
+    uint xq_row = pc.xq_off + m * (pc.K >> 2u);
+    uint sc_idx = pc.sc_off + m * nb + b;
+    uint bs_idx = pc.bsum_off + m * nb + b;
+
+    if (b_a8 == 128u && pc.rot_in <= 128u) {
+        uint k = b * 128u + tid;
+        float val = x_in[x_row + k];
+        if (pc.rot_in > 1u) {
+            uint bit = (sign_in[pc.sign_off + (k >> 5u)] >> (k & 31u)) & 1u;
+            if (bit != 0u) val = -val;
+        }
+        sh_v[tid] = val;
+        barrier();
+        fwht_128(tid, pc.rot_in);
+
+        float xr = sh_v[tid];
+        sh_max[tid] = abs(xr);
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) sh_max[tid] = max(sh_max[tid], sh_max[tid + s]);
+            barrier();
+        }
+        float amax = max(sh_max[0], 1e-8);
+        float s_inv = 127.0 / amax;
+        float sc = amax / 127.0;
+        int qi = clamp(int(roundEven(xr * s_inv)), -127, 127);
+        sh_q[tid] = qi;
+        sh_sum[tid] = qi;
+        barrier();
+
+        if (tid < 32u) {
+            uint q0 = uint(sh_q[tid * 4u + 0u]) & 0xFFu;
+            uint q1 = uint(sh_q[tid * 4u + 1u]) & 0xFFu;
+            uint q2 = uint(sh_q[tid * 4u + 2u]) & 0xFFu;
+            uint q3 = uint(sh_q[tid * 4u + 3u]) & 0xFFu;
+            x_q_i32[xq_row + b * 32u + tid] = int(q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u));
+        }
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) sh_sum[tid] += sh_sum[tid + s];
+            barrier();
+        }
+        if (tid == 0u) {
+            x_scale[sc_idx] = sc;
+            x_bsum[bs_idx] = sh_sum[0];
+        }
+    } else if (b_a8 < 128u && pc.rot_in <= b_a8) {
+        float val = 0.0;
+        if (tid < b_a8) {
+            uint k = b * b_a8 + tid;
+            val = x_in[x_row + k];
+            if (pc.rot_in > 1u) {
+                uint bit = (sign_in[pc.sign_off + (k >> 5u)] >> (k & 31u)) & 1u;
+                if (bit != 0u) val = -val;
+            }
+        }
+        sh_v[tid] = val;
+        barrier();
+        if (pc.rot_in > 1u) {
+            for (uint h = 1u; h < pc.rot_in; h <<= 1u) {
+                float nv = sh_v[tid];
+                if (tid < b_a8) {
+                    uint blk_mask = (h << 1u) - 1u;
+                    uint local = tid & blk_mask;
+                    nv = (local < h) ? (sh_v[tid] + sh_v[tid + h]) : (sh_v[tid - h] - sh_v[tid]);
+                }
+                barrier();
+                sh_v[tid] = nv;
+                barrier();
+            }
+            if (tid < b_a8) sh_v[tid] *= inversesqrt(float(pc.rot_in));
+            barrier();
+        }
+        float xr = (tid < b_a8) ? sh_v[tid] : 0.0;
+        sh_max[tid] = abs(xr);
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) sh_max[tid] = max(sh_max[tid], sh_max[tid + s]);
+            barrier();
+        }
+        float amax = max(sh_max[0], 1e-8);
+        float s_inv = 127.0 / amax;
+        float sc = amax / 127.0;
+        int qi = (tid < b_a8) ? clamp(int(roundEven(xr * s_inv)), -127, 127) : 0;
+        sh_q[tid] = qi;
+        sh_sum[tid] = qi;
+        barrier();
+        uint nq4 = b_a8 >> 2u;
+        if (tid < nq4) {
+            uint q0 = uint(sh_q[tid * 4u + 0u]) & 0xFFu;
+            uint q1 = uint(sh_q[tid * 4u + 1u]) & 0xFFu;
+            uint q2 = uint(sh_q[tid * 4u + 2u]) & 0xFFu;
+            uint q3 = uint(sh_q[tid * 4u + 3u]) & 0xFFu;
+            x_q_i32[xq_row + b * nq4 + tid] = int(q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u));
+        }
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) sh_sum[tid] += sh_sum[tid + s];
+            barrier();
+        }
+        if (tid == 0u) {
+            x_scale[sc_idx] = sc;
+            x_bsum[bs_idx] = sh_sum[0];
+        }
+    } else {
+        // Fallback for b_a8 > 128 (e.g. whole-token A8) with rot_in <= 128.
+        uint b0 = b * b_a8;
+        float lmax = 0.0;
+        for (uint off = 0u; off < b_a8; off += 128u) {
+            uint k = b0 + off + tid;
+            float val = (off + tid < b_a8) ? x_in[x_row + k] : 0.0;
+            if (pc.rot_in > 1u && (off + tid < b_a8)) {
+                uint bit = (sign_in[pc.sign_off + (k >> 5u)] >> (k & 31u)) & 1u;
+                if (bit != 0u) val = -val;
+            }
+            sh_v[tid] = val;
+            barrier();
+            if (pc.rot_in > 1u && pc.rot_in <= 128u) fwht_128(tid, pc.rot_in);
+            lmax = max(lmax, abs(sh_v[tid]));
+            barrier();
+        }
+        sh_max[tid] = lmax;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) sh_max[tid] = max(sh_max[tid], sh_max[tid + s]);
+            barrier();
+        }
+        float amax = max(sh_max[0], 1e-8);
+        float s_inv = 127.0 / amax;
+        float sc = amax / 127.0;
+        int lsum = 0;
+        for (uint off = 0u; off < b_a8; off += 128u) {
+            uint k = b0 + off + tid;
+            float val = (off + tid < b_a8) ? x_in[x_row + k] : 0.0;
+            if (pc.rot_in > 1u && (off + tid < b_a8)) {
+                uint bit = (sign_in[pc.sign_off + (k >> 5u)] >> (k & 31u)) & 1u;
+                if (bit != 0u) val = -val;
+            }
+            sh_v[tid] = val;
+            barrier();
+            if (pc.rot_in > 1u && pc.rot_in <= 128u) fwht_128(tid, pc.rot_in);
+            int qi = (off + tid < b_a8) ? clamp(int(roundEven(sh_v[tid] * s_inv)), -127, 127) : 0;
+            sh_q[tid] = qi;
+            lsum += qi;
+            barrier();
+            if (tid < 32u && off + tid * 4u < b_a8) {
+                uint q0 = uint(sh_q[tid * 4u + 0u]) & 0xFFu;
+                uint q1 = uint(sh_q[tid * 4u + 1u]) & 0xFFu;
+                uint q2 = uint(sh_q[tid * 4u + 2u]) & 0xFFu;
+                uint q3 = uint(sh_q[tid * 4u + 3u]) & 0xFFu;
+                x_q_i32[xq_row + ((b0 + off) >> 2u) + tid] = int(q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u));
+            }
+            barrier();
+        }
+        sh_sum[tid] = lsum;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) sh_sum[tid] += sh_sum[tid + s];
+            barrier();
+        }
+        if (tid == 0u) {
+            x_scale[sc_idx] = sc;
+            x_bsum[bs_idx] = sh_sum[0];
+        }
+    }
+}

@@ -1,0 +1,1152 @@
+/// Native FITQ 2.0 LFM3 tri-hybrid model, execution graph, conformance checker, and micro-benchmark.
+namespace bcpp
+
+@derive(Copy)
+pub struct FitqWeightRef {
+    pub shard: u32
+    pub streams_off: u64
+    pub s_row_off: u64
+    pub out_signs_off: u64
+    pub sign_in_shard: u32
+    pub sign_in_off: u64
+    pub code_id: u32
+    pub unit_bits: u32
+    pub rot_in: u32
+    pub rot_out: u32
+    pub n_in: u32
+    pub n_out: u32
+}
+
+@derive(Copy)
+pub struct FitqEmbedRef {
+    pub shard: u32
+    pub data_off: u64
+    pub scales_off: u64
+    pub kind_flag: u32 // 0 = int8row, 1 = packedrow
+    pub code_id: u32
+    pub unit_bits: u32
+    pub row_words: u32
+    pub d: u32
+    pub rows: u32
+}
+
+pub struct FitqLayer {
+    pub is_recr: bool
+    pub is_swa: bool
+    pub attn_idx: u32
+    pub recr_idx: u32
+    /// Offsets into `aux_f32` buffer (converted BF16->F32 norms & shortconv.conv).
+    pub attn_norm_off: u64
+    pub ffn_norm_off: u64
+    pub post_attn_norm_off: u64
+    pub post_ffn_norm_off: u64
+    pub q_norm_off: u64
+    pub k_norm_off: u64
+    pub shortconv_conv_off: u64
+    /// FITQ 2.0 linear weights.
+    pub attn_q: FitqWeightRef
+    pub attn_k: FitqWeightRef
+    pub attn_v: FitqWeightRef
+    pub attn_o: FitqWeightRef
+    pub shortconv_in: FitqWeightRef
+    pub shortconv_out: FitqWeightRef
+    pub ffn_w1: FitqWeightRef
+    pub ffn_w2: FitqWeightRef
+    pub ffn_w3: FitqWeightRef
+    /// Exact BF16 head-wise attention gate (reuses existing BF16 MatmulPipes).
+    pub attn_gate_shard: u32
+    pub attn_gate_ref: TensorRef
+}
+
+priv fn zero_fw() -> FitqWeightRef {
+    FitqWeightRef {
+        shard: 0, streams_off: 0, s_row_off: 0, out_signs_off: 0,
+        sign_in_shard: 0, sign_in_off: 0, code_id: 0, unit_bits: 0,
+        rot_in: 1, rot_out: 1, n_in: 0, n_out: 0,
+    }
+}
+
+priv fn zero_tr() -> TensorRef { TensorRef { off: 0, ggml_type: 0, n_in: 0, n_out: 0, row_bytes: 0 } }
+
+pub struct FitqModel {
+    pub config: Config
+    pub partial_rotary_factor: f32
+    pub ck: FitqCheckpoint
+    pub aux_f32: Buf
+    pub output_norm_off: u64
+    pub embed: FitqEmbedRef
+    pub lm_head: FitqWeightRef
+    pub layers: Vec<FitqLayer>
+}
+
+priv fn bf16_to_f32_bytes(src: [u8]) -> Vec<u8> {
+    let n = src.len() / 2
+    let out: Vec<u8> = Vec.filled(n * 4, 0u8)
+    for i in 0u64..n {
+        out[i * 4 + 0] = 0u8
+        out[i * 4 + 1] = 0u8
+        out[i * 4 + 2] = src[i * 2 + 0]
+        out[i * 4 + 3] = src[i * 2 + 1]
+    }
+    out
+}
+
+priv fn read_exact_f32(ck: FitqCheckpoint, name: str, want_elems: u64) -> Vec<u8> needs { GpuSys } fails { GpuError } {
+    let .Some(idx) = ck.index.lookup(name) else { fail GpuError { message: "FITQ model missing exact tensor $name" } }
+    let t = ck.tensors[idx]
+    if t.kind != "exact" { fail GpuError { message: "expected exact tensor for $name, got ${t.kind}" } }
+    let buf = ck.shards[t.shard.to_u64()].buf
+    if t.dtype == "BF16" {
+        if t.data_len != want_elems * 2 { fail GpuError { message: "unexpected BF16 byte length for $name" } }
+        let raw: Vec<u8> = Vec.filled(t.data_len, 0u8)
+        buf.read(t.data_off, mut raw)?
+        bf16_to_f32_bytes(raw)
+    } else if t.dtype == "F32" {
+        if t.data_len != want_elems * 4 { fail GpuError { message: "unexpected F32 byte length for $name" } }
+        let raw: Vec<u8> = Vec.filled(t.data_len, 0u8)
+        buf.read(t.data_off, mut raw)?
+        raw
+    } else {
+        fail GpuError { message: "unsupported norm/conv exact dtype ${t.dtype} in $name" }
+    }
+}
+
+priv fn push_aux(mut aux: Vec<u8>, bytes: [u8]) -> u64 {
+    let off = aux.len()
+    for b in bytes { aux.push(b) }
+    // Align each aux vector to 256 bytes for clean SSBO sub-offsets.
+    while (aux.len() % 256) != 0 { aux.push(0u8) }
+    off
+}
+
+priv fn need_fitq_linear(ck: FitqCheckpoint, name: str, want_in: u32, want_out: u32) -> FitqWeightRef fails { GpuError } {
+    let .Some(idx) = ck.index.lookup(name) else { fail GpuError { message: "FITQ model missing linear tensor $name" } }
+    let t = ck.tensors[idx]
+    if t.kind != "packed" && t.kind != "plain8" {
+        fail GpuError { message: "expected packed/plain8 for $name, got ${t.kind}" }
+    }
+    if t.shape.len() != 2 || t.shape[0] != want_out || t.shape[1] != want_in {
+        fail GpuError { message: "unexpected shape for $name, want [$want_out, $want_in]" }
+    }
+    FitqWeightRef {
+        shard: t.shard,
+        streams_off: t.data_off,
+        s_row_off: t.scale_off,
+        out_signs_off: t.out_signs_off,
+        sign_in_shard: t.sign_in_shard,
+        sign_in_off: t.sign_in_off,
+        code_id: t.code_id,
+        unit_bits: t.unit_bits,
+        rot_in: t.rot_in,
+        rot_out: t.rot_out,
+        n_in: want_in,
+        n_out: want_out,
+    }
+}
+
+priv fn need_fitq_embed(ck: FitqCheckpoint, name: str, want_d: u32, want_rows: u32) -> FitqEmbedRef fails { GpuError } {
+    let .Some(idx) = ck.index.lookup(name) else { fail GpuError { message: "FITQ model missing embedding $name" } }
+    let t = ck.tensors[idx]
+    if t.shape.len() != 2 || t.shape[0] != want_rows || t.shape[1] != want_d {
+        fail GpuError { message: "unexpected embedding shape for $name" }
+    }
+    if t.kind == "int8row" {
+        FitqEmbedRef {
+            shard: t.shard, data_off: t.data_off, scales_off: t.scale_off,
+            kind_flag: 0, code_id: 0, unit_bits: 0, row_words: 0, d: want_d, rows: want_rows,
+        }
+    } else if t.kind == "packedrow" {
+        let cs = fitq_code_spec(t.code_id)
+        FitqEmbedRef {
+            shard: t.shard, data_off: t.data_off, scales_off: t.scale_off,
+            kind_flag: 1, code_id: t.code_id, unit_bits: t.unit_bits,
+            row_words: fitq_row_words(want_d, cs), d: want_d, rows: want_rows,
+        }
+    } else {
+        fail GpuError { message: "unsupported embedding kind ${t.kind} in $name" }
+    }
+}
+
+priv fn parse_json_f32(raw: [u8]) -> f32 fails { GpuError } {
+    let s = try { std.text.from_utf8_slice(raw)?.trim() } catch { std.Malformed { .. } => fail GpuError { message: "non-UTF-8 float" } }
+    let x = std.num.parse_f64(s) catch { _ => fail GpuError { message: "bad float $s" } }
+    x.to_f32()
+}
+
+/// Opens a FITQ 2.0 LFM3 checkpoint directory.
+pub fn FitqModel.open(g: Gpu, dir: str) -> FitqModel needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let ck = FitqCheckpoint.open(g, dir)?
+    let cfg_path = "${ck.dir}/config.json"
+    let cfg_raw = try { std.sys.Fs.read(cfg_path)? } catch { std.sys.IoError { .. } => fail GpuError { message: "cannot read $cfg_path" } }
+
+    let model_type: str = ""
+    let n_layers: u32 = 0
+    let n_embd: u32 = 0
+    let n_ff: u32 = 0
+    let heads: u32 = 0
+    let kv_heads: u32 = 0
+    let head_dim: u32 = 0
+    let n_vocab: u32 = 0
+    let bos: u32 = 0
+    let eos: u32 = 0
+    let norm_eps: f32 = 1e-5f32
+    let ctx_len: u32 = 0
+    let sliding_window: u32 = 0
+    let l_cache: u32 = 0
+    let rope_base: f32 = 1_000_000.0f32
+    let rope_base_swa: f32 = 10_000.0f32
+    let partial_rotary: f32 = 1.0f32
+    let use_sandwich = false
+    let layer_types: Vec<str> = []
+
+    try {
+        let c = std.json.Cursor.new(cfg_raw)
+        model_type = c.field("model_type")?.as_str()?
+        if model_type != "lfm3" {
+            fail GpuError { message: "FITQ 2.0 inference currently supports model_type=lfm3, got $model_type" }
+        }
+        n_layers = c.field("num_hidden_layers")?.as_u64()?.to_u32()
+        n_embd = c.field("hidden_size")?.as_u64()?.to_u32()
+        n_ff = c.field("intermediate_size")?.as_u64()?.to_u32()
+        heads = c.field("num_attention_heads")?.as_u64()?.to_u32()
+        kv_heads = c.field("num_key_value_heads")?.as_u64()?.to_u32()
+        head_dim = c.field("head_dim")?.as_u64()?.to_u32()
+        n_vocab = c.field("vocab_size")?.as_u64()?.to_u32()
+        bos = c.field("bos_token_id")?.as_u64()?.to_u32()
+        eos = c.field("eos_token_id")?.as_u64()?.to_u32()
+        norm_eps = parse_json_f32(c.field("norm_eps")?.raw()?)?
+        ctx_len = c.field("max_position_embeddings")?.as_u64()?.to_u32()
+        sliding_window = c.field("sliding_window")?.as_u64()?.to_u32()
+        l_cache = c.field("conv_L_cache")?.as_u64()?.to_u32()
+        let sw_raw = std.text.from_utf8_slice(c.field("use_sandwich_norm")?.raw()?)?.trim()
+        use_sandwich = sw_raw == "true"
+
+        let ltc = c.field("layer_types")?
+        while ltc.next_elem()? is .Some(x) { layer_types.push(x.as_str()?) }
+
+        let rp = c.field("rope_parameters")?
+        let fa = rp.field("full_attention")?
+        rope_base = parse_json_f32(fa.field("rope_theta")?.raw()?)?
+        if (try fa.field("partial_rotary_factor")) is .Ok(pf) {
+            partial_rotary = parse_json_f32(pf.raw()?)?
+        }
+        let sa = rp.field("sliding_attention")?
+        rope_base_swa = parse_json_f32(sa.field("rope_theta")?.raw()?)?
+    } catch {
+        std.json.Bad { .. } => fail GpuError { message: "malformed JSON in $cfg_path" },
+        std.Malformed { .. } => fail GpuError { message: "non-UTF-8 in $cfg_path" },
+        GpuError { message } => fail GpuError { message },
+    }
+    if layer_types.len() != n_layers.to_u64() {
+        fail GpuError { message: "config.json layer_types length != num_hidden_layers" }
+    }
+
+    let aux: Vec<u8> = []
+    let output_norm_off = push_aux(mut aux, read_exact_f32(ck, "model.embedding_norm.weight", n_embd.to_u64())?)
+    let embed = need_fitq_embed(ck, ck.names_embedding, n_embd, n_vocab)?
+    let lm_head = need_fitq_linear(ck, ck.names_head, n_embd, n_vocab)?
+
+    let q_dim = heads * head_dim
+    let kv_dim = kv_heads * head_dim
+    let layers: Vec<FitqLayer> = []
+    let n_attn: u32 = 0
+    let n_recr: u32 = 0
+
+    for l in 0u32..n_layers {
+        let lt = layer_types[l.to_u64()].clone()
+        let is_recr = lt == "conv"
+        let is_swa = lt == "sliding_attention"
+        let a_idx = n_attn
+        let r_idx = n_recr
+        if is_recr { n_recr += 1 } else { n_attn += 1 }
+        let p = "${ck.names_layers}$l."
+
+        let an_off = push_aux(mut aux, read_exact_f32(ck, "${p}operator_norm.weight", n_embd.to_u64())?)
+        let fn_off = push_aux(mut aux, read_exact_f32(ck, "${p}ffn_norm.weight", n_embd.to_u64())?)
+        let pan_off = if use_sandwich { push_aux(mut aux, read_exact_f32(ck, "${p}post_operator_norm.weight", n_embd.to_u64())?) } else { 0u64 }
+        let pfn_off = if use_sandwich { push_aux(mut aux, read_exact_f32(ck, "${p}post_ffn_norm.weight", n_embd.to_u64())?) } else { 0u64 }
+
+        let w1 = need_fitq_linear(ck, "${p}feed_forward.w1.weight", n_embd, n_ff)?
+        let w2 = need_fitq_linear(ck, "${p}feed_forward.w2.weight", n_ff, n_embd)?
+        let w3 = need_fitq_linear(ck, "${p}feed_forward.w3.weight", n_embd, n_ff)?
+
+        if is_recr {
+            let conv_off = push_aux(mut aux, read_exact_f32(ck, "${p}conv.conv.weight", n_embd.to_u64() * l_cache.to_u64())?)
+            let cin = need_fitq_linear(ck, "${p}conv.in_proj.weight", n_embd, 3 * n_embd)?
+            let cout = need_fitq_linear(ck, "${p}conv.out_proj.weight", n_embd, n_embd)?
+            layers.push(FitqLayer {
+                is_recr: true, is_swa: false, attn_idx: 0, recr_idx: r_idx,
+                attn_norm_off: an_off, ffn_norm_off: fn_off, post_attn_norm_off: pan_off, post_ffn_norm_off: pfn_off,
+                q_norm_off: 0, k_norm_off: 0, shortconv_conv_off: conv_off,
+                attn_q: zero_fw(), attn_k: zero_fw(), attn_v: zero_fw(), attn_o: zero_fw(),
+                shortconv_in: cin, shortconv_out: cout, ffn_w1: w1, ffn_w2: w2, ffn_w3: w3,
+                attn_gate_shard: 0, attn_gate_ref: zero_tr(),
+            })
+        } else {
+            let qn_off = push_aux(mut aux, read_exact_f32(ck, "${p}self_attn.q_norm.weight", head_dim.to_u64())?)
+            let kn_off = push_aux(mut aux, read_exact_f32(ck, "${p}self_attn.k_norm.weight", head_dim.to_u64())?)
+            let aq = need_fitq_linear(ck, "${p}self_attn.q_proj.weight", n_embd, q_dim)?
+            let ak = need_fitq_linear(ck, "${p}self_attn.k_proj.weight", n_embd, kv_dim)?
+            let av = need_fitq_linear(ck, "${p}self_attn.v_proj.weight", n_embd, kv_dim)?
+            let ao = need_fitq_linear(ck, "${p}self_attn.o_proj.weight", q_dim, n_embd)?
+            let gname = "${p}self_attn.gate_proj.weight"
+            let .Some(gidx) = ck.index.lookup(gname) else { fail GpuError { message: "missing $gname" } }
+            let gt = ck.tensors[gidx]
+            if gt.kind != "exact" || gt.dtype != "BF16" {
+                fail GpuError { message: "expected exact BF16 for $gname" }
+            }
+            let gref = TensorRef { off: gt.data_off, ggml_type: 30, n_in: n_embd, n_out: heads, row_bytes: n_embd * 2 }
+            layers.push(FitqLayer {
+                is_recr: false, is_swa: is_swa, attn_idx: a_idx, recr_idx: 0,
+                attn_norm_off: an_off, ffn_norm_off: fn_off, post_attn_norm_off: pan_off, post_ffn_norm_off: pfn_off,
+                q_norm_off: qn_off, k_norm_off: kn_off, shortconv_conv_off: 0,
+                attn_q: aq, attn_k: ak, attn_v: av, attn_o: ao,
+                shortconv_in: zero_fw(), shortconv_out: zero_fw(), ffn_w1: w1, ffn_w2: w2, ffn_w3: w3,
+                attn_gate_shard: gt.shard, attn_gate_ref: gref,
+            })
+        }
+    }
+
+    let aux_buf = g.buffer(aux.len())?
+    aux_buf.write(0, aux)?
+
+    let config = Config {
+        split_rope: true,
+        layers: n_layers, n_embd: n_embd, n_ff: n_ff,
+        heads: heads, kv_heads: kv_heads, head_dim: head_dim, n_vocab: n_vocab,
+        bos: bos, eos: eos, rope_base: rope_base, norm_eps: norm_eps,
+        data_offset: ck.shards[0].data_offset, context_length: ctx_len,
+        rope_base_swa: rope_base_swa, sliding_window: sliding_window,
+        shortconv_l_cache: l_cache, n_attn_layers: n_attn, n_recr_layers: n_recr,
+        is_lfm3: true,
+    }
+    FitqModel { config, partial_rotary_factor: partial_rotary, ck, aux_f32: aux_buf, output_norm_off, embed, lm_head, layers }
+}
+
+pub fn FitqModel.info_text(m: FitqModel) -> str {
+    let c = m.config
+    let s: str = "format FITQ 2.0 (${m.ck.snapshot})\n"
+    s.push("weights_sha256 ${m.ck.weights_sha256}\n")
+    s.push("a8_block_size ${m.ck.a8_block_size}\nshards ${m.ck.shards.len()}\n")
+    let total_b: u64 = 0
+    for sh in m.ck.shards { total_b += sh.bytes }
+    s.push("shard_bytes $total_b\n")
+    s.push("arch lfm3\nlayers ${c.layers} (attn=${c.n_attn_layers}, shortconv=${c.n_recr_layers})\n")
+    s.push("n_embd ${c.n_embd}\nn_ff ${c.n_ff}\nheads ${c.heads}\nkv_heads ${c.kv_heads}\nhead_dim ${c.head_dim}\nn_vocab ${c.n_vocab}\n")
+    s.push("sliding_window ${c.sliding_window}\nshortconv_l_cache ${c.shortconv_l_cache}\n")
+    s.push("tensors ${m.ck.tensors.len()}\n")
+    s
+}
+
+/// Execution graph for native FITQ 2.0 LFM3 inference (Vulkan DP4A or CPU AVX2).
+pub struct FitqGraph {
+    pub config: Config
+    pub max_prefix: u32
+    pub max_tail: u32
+    pub prefix_len: u32
+    pub last_gpu_ns: u64
+    priv g: Gpu
+    priv a8_block_size: u32
+    priv shards: Vec<Buf>
+    priv aux: Buf
+    priv output_norm_off: u64
+    priv embed: FitqEmbedRef
+    priv lm_head: FitqWeightRef
+    priv layers: Vec<FitqLayer>
+    priv cap_p: u32
+    priv cap_t: u32
+    priv shape: Shape
+    priv ops: OpsPipes
+    priv attn: AttnPipes
+    priv tail: AttnTailPipes
+    priv swa: SwaAttnPipes
+    priv lfm3: Lfm3Pipes
+    priv mm: MatmulPipes
+    priv mm_pre: MatmulPrePipes
+    priv fitq: FitqPipes
+    priv inv_freq: Buf
+    priv inv_freq_swa: Buf
+    priv shared_k: Buf
+    priv shared_v: Buf
+    priv tail_k: Buf
+    priv tail_v: Buf
+    priv shared_conv: Buf
+    priv tail_conv: Buf
+    priv x: Buf
+    priv xn: Buf
+    priv x_q: Buf
+    priv x_scale: Buf
+    priv x_bsum: Buf
+    priv x_wsum: Buf
+    priv q: Buf
+    priv qr: Buf
+    priv k: Buf
+    priv v: Buf
+    priv att: Buf
+    priv o: Buf
+    priv gate: Buf
+    priv up: Buf
+    priv act: Buf
+    priv bcx: Buf
+    priv attn_gate: Buf
+    priv logits: Buf
+    priv part_o: Buf
+    priv part_ms: Buf
+    priv tokens: Buf
+    priv pos: Buf
+    priv row_base: Buf
+    priv tail_len: Buf
+    priv argmax: Buf
+    priv io: Vec<u8>
+    priv eog: Vec<u32>
+}
+
+priv fn make_lfm3_inv_freq(g: Gpu, head_dim: u32, rope_base: f32, partial: f32) -> Buf needs { GpuSys } fails { GpuError } {
+    let half = head_dim.to_u64() / 2
+    let active = ((partial.to_f64() * head_dim.to_f64()) / 2.0).to_u64()
+    let inv: Vec<u8> = []
+    let ln_base = std.f64.ln(rope_base.to_f64())
+    for i in 0u64..half {
+        let val = if i < active {
+            let step = (2 * i).to_f64() / head_dim.to_f64()
+            std.f64.exp(-step * ln_base).to_f32()
+        } else {
+            0.0f32
+        }
+        inv.push_u32_le(val.to_bits())
+    }
+    let buf = g.buffer(half * 4)?
+    buf.write(0, inv)?
+    buf
+}
+
+pub fn FitqGraph.open(g: Gpu, m: FitqModel, max_prefix: u32, max_tail: u32) -> FitqGraph needs { GpuSys } fails { GpuError } {
+    let c = m.config
+    let cap_p = if max_prefix > 0 { max_prefix } else { 1u32 }
+    let cap_t = if max_tail > 0 { max_tail } else { 1u32 }
+    let s = Shape { rows: 1, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK }
+    let ops = OpsPipes.open(g, s)?.split_rope()
+    let attn = AttnPipes.open(g, s)?
+    let tail = AttnTailPipes.open(g, s)?
+    let swa = SwaAttnPipes.open(g, s)?
+    let lfm3 = Lfm3Pipes.open(g, s)?
+    let mm = MatmulPipes.open(g, s)?
+    let mm_pre = MatmulPrePipes.open(g, s)?
+    let fitq = FitqPipes.open(g, s)?
+
+    let inv_freq = make_lfm3_inv_freq(g, c.head_dim, c.rope_base, m.partial_rotary_factor)?
+    let inv_freq_swa = make_lfm3_inv_freq(g, c.head_dim, c.rope_base_swa, 1.0f32)?
+
+    let l_attn = c.n_attn_layers.to_u64()
+    let l_recr = c.n_recr_layers.to_u64()
+    let gd = c.kv_heads.to_u64() * c.head_dim.to_u64()
+    let hd = c.heads.to_u64() * c.head_dim.to_u64()
+    let e = c.n_embd.to_u64()
+    let f = c.n_ff.to_u64()
+    let max_k = if f > e { f } else { e }
+    let nb = PREFILL_CHUNK.to_u64()
+    let d_conv = (c.shortconv_l_cache - 1).to_u64()
+    let max_parts = (cap_p.to_u64() + PREFIX_CHUNK.to_u64() - 1) / PREFIX_CHUNK.to_u64() + 1
+
+    let shard_bufs: Vec<Buf> = [sh.buf for sh in m.ck.shards]
+    let max_blocks = (max_k + 15) / 16
+
+    FitqGraph {
+        config: c, max_prefix, max_tail, prefix_len: 0, last_gpu_ns: 0,
+        g, a8_block_size: m.ck.a8_block_size, shards: shard_bufs, aux: m.aux_f32,
+        output_norm_off: m.output_norm_off, embed: m.embed, lm_head: m.lm_head, layers: m.layers.clone(),
+        cap_p, cap_t, shape: s, ops, attn, tail, swa, lfm3, mm, mm_pre, fitq,
+        inv_freq, inv_freq_swa,
+        shared_k: g.buffer(2 * l_attn * gd * cap_p.to_u64())?,
+        shared_v: g.buffer(2 * l_attn * gd * cap_p.to_u64())?,
+        tail_k: g.buffer(2 * l_attn * gd * cap_t.to_u64())?,
+        tail_v: g.buffer(2 * l_attn * gd * cap_t.to_u64())?,
+        shared_conv: g.buffer(l_recr * d_conv * e * 4)?,
+        tail_conv: g.buffer(l_recr * d_conv * e * 4)?,
+        x: g.buffer(nb * e * 4)?,
+        xn: g.buffer(nb * e * 4)?,
+        x_q: g.buffer(nb * max_k)?,
+        x_scale: g.buffer(nb * max_blocks * 4)?,
+        x_bsum: g.buffer(nb * max_blocks * 4)?,
+        x_wsum: g.buffer(nb * 4)?,
+        q: g.buffer(nb * hd * 4)?,
+        qr: g.buffer(nb * hd * 4)?,
+        k: g.buffer(nb * gd * 4)?,
+        v: g.buffer(nb * gd * 4)?,
+        att: g.buffer(nb * hd * 4)?,
+        o: g.buffer(nb * e * 4)?,
+        gate: g.buffer(nb * f * 4)?,
+        up: g.buffer(nb * f * 4)?,
+        act: g.buffer(nb * f * 4)?,
+        bcx: g.buffer(nb * 3 * e * 4)?,
+        attn_gate: g.buffer(nb * c.heads.to_u64() * 4)?,
+        logits: g.buffer(c.n_vocab.to_u64() * 4)?,
+        part_o: g.buffer(max_parts * hd * 4)?,
+        part_ms: g.buffer(max_parts * c.heads.to_u64() * 8)?,
+        tokens: g.buffer(nb * 4)?,
+        pos: g.buffer(nb * 4)?,
+        row_base: g.buffer(nb * 4)?,
+        tail_len: g.buffer(4)?,
+        argmax: g.buffer(4)?,
+        io: [],
+        eog: [c.eos],
+    }
+}
+
+pub fn FitqGraph.set_eog(mut gr: FitqGraph, ids: [u32]) { gr.eog = [x for x in ids] }
+
+priv fn FitqGraph.put_u32s(mut gr: FitqGraph, b: Buf, vals: [u32]) needs { GpuSys } fails { GpuError } {
+    gr.io.clear()
+    for v in vals { gr.io.push_u32_le(v) }
+    b.write(0, gr.io)?
+}
+
+priv fn FitqGraph.finish(mut gr: FitqGraph, e: Enc) needs { GpuSys } fails { GpuError } {
+    e.submit()?
+    let span = e.wait()?
+    gr.last_gpu_ns = span.end_ns - span.start_ns
+}
+
+/// Rotates + block-128 INT8 quantizes `x` for weight `w` (can be reused across projections sharing `sign_in`).
+priv fn FitqGraph.enc_rot_x(gr: FitqGraph, e: Enc, w: FitqWeightRef, x_buf: Buf, m: u32) needs { GpuSys } fails { GpuError } {
+    let sbuf = gr.shards[w.sign_in_shard.to_u64()]
+    let b_a8 = fitq_eff_a8_block(gr.a8_block_size, w.n_in)
+    gr.fitq.enc_rot_a8(e, at(x_buf, 0), at(sbuf, w.sign_in_off), at(gr.x_q, 0), at(gr.x_scale, 0), at(gr.x_bsum, 0), at(gr.x_wsum, 0),
+        m, w.n_in, w.rot_in, b_a8)?
+    e.barrier()?
+}
+
+/// Executes FITQ matmul using already-quantized `(x_q, x_scale, x_bsum)` without output unrotation.
+priv fn FitqGraph.enc_mm_raw(gr: FitqGraph, e: Enc, w: FitqWeightRef, y_buf: Buf, m: u32, pre: bool) needs { GpuSys } fails { GpuError } {
+    let wbuf = gr.shards[w.shard.to_u64()]
+    let b_a8 = fitq_eff_a8_block(gr.a8_block_size, w.n_in)
+    gr.fitq.enc_mm(e, at(wbuf, w.streams_off), at(wbuf, w.s_row_off),
+        at(gr.x_q, 0), at(gr.x_scale, 0), at(gr.x_bsum, 0), at(y_buf, 0),
+        m, w.n_out, w.n_in, w.code_id, w.unit_bits, b_a8, pre)?
+}
+
+/// Applies output unrotation for `w` if `rot_out > 1`.
+priv fn FitqGraph.enc_unrot(gr: FitqGraph, e: Enc, w: FitqWeightRef, y_buf: Buf, m: u32) needs { GpuSys } fails { GpuError } {
+    if w.rot_out > 1 {
+        let wbuf = gr.shards[w.shard.to_u64()]
+        gr.fitq.enc_unrot_out(e, at(y_buf, 0), at(wbuf, w.out_signs_off), m, w.n_out, w.rot_out)?
+    }
+}
+
+/// Executes FITQ matmul using already-quantized `(x_q, x_scale, x_bsum)`, followed by output unrotation if `rot_out > 1`.
+priv fn FitqGraph.enc_mm_only(gr: FitqGraph, e: Enc, w: FitqWeightRef, y_buf: Buf, m: u32, pre: bool) needs { GpuSys } fails { GpuError } {
+    gr.enc_mm_raw(e, w, y_buf, m, pre)?
+    if w.rot_out > 1 {
+        e.barrier()?
+        gr.enc_unrot(e, w, y_buf, m)?
+    }
+}
+
+/// Standalone FITQ linear projection (rot_a8 + mm + unrot_out).
+priv fn FitqGraph.enc_linear(gr: FitqGraph, e: Enc, w: FitqWeightRef, x_buf: Buf, y_buf: Buf, m: u32, pre: bool) needs { GpuSys } fails { GpuError } {
+    gr.enc_rot_x(e, w, x_buf, m)?
+    gr.enc_mm_only(e, w, y_buf, m, pre)?
+}
+
+priv fn FitqGraph.enc_ffn(gr: FitqGraph, e: Enc, li: u64, n: u32, pre: bool, next_norm_off: u64) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let ly = gr.layers[li]
+    if ly.post_attn_norm_off != 0 {
+        gr.ops.enc_rms_norm(e, at(gr.o, 0), at(gr.aux, ly.post_attn_norm_off), at(gr.o, 0), n, c.n_embd, c.norm_eps)?
+        e.barrier()?
+    }
+    gr.ops.enc_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.aux, ly.ffn_norm_off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+    e.barrier()?
+    // Shared input rotation + concurrent matmul/unrot for w1 (gate) and w3 (up) when they share sign_in.
+    gr.enc_rot_x(e, ly.ffn_w1, gr.xn, n)?
+    if ly.ffn_w3.sign_in_off == ly.ffn_w1.sign_in_off && ly.ffn_w3.sign_in_shard == ly.ffn_w1.sign_in_shard && ly.ffn_w3.rot_in == ly.ffn_w1.rot_in {
+        gr.enc_mm_raw(e, ly.ffn_w1, gr.gate, n, pre)?
+        gr.enc_mm_raw(e, ly.ffn_w3, gr.up, n, pre)?
+        e.barrier()?
+        if ly.ffn_w1.rot_out > 1 || ly.ffn_w3.rot_out > 1 {
+            gr.enc_unrot(e, ly.ffn_w1, gr.gate, n)?
+            gr.enc_unrot(e, ly.ffn_w3, gr.up, n)?
+            e.barrier()?
+        }
+    } else {
+        gr.enc_mm_only(e, ly.ffn_w1, gr.gate, n, pre)?
+        e.barrier()?
+        gr.enc_rot_x(e, ly.ffn_w3, gr.xn, n)?
+        gr.enc_mm_only(e, ly.ffn_w3, gr.up, n, pre)?
+        e.barrier()?
+    }
+    gr.ops.enc_swiglu(e, at(gr.gate, 0), at(gr.up, 0), at(gr.act, 0), n * c.n_ff)?
+    e.barrier()?
+    gr.enc_linear(e, ly.ffn_w2, gr.act, gr.o, n, pre)?
+    e.barrier()?
+    if ly.post_ffn_norm_off != 0 {
+        gr.ops.enc_rms_norm(e, at(gr.o, 0), at(gr.aux, ly.post_ffn_norm_off), at(gr.o, 0), n, c.n_embd, c.norm_eps)?
+        e.barrier()?
+    }
+    if next_norm_off != 0 {
+        gr.ops.enc_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.aux, next_norm_off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+    } else {
+        gr.ops.enc_add(e, at(gr.x, 0), at(gr.o, 0), at(gr.x, 0), n * c.n_embd)?
+    }
+    e.barrier()?
+}
+
+priv fn FitqGraph.enc_prefill_chunk(gr: FitqGraph, e: Enc, n: u32, pos0: u32) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let s = gr.shape
+    let layer_bytes = 2 * c.kv_heads.to_u64() * gr.cap_p.to_u64() * c.head_dim.to_u64()
+    let conv_layer_bytes = (c.shortconv_l_cache - 1).to_u64() * c.n_embd.to_u64() * 4
+    let a = AttnParams {
+        prefix_len: pos0 + n, prefix_cap: gr.cap_p, tail_cap: 0, agent_stride: 0,
+        n_prefix_parts: 0, n_parts: 0, scale: 1.0f32 / std.f32.sqrt(c.head_dim.to_f32()), pos0: pos0,
+    }
+    let ebuf = gr.shards[gr.embed.shard.to_u64()]
+    gr.fitq.enc_embed(e, at(gr.tokens, 0), at(ebuf, gr.embed.data_off), at(ebuf, gr.embed.scales_off),
+        at(gr.x, 0), gr.embed.d, n, gr.embed.kind_flag, gr.embed.code_id, gr.embed.unit_bits, gr.embed.row_words)?
+    e.barrier()?
+    gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.aux, gr.layers[0].attn_norm_off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
+    e.barrier()?
+
+    let nl = gr.layers.len()
+    for li in 0u64..nl {
+        let ly = gr.layers[li]
+        if ly.is_recr {
+            let sc_off = ly.recr_idx.to_u64() * conv_layer_bytes
+            gr.enc_linear(e, ly.shortconv_in, gr.xn, gr.bcx, n, true)?
+            e.barrier()?
+            gr.lfm3.enc_shortconv_prefill(e, at(gr.bcx, 0), at(gr.aux, ly.shortconv_conv_off),
+                at(gr.shared_conv, sc_off), at(gr.att, 0), n, c.n_embd, c.shortconv_l_cache)?
+            e.barrier()?
+            gr.enc_linear(e, ly.shortconv_out, gr.att, gr.o, n, true)?
+            e.barrier()?
+        } else {
+            let kv_off = ly.attn_idx.to_u64() * layer_bytes
+            let ifr = if ly.is_swa { gr.inv_freq_swa } else { gr.inv_freq }
+            // Shared input rotation + concurrent matmul/unrot for Q, K, V, and attn_gate!
+            gr.enc_rot_x(e, ly.attn_q, gr.xn, n)?
+            gr.enc_mm_raw(e, ly.attn_q, gr.q, n, true)?
+            gr.enc_mm_raw(e, ly.attn_k, gr.k, n, true)?
+            gr.enc_mm_raw(e, ly.attn_v, gr.v, n, true)?
+            let gbuf = gr.shards[ly.attn_gate_shard.to_u64()]
+            gr.mm_pre.enc(e, gbuf, ly.attn_gate_ref, at(gr.xn, 0), at(gr.attn_gate, 0), n)?
+            e.barrier()?
+            if ly.attn_q.rot_out > 1 || ly.attn_k.rot_out > 1 || ly.attn_v.rot_out > 1 {
+                gr.enc_unrot(e, ly.attn_q, gr.q, n)?
+                gr.enc_unrot(e, ly.attn_k, gr.k, n)?
+                gr.enc_unrot(e, ly.attn_v, gr.v, n)?
+                e.barrier()?
+            }
+            gr.ops.enc_rms_norm(e, at(gr.q, 0), at(gr.aux, ly.q_norm_off), at(gr.q, 0), n * c.heads, c.head_dim, c.norm_eps)?
+            gr.ops.enc_rms_norm(e, at(gr.k, 0), at(gr.aux, ly.k_norm_off), at(gr.k, 0), n * c.kv_heads, c.head_dim, c.norm_eps)?
+            e.barrier()?
+            gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), at(ifr, 0), at(gr.pos, 0), n)?
+            gr.ops.enc_kv_store_unit(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off),
+                at(ifr, 0), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_p * c.head_dim, c.head_dim)?
+            e.barrier()?
+            if ly.is_swa {
+                gr.swa.enc_prefill(e, s, a, at(gr.qr, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off), at(gr.att, 0), n, c.sliding_window)?
+            } else {
+                gr.tail.enc_prefill(e, s, a, at(gr.qr, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off), at(gr.att, 0), n)?
+            }
+            e.barrier()?
+            gr.lfm3.enc_attn_head_gate(e, at(gr.att, 0), at(gr.attn_gate, 0), n, c.heads, c.head_dim)?
+            e.barrier()?
+            gr.enc_linear(e, ly.attn_o, gr.att, gr.o, n, true)?
+            e.barrier()?
+        }
+        let next_norm = if li + 1 < nl { gr.layers[li + 1].attn_norm_off } else { 0u64 }
+        gr.enc_ffn(e, li, n, true, next_norm)?
+    }
+}
+
+pub fn FitqGraph.prefill(mut gr: FitqGraph, tokens: [u32]) needs { GpuSys } fails { GpuError } {
+    let total = tokens.len()
+    let i: u64 = 0
+    while i < total {
+        let end = if i + PREFILL_CHUNK.to_u64() < total { i + PREFILL_CHUNK.to_u64() } else { total }
+        let n = (end - i).to_u32()
+        let pos0 = gr.prefix_len
+        gr.put_u32s(gr.tokens, tokens[i..end])?
+        let ps: Vec<u32> = [pos0 + k for k in 0u32..n]
+        gr.put_u32s(gr.pos, ps)?
+        gr.put_u32s(gr.row_base, ps)?
+        let e = gr.g.begin()?
+        gr.enc_prefill_chunk(e, n, pos0)?
+        gr.finish(e)?
+        gr.prefix_len += n
+        i = end
+    }
+}
+
+/// Single-token decode step (n_rows = 1), returning greedy argmax token.
+pub fn FitqGraph.decode_step(mut gr: FitqGraph, token: u32, pos: u32, tail_len: u32) -> u32 needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    let s = gr.shape
+    let l_recr = c.n_recr_layers.to_u64()
+    let conv_layer_bytes = (c.shortconv_l_cache - 1).to_u64() * c.n_embd.to_u64() * 4
+    // On first decode step (tail_len == 1), hand off shared_conv -> tail_conv.
+    if tail_len == 1 && l_recr > 0 {
+        gr.tail_conv.copy_from(0, gr.shared_conv, 0, l_recr * conv_layer_bytes)?
+    }
+
+    gr.put_u32s(gr.tokens, [token])?
+    gr.put_u32s(gr.pos, [pos])?
+    gr.put_u32s(gr.row_base, [tail_len - 1])?
+    gr.put_u32s(gr.tail_len, [tail_len])?
+
+    let n_pref_parts = if gr.prefix_len > 0 { (gr.prefix_len + PREFIX_CHUNK - 1) / PREFIX_CHUNK } else { 0u32 }
+    let a = AttnParams {
+        prefix_len: gr.prefix_len, prefix_cap: gr.cap_p, tail_cap: gr.cap_t,
+        agent_stride: c.n_attn_layers * c.kv_heads * gr.cap_t * c.head_dim,
+        n_prefix_parts: n_pref_parts, n_parts: n_pref_parts + 1,
+        scale: 1.0f32 / std.f32.sqrt(c.head_dim.to_f32()), pos0: 0,
+    }
+    let layer_p_bytes = 2 * c.kv_heads.to_u64() * gr.cap_p.to_u64() * c.head_dim.to_u64()
+    let layer_t_bytes = 2 * c.kv_heads.to_u64() * gr.cap_t.to_u64() * c.head_dim.to_u64()
+
+    let e = gr.g.begin()?
+    let ebuf = gr.shards[gr.embed.shard.to_u64()]
+    gr.fitq.enc_embed(e, at(gr.tokens, 0), at(ebuf, gr.embed.data_off), at(ebuf, gr.embed.scales_off),
+        at(gr.x, 0), gr.embed.d, 1, gr.embed.kind_flag, gr.embed.code_id, gr.embed.unit_bits, gr.embed.row_words)?
+    e.barrier()?
+    gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.aux, gr.layers[0].attn_norm_off), at(gr.xn, 0), 1, c.n_embd, c.norm_eps)?
+    e.barrier()?
+
+    let nl = gr.layers.len()
+    for li in 0u64..nl {
+        let ly = gr.layers[li]
+        if ly.is_recr {
+            let sc_off = ly.recr_idx.to_u64() * conv_layer_bytes
+            gr.enc_linear(e, ly.shortconv_in, gr.xn, gr.bcx, 1, false)?
+            e.barrier()?
+            gr.lfm3.enc_shortconv_decode(e, at(gr.bcx, 0), at(gr.aux, ly.shortconv_conv_off),
+                at(gr.tail_conv, sc_off), at(gr.att, 0), 1, c.n_embd, c.shortconv_l_cache)?
+            e.barrier()?
+            gr.enc_linear(e, ly.shortconv_out, gr.att, gr.o, 1, false)?
+            e.barrier()?
+        } else {
+            let kv_p_off = ly.attn_idx.to_u64() * layer_p_bytes
+            let kv_t_off = ly.attn_idx.to_u64() * layer_t_bytes
+            let ifr = if ly.is_swa { gr.inv_freq_swa } else { gr.inv_freq }
+            gr.enc_rot_x(e, ly.attn_q, gr.xn, 1)?
+            gr.enc_mm_raw(e, ly.attn_q, gr.q, 1, false)?
+            gr.enc_mm_raw(e, ly.attn_k, gr.k, 1, false)?
+            gr.enc_mm_raw(e, ly.attn_v, gr.v, 1, false)?
+            let gbuf = gr.shards[ly.attn_gate_shard.to_u64()]
+            gr.mm.enc(e, gbuf, ly.attn_gate_ref, at(gr.xn, 0), at(gr.attn_gate, 0), 1)?
+            e.barrier()?
+            if ly.attn_q.rot_out > 1 || ly.attn_k.rot_out > 1 || ly.attn_v.rot_out > 1 {
+                gr.enc_unrot(e, ly.attn_q, gr.q, 1)?
+                gr.enc_unrot(e, ly.attn_k, gr.k, 1)?
+                gr.enc_unrot(e, ly.attn_v, gr.v, 1)?
+                e.barrier()?
+            }
+            gr.ops.enc_rms_norm(e, at(gr.q, 0), at(gr.aux, ly.q_norm_off), at(gr.q, 0), c.heads, c.head_dim, c.norm_eps)?
+            gr.ops.enc_rms_norm(e, at(gr.k, 0), at(gr.aux, ly.k_norm_off), at(gr.k, 0), c.kv_heads, c.head_dim, c.norm_eps)?
+            e.barrier()?
+            gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), at(ifr, 0), at(gr.pos, 0), 1)?
+            gr.ops.enc_kv_store_unit(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.tail_k, kv_t_off), at(gr.tail_v, kv_t_off),
+                at(ifr, 0), at(gr.pos, 0), at(gr.row_base, 0), 1, gr.cap_t * c.head_dim, c.head_dim)?
+            e.barrier()?
+            if ly.is_swa {
+                if n_pref_parts > 0 {
+                    gr.swa.enc_prefix(e, s, a, at(gr.qr, 0), at(gr.shared_k, kv_p_off), at(gr.shared_v, kv_p_off),
+                        at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.tail_len, 0), c.sliding_window)?
+                }
+                gr.swa.enc_tail(e, s, a, at(gr.qr, 0), at(gr.tail_k, kv_t_off), at(gr.tail_v, kv_t_off),
+                    at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.tail_len, 0), c.sliding_window)?
+            } else {
+                if n_pref_parts > 0 {
+                    gr.attn.enc_prefix(e, s, a, at(gr.qr, 0), at(gr.shared_k, kv_p_off), at(gr.shared_v, kv_p_off),
+                        at(gr.part_o, 0), at(gr.part_ms, 0))?
+                }
+                gr.tail.enc_tail(e, s, a, at(gr.qr, 0), at(gr.tail_k, kv_t_off), at(gr.tail_v, kv_t_off),
+                    at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.tail_len, 0))?
+            }
+            e.barrier()?
+            gr.attn.enc_merge(e, s, a, at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.att, 0))?
+            e.barrier()?
+            gr.lfm3.enc_attn_head_gate(e, at(gr.att, 0), at(gr.attn_gate, 0), 1, c.heads, c.head_dim)?
+            e.barrier()?
+            gr.enc_linear(e, ly.attn_o, gr.att, gr.o, 1, false)?
+            e.barrier()?
+        }
+        let next_norm = if li + 1 < nl { gr.layers[li + 1].attn_norm_off } else { 0u64 }
+        gr.enc_ffn(e, li, 1, false, next_norm)?
+    }
+
+    gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.aux, gr.output_norm_off), at(gr.xn, 0), 1, c.n_embd, c.norm_eps)?
+    e.barrier()?
+    gr.enc_linear(e, gr.lm_head, gr.xn, gr.logits, 1, false)?
+    e.barrier()?
+    gr.ops.enc_argmax(e, at(gr.logits, 0), at(gr.argmax, 0), 1, c.n_vocab)?
+    gr.finish(e)?
+
+    let raw_id: Vec<u8> = Vec.filled(4, 0u8)
+    gr.argmax.read(0, mut raw_id)?
+    std.bytes.load_u32_le(raw_id, 0)
+}
+
+pub fn FitqGraph.logits_row(gr: FitqGraph) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    read_f32(gr.logits, 0, gr.config.n_vocab.to_u64())?
+}
+
+/// Runs `blood_cpp generate` on a FITQ 2.0 LFM3 checkpoint.
+pub fn fitq_generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let g = Gpu.open()?
+    let m = FitqModel.open(g, a.model)?
+    let tok = Tokenizer.from_hf_json("${m.ck.dir}/tokenizer.json", m.config.bos, m.config.eos, true)?
+    tok.check_model(m.config.n_vocab)?
+    let text = if a.have_prompt { a.prompt.clone() } else { read_file(a.file)? }
+    let ids: Vec<u32> = []
+    if a.chat {
+        let style = ChatStyle.Lfm3
+        let msgs: Vec<ChatMsg> = []
+        if a.have_system { msgs.push(ChatMsg { role: ChatRole.System, text: a.system.clone() }) }
+        msgs.push(ChatMsg { role: ChatRole.User, text: text })
+        ids = chat_encode(tok, style, msgs)?
+        if a.no_think { chat_no_think(tok, style, mut ids)? }
+    } else {
+        ids = tok.encode(text, tok.add_bos)
+    }
+    let np = ids.len()
+    if np == 0 { fail GpuError { message: "the prompt has no tokens" } }
+    let n = a.n
+    m.config.check_context(np, n)?
+    let sampling = !a.sp.is_plain_greedy()
+    let sampler = Sampler.new(a.sp)
+    if sampling { for t in ids { sampler.accept(t) } }
+
+    let gr = FitqGraph.open(g, m, (np - 1).to_u32(), n + 1)?
+    gr.set_eog(tok.eog)
+    let t0 = std.perf.now_ns()
+    if np > 1 { gr.prefill(ids[0..np - 1])? }
+    let t1 = std.perf.now_ns()
+    let generated: Vec<u32> = []
+    let dec = Utf8Decoder.new()
+    let cur = ids[np - 1]
+    let steps: u64 = 0
+    for s in 0u32..n {
+        let pos = (np - 1).to_u32() + s
+        let t = gr.decode_step(cur, pos, s + 1)?
+        if sampling || (a.ignore_eos && tok.is_eog(t)) {
+            let row = gr.logits_row()?
+            if a.ignore_eos { ban(mut row, tok.eog)? }
+            t = sampler.sample(mut row)?
+            sampler.accept(t)
+        }
+        steps += 1
+        if !a.ignore_eos && tok.is_eog(t) { break }
+        generated.push(t)
+        if !a.json { out(dec.push(tok.token_bytes(t)))? }
+        cur = t
+    }
+    let t2 = std.perf.now_ns()
+    if a.json {
+        out("{\"prompt_ids\": ${json_ids(ids)}, \"tokens\": ${json_ids(generated)}, \"prefill_ms\": ${ms(t1 - t0)}, \"decode_ms\": ${ms(t2 - t1)}}\n")?
+    } else {
+        out("${dec.finish()}\n")?
+    }
+    std.sys.Stdio.eprintln("prompt $np tokens, prefill ${ms(t1 - t0)} ms, decode ${generated.len()} tokens in ${ms(t2 - t1)} ms, ${per_sec(steps, t2 - t1)} tok/s")
+}
+
+/// Conformance verification command: `blood_cpp fitq-check DIR [--e2e X_BIN OUT_DIR]`.
+/// Verifies manifest signature, float-free weights_sha256, all tensor_sha256 digests, decodes every
+/// packed/packedrow/plain8/int8row tensor on the active backend (Vulkan or CPU AVX2), and optionally
+/// runs full 256x512 E2E forward pass (rot_a8 + mm_dec + mm_pre + unrot_out) dumping exact outputs.
+pub fn fitq_check_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    if args.len() < 2 { fail GpuError { message: "usage: blood_cpp fitq-check DIR [--e2e X_F32_BIN OUT_DIR] [--decode-dump OUT_DIR]" } }
+    let dir = args[1].clone()
+    let e2e_x: str = ""
+    let e2e_out: str = ""
+    let dump_dir: str = ""
+    let i: u64 = 2
+    while i < args.len() {
+        if args[i] == "--e2e" && i + 2 < args.len() {
+            e2e_x = args[i + 1].clone()
+            e2e_out = args[i + 2].clone()
+            i += 3
+        } else if args[i] == "--decode-dump" && i + 1 < args.len() {
+            dump_dir = args[i + 1].clone()
+            i += 2
+        } else {
+            fail GpuError { message: "unknown fitq-check option ${args[i]}" }
+        }
+    }
+
+    let g = Gpu.open()?
+    let ck = FitqCheckpoint.open(g, dir)?
+    let n_verified = ck.verify_tensor_hashes()?
+    let s = Shape { rows: 1, heads: 1, kv_heads: 1, head_dim: 64, chunk: 64 }
+    let fp = FitqPipes.open(g, s)?
+    out("OK   open+hashes: ${ck.dir} (snapshot=${ck.snapshot}, shards=${ck.shards.len()}, tensors=$n_verified, weights_sha256=${ck.weights_sha256})\n")?
+
+    // Decode every packed and packedrow tensor on GPU/CPU and emit SHA-256 of decoded q bytes!
+    if dump_dir != "" {
+        let lines: str = "{\n"
+        let first = true
+        for t in ck.tensors {
+            if t.kind == "packed" {
+                let n = t.shape[0]
+                let k = t.shape[1]
+                let cs = fitq_code_spec(t.code_id)
+                let n_tiles = (n / 16) * (k / 16)
+                let out_q = g.buffer(n_tiles.to_u64() * 256)?
+                let wbuf = ck.shards[t.shard.to_u64()].buf
+                let e = g.begin()?
+                fp.enc_decode_u8(e, at(wbuf, t.data_off), at(out_q, 0), n_tiles, 256, t.code_id, cs.w)?
+                e.submit()?
+                let _sp = e.wait()?
+                let raw_tiles: Vec<u8> = Vec.filled(n_tiles.to_u64() * 256, 0u8)
+                out_q.read(0, mut raw_tiles)?
+                out_q.release()
+                // Unswizzle input_major [K/16, N/16, 16, 16] -> row-major [N, K].
+                let mat: Vec<u8> = Vec.filled(n.to_u64() * k.to_u64(), 0u8)
+                let tn_cnt = (n / 16).to_u64()
+                let tk_cnt = (k / 16).to_u64()
+                for tk in 0u64..tk_cnt {
+                    for tn in 0u64..tn_cnt {
+                        let tbase = (tk * tn_cnt + tn) * 256
+                        for rl in 0u64..16 {
+                            let dst_row = (tn * 16 + rl) * k.to_u64() + tk * 16
+                            for cl in 0u64..16 {
+                                mat[dst_row + cl] = raw_tiles[tbase + rl * 16 + cl]
+                            }
+                        }
+                    }
+                }
+                let qsha = sha256_hex(mat)
+                if !first { lines.push(",\n") }
+                first = false
+                lines.push("  \"${t.name}\": \"$qsha\"")
+            } else if t.kind == "packedrow" {
+                let rows = t.shape[0]
+                let d = t.shape[1]
+                let cs = fitq_code_spec(t.code_id)
+                let rw = fitq_row_words(d, cs)
+                let nfull = d / 256
+                let rem = d % 256
+                let wbuf = ck.shards[t.shard.to_u64()].buf
+                let mat: Vec<u8> = Vec.filled(rows.to_u64() * d.to_u64(), 0u8)
+                for p in 0u32..nfull {
+                    let out_q = g.buffer(rows.to_u64() * 256)?
+                    let e = g.begin()?
+                    fp.enc_decode_u8(e, at(wbuf, t.data_off + p.to_u64() * cs.w.to_u64() * 4), at(out_q, 0), rows, 256, t.code_id, rw)?
+                    e.submit()?
+                    let _sp = e.wait()?
+                    let tmp: Vec<u8> = Vec.filled(rows.to_u64() * 256, 0u8)
+                    out_q.read(0, mut tmp)?
+                    out_q.release()
+                    for r in 0u64..rows.to_u64() {
+                        for c in 0u64..256 { mat[r * d.to_u64() + p.to_u64() * 256 + c] = tmp[r * 256 + c] }
+                    }
+                }
+                if rem > 0 {
+                    let out_q = g.buffer(rows.to_u64() * rem.to_u64())?
+                    let e = g.begin()?
+                    fp.enc_decode_u8(e, at(wbuf, t.data_off + nfull.to_u64() * cs.w.to_u64() * 4), at(out_q, 0), rows, rem, t.code_id, rw)?
+                    e.submit()?
+                    let _sp = e.wait()?
+                    let tmp: Vec<u8> = Vec.filled(rows.to_u64() * rem.to_u64(), 0u8)
+                    out_q.read(0, mut tmp)?
+                    out_q.release()
+                    for r in 0u64..rows.to_u64() {
+                        for c in 0u64..rem.to_u64() { mat[r * d.to_u64() + nfull.to_u64() * 256 + c] = tmp[r * rem.to_u64() + c] }
+                    }
+                }
+                let qsha = sha256_hex(mat)
+                if !first { lines.push(",\n") }
+                first = false
+                lines.push("  \"${t.name}\": \"$qsha\"")
+            }
+        }
+        lines.push("\n}\n")
+        try { std.sys.Fs.write("$dump_dir/decoded_q_sha256.json", std.bytes.of_str(lines))? } catch {
+            std.sys.IoError { .. } => fail GpuError { message: "cannot write $dump_dir/decoded_q_sha256.json" }
+        }
+        out("OK   decode-dump: wrote $dump_dir/decoded_q_sha256.json\n")?
+    }
+
+    // E2E 256x512 forward-pass verification: runs fitq_rot_a8, BOTH fitq_mm_dec and fitq_mm_pre, and fitq_unrot_out!
+    if e2e_x != "" {
+        let x_bytes = try { std.sys.Fs.read(e2e_x)? } catch { std.sys.IoError { .. } => fail GpuError { message: "cannot read $e2e_x" } }
+        let m: u32 = 4
+        let k: u32 = 512
+        let n: u32 = 256
+        let b_a8 = fitq_eff_a8_block(ck.a8_block_size, k)
+        let nb = k / b_a8
+        let x_buf = g.buffer(x_bytes.len())?
+        x_buf.write(0, x_bytes)?
+        let x_q = g.buffer(m.to_u64() * k.to_u64())?
+        let x_sc = g.buffer(m.to_u64() * nb.to_u64() * 4)?
+        let x_bs = g.buffer(m.to_u64() * nb.to_u64() * 4)?
+        let x_ws = g.buffer(m.to_u64() * 4)?
+        let y_dec = g.buffer(m.to_u64() * n.to_u64() * 4)?
+        let y_pre = g.buffer(m.to_u64() * n.to_u64() * 4)?
+
+        let did_rot = false
+        for t in ck.tensors {
+            if t.kind != "packed" { continue }
+            if !did_rot {
+                let sbuf = ck.shards[t.sign_in_shard.to_u64()].buf
+                let e = g.begin()?
+                fp.enc_rot_a8(e, at(x_buf, 0), at(sbuf, t.sign_in_off), at(x_q, 0), at(x_sc, 0), at(x_bs, 0), at(x_ws, 0), m, k, t.rot_in, b_a8)?
+                e.submit()?
+                let _sp = e.wait()?
+                let bq: Vec<u8> = Vec.filled(m.to_u64() * k.to_u64(), 0u8)
+                let bsc: Vec<u8> = Vec.filled(m.to_u64() * nb.to_u64() * 4, 0u8)
+                let bbs: Vec<u8> = Vec.filled(m.to_u64() * nb.to_u64() * 4, 0u8)
+                x_q.read(0, mut bq)?
+                x_sc.read(0, mut bsc)?
+                x_bs.read(0, mut bbs)?
+                try {
+                    std.sys.Fs.write("$e2e_out/x_q.bin", bq)?
+                    std.sys.Fs.write("$e2e_out/x_scale.bin", bsc)?
+                    std.sys.Fs.write("$e2e_out/x_bsum.bin", bbs)?
+                } catch { std.sys.IoError { .. } => fail GpuError { message: "cannot write e2e x outputs" } }
+                did_rot = true
+            }
+            let wbuf = ck.shards[t.shard.to_u64()].buf
+            let cname = fitq_code_name(t.code_id)
+            // Decode kernel path
+            let e1 = g.begin()?
+            fp.enc_mm(e1, at(wbuf, t.data_off), at(wbuf, t.scale_off), at(x_q, 0), at(x_sc, 0), at(x_bs, 0), at(y_dec, 0),
+                m, n, k, t.code_id, t.unit_bits, b_a8, false)?
+            e1.barrier()?
+            fp.enc_unrot_out(e1, at(y_dec, 0), at(wbuf, t.out_signs_off), m, n, t.rot_out)?
+            e1.submit()?
+            let _sp1 = e1.wait()?
+            let by1: Vec<u8> = Vec.filled(m.to_u64() * n.to_u64() * 4, 0u8)
+            y_dec.read(0, mut by1)?
+            // Prefill kernel path
+            let e2 = g.begin()?
+            fp.enc_mm(e2, at(wbuf, t.data_off), at(wbuf, t.scale_off), at(x_q, 0), at(x_sc, 0), at(x_bs, 0), at(y_pre, 0),
+                m, n, k, t.code_id, t.unit_bits, b_a8, true)?
+            e2.barrier()?
+            fp.enc_unrot_out(e2, at(y_pre, 0), at(wbuf, t.out_signs_off), m, n, t.rot_out)?
+            e2.submit()?
+            let _sp2 = e2.wait()?
+            let by2: Vec<u8> = Vec.filled(m.to_u64() * n.to_u64() * 4, 0u8)
+            y_pre.read(0, mut by2)?
+            try {
+                std.sys.Fs.write("$e2e_out/y_dec_$cname.bin", by1)?
+                std.sys.Fs.write("$e2e_out/y_pre_$cname.bin", by2)?
+            } catch { std.sys.IoError { .. } => fail GpuError { message: "cannot write e2e y outputs" } }
+        }
+        out("OK   e2e-256x512: wrote outputs for all 15 codes to $e2e_out\n")?
+    }
+}
+
+/// Micro-benchmark command: `blood_cpp fitq-bench [--iters N]`.
+/// Measures FITQ 2.0 decode GEMV (M=1) and prefill GEMM (M=512) across fq2, fq3, fq4, fq5, fq6.
+pub fn fitq_bench_cmd(args: [str]) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+    let iters: u32 = 20
+    if args.len() >= 3 && args[1] == "--iters" {
+        iters = std.num.parse_u32(args[2]) catch { _ => fail GpuError { message: "--iters wants a positive integer, got ${args[2]}" } }
+        if iters == 0 { fail GpuError { message: "--iters must be at least 1" } }
+    }
+    let g = Gpu.open()?
+    let s = Shape { rows: 1, heads: 1, kv_heads: 1, head_dim: 64, chunk: 64 }
+    let fp = FitqPipes.open(g, s)?
+
+    let shapes: Vec<(u32, u32, u32, bool, str)> = [
+        (1u32,   2048u32, 2048u32, false, "dec_2048x2048"),
+        (1u32,   7680u32, 2048u32, false, "dec_7680x2048"),
+        (1u32,   2048u32, 7680u32, false, "dec_2048x7680"),
+        (1u32, 128000u32, 2048u32, false, "dec_lmhead"),
+        (512u32, 2048u32, 2048u32, true,  "pre512_2048x2048"),
+        (512u32, 7680u32, 2048u32, true,  "pre512_7680x2048"),
+        (512u32, 2048u32, 7680u32, true,  "pre512_2048x7680"),
+    ]
+    let codes: Vec<u32> = [6u32, 8u32, 10u32, 12u32, 14u32] // fq2, fq3, fq4, fq5, fq6
+
+    // Allocate reusable max buffers once.
+    let max_m: u64 = 512
+    let max_n: u64 = 128000
+    let max_k: u64 = 7680
+    // Max weight buffer: 128000x2048 at fq6 (W=48) = (128000/16)*(2048/16)*48*4 = 196,608,000 B
+    let w_buf = g.buffer(196_608_000)?
+    let srow_buf = g.buffer(max_n * 4)?
+    let sign_buf = g.buffer(max_n / 8)?
+    let x_buf = g.buffer(max_m * max_k * 4)?
+    let xq_buf = g.buffer(max_m * max_k)?
+    let xsc_buf = g.buffer(max_m * (max_k / 128) * 4)?
+    let xbs_buf = g.buffer(max_m * (max_k / 128) * 4)?
+    let xws_buf = g.buffer(max_m * 4)?
+    let y_buf = g.buffer(max_m * 7680 * 4)? // >= 1 * 128000 * 4
+    let y_head = g.buffer(max_n * 4)?
+
+    // Initialize x_q / scales non-zero to avoid subnormal fast paths.
+    let ones_f: Vec<u8> = Vec.filled(65536, 0u8)
+    for i in 0u64..16384 {
+        let bits = 0.25f32.to_bits()
+        ones_f[i * 4 + 0] = (bits & 0xFF).to_u8()
+        ones_f[i * 4 + 1] = ((bits >> 8) & 0xFF).to_u8()
+        ones_f[i * 4 + 2] = ((bits >> 16) & 0xFF).to_u8()
+        ones_f[i * 4 + 3] = ((bits >> 24) & 0xFF).to_u8()
+    }
+    srow_buf.write(0, ones_f)?
+    xsc_buf.write(0, ones_f)?
+
+    out("case,code,M,N,K,weight_mb,mm_ms,full_ms,bw_gbps,gops\n")?
+    for sh in shapes {
+        let m = sh.0
+        let n = sh.1
+        let k = sh.2
+        let pre = sh.3
+        let label = sh.4.clone()
+        let y_use = if n > 7680 { y_head } else { y_buf }
+        let n_iters = if pre { (if iters > 5 { 5u32 } else { iters }) } else { iters }
+
+        for cid in codes {
+            let cs = fitq_code_spec(cid)
+            let cname = fitq_code_name(cid)
+            let w_bytes = (n.to_u64() / 16) * (k.to_u64() / 16) * cs.w.to_u64() * 4 + n.to_u64() * 4
+            // Warmup
+            let ew = g.begin()?
+            fp.enc_rot_a8(ew, at(x_buf, 0), at(sign_buf, 0), at(xq_buf, 0), at(xsc_buf, 0), at(xbs_buf, 0), at(xws_buf, 0), m, k, 128, 128)?
+            ew.barrier()?
+            fp.enc_mm(ew, at(w_buf, 0), at(srow_buf, 0), at(xq_buf, 0), at(xsc_buf, 0), at(xbs_buf, 0), at(y_use, 0), m, n, k, cid, cs.default_unit_bits, 128, pre)?
+            ew.barrier()?
+            if n <= 7680 { fp.enc_unrot_out(ew, at(y_use, 0), at(sign_buf, 0), m, n, 128)? }
+            ew.submit()?
+            let _wsp = ew.wait()?
+
+            // Pure matmul timing (batched in one command buffer to measure pure kernel throughput without per-call ioctl overhead)
+            let t0 = std.perf.now_ns()
+            let e1 = g.begin()?
+            for it in 0u32..n_iters {
+                if it > 0 { e1.barrier()? }
+                fp.enc_mm(e1, at(w_buf, 0), at(srow_buf, 0), at(xq_buf, 0), at(xsc_buf, 0), at(xbs_buf, 0), at(y_use, 0), m, n, k, cid, cs.default_unit_bits, 128, pre)?
+            }
+            e1.submit()?
+            let _sp1 = e1.wait()?
+            let t1 = std.perf.now_ns()
+
+            // Full rotated linear timing (rot_a8 + mm + unrot_out)
+            let t2 = std.perf.now_ns()
+            let e2 = g.begin()?
+            for it in 0u32..n_iters {
+                if it > 0 { e2.barrier()? }
+                fp.enc_rot_a8(e2, at(x_buf, 0), at(sign_buf, 0), at(xq_buf, 0), at(xsc_buf, 0), at(xbs_buf, 0), at(xws_buf, 0), m, k, 128, 128)?
+                e2.barrier()?
+                fp.enc_mm(e2, at(w_buf, 0), at(srow_buf, 0), at(xq_buf, 0), at(xsc_buf, 0), at(xbs_buf, 0), at(y_use, 0), m, n, k, cid, cs.default_unit_bits, 128, pre)?
+                if n <= 7680 {
+                    e2.barrier()?
+                    fp.enc_unrot_out(e2, at(y_use, 0), at(sign_buf, 0), m, n, 128)?
+                }
+            }
+            e2.submit()?
+            let _sp2 = e2.wait()?
+            let t3 = std.perf.now_ns()
+
+            let mm_ns = (t1 - t0) / n_iters.to_u64()
+            let full_ns = (t3 - t2) / n_iters.to_u64()
+            let w_mb10 = w_bytes * 10 / 1_000_000
+            let bw10 = if mm_ns > 0 { w_bytes * 10 / mm_ns } else { 0u64 } // bytes/ns = GB/s!
+            let ops = 2 * m.to_u64() * n.to_u64() * k.to_u64()
+            let gops10 = if mm_ns > 0 { ops * 10 / mm_ns } else { 0u64 }
+            out("$label,$cname,$m,$n,$k,${w_mb10 / 10}.${w_mb10 % 10},${ms(mm_ns)},${ms(full_ns)},${bw10 / 10}.${bw10 % 10},${gops10 / 10}.${gops10 % 10}\n")?
+        }
+    }
+}

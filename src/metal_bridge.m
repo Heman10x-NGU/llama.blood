@@ -21,9 +21,20 @@ static const char bc_msl[] = {
 #embed "kernels/attn_tail.metal"
     ,
 #embed "kernels/ops.metal"
+    ,
+#embed "kernels/fitq.metal"
     , 0};
 
 static _Thread_local char bc_err[2048];
+static _Thread_local uint64_t bc_cur_fitq = 0;
+
+@interface BcFitqPipeSet : NSObject {
+@public
+    id<MTLComputePipelineState> pipes[16];
+}
+@end
+@implementation BcFitqPipeSet @end
+
 static int32_t bc_fail(const char *msg) { strlcpy(bc_err, msg ? msg : "unknown error", sizeof bc_err); return -1; }
 static int32_t bc_fail_ns(NSError *e, const char *fb) { return bc_fail(e ? e.localizedDescription.UTF8String : fb); }
 static uint64_t bc_keep(id o) { return (uint64_t)(uintptr_t)(__bridge_retained void *)o; }
@@ -136,6 +147,20 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
         NSString *s = [[NSString alloc] initWithBytes:name length:name_len encoding:NSUTF8StringEncoding];
         MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
         for (size_t i = 0; i < n_consts; i++) [v setConstantValue:&consts[i] type:MTLDataTypeUInt atIndex:i];
+        if (name_len == 11 && (memcmp(name, "fitq_mm_dec", 11) == 0 || memcmp(name, "fitq_mm_pre", 11) == 0)) {
+            BcFitqPipeSet *set = [BcFitqPipeSet new];
+            for (uint32_t cid = 0; cid < 16; cid++) {
+                MTLFunctionConstantValues *fv = [v copy];
+                [fv setConstantValue:&cid type:MTLDataTypeUInt atIndex:5];
+                id<MTLFunction> f = [BC_OBJ(id<MTLLibrary>, lib) newFunctionWithName:s constantValues:fv error:&e];
+                if (!f) return bc_fail_ns(e, "kernel not found");
+                id<MTLComputePipelineState> p = [BC_OBJ(id<MTLDevice>, dev) newComputePipelineStateWithFunction:f error:&e];
+                if (!p) return bc_fail_ns(e, "pipeline failed");
+                set->pipes[cid] = p;
+            }
+            *out_pipe = bc_keep(set);
+            return 0;
+        }
         id<MTLFunction> f = [BC_OBJ(id<MTLLibrary>, lib) newFunctionWithName:s constantValues:v error:&e];
         if (!f) return bc_fail_ns(e, "kernel not found");
         id<MTLComputePipelineState> p = [BC_OBJ(id<MTLDevice>, dev) newComputePipelineStateWithFunction:f error:&e];
@@ -145,7 +170,9 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
     }
 }
 uint64_t bc_pipeline_info(uint64_t pipe, uint32_t what) {
-    id<MTLComputePipelineState> p = BC_OBJ(id<MTLComputePipelineState>, pipe);
+    id obj = BC_OBJ(id, pipe);
+    id<MTLComputePipelineState> p = [obj isKindOfClass:[BcFitqPipeSet class]]
+        ? ((BcFitqPipeSet *)obj)->pipes[0] : (id<MTLComputePipelineState>)obj;
     return what == 0 ? p.maxTotalThreadsPerThreadgroup : what == 1 ? p.threadExecutionWidth : p.staticThreadgroupMemoryLength;
 }
 int32_t bc_residency_new(uint64_t dev, uint64_t queue, const uint64_t *bufs, size_t n, uint64_t *out_set) {
@@ -165,6 +192,7 @@ int32_t bc_residency_new(uint64_t dev, uint64_t queue, const uint64_t *bufs, siz
 }
 int32_t bc_cb_begin(uint64_t queue, uint64_t *out_cb, uint64_t *out_enc) {
     @autoreleasepool {
+        bc_cur_fitq = 0;
         id<MTLCommandBuffer> cb = [BC_OBJ(id<MTLCommandQueue>, queue) commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         if (!e) return bc_fail("no compute encoder");
@@ -173,7 +201,13 @@ int32_t bc_cb_begin(uint64_t queue, uint64_t *out_cb, uint64_t *out_enc) {
     }
 }
 int32_t bc_enc_pipeline(uint64_t enc, uint64_t pipe) {
-    [BC_OBJ(id<MTLComputeCommandEncoder>, enc) setComputePipelineState:BC_OBJ(id<MTLComputePipelineState>, pipe)];
+    id obj = BC_OBJ(id, pipe);
+    if ([obj isKindOfClass:[BcFitqPipeSet class]]) {
+        bc_cur_fitq = pipe;
+        return 0;
+    }
+    bc_cur_fitq = 0;
+    [BC_OBJ(id<MTLComputeCommandEncoder>, enc) setComputePipelineState:(id<MTLComputePipelineState>)obj];
     return 0;
 }
 int32_t bc_enc_buffer(uint64_t enc, uint32_t index, uint64_t buf, uint64_t off) {
@@ -184,6 +218,12 @@ int32_t bc_enc_buffer(uint64_t enc, uint32_t index, uint64_t buf, uint64_t off) 
 }
 int32_t bc_enc_u32s(uint64_t enc, uint32_t index, const uint32_t *src, size_t n) {
     if (n == 0 || n > 1024 || index > 30) return bc_fail("bad params binding");
+    if (bc_cur_fitq != 0 && index == 6 && n >= 4) {
+        BcFitqPipeSet *set = BC_OBJ(BcFitqPipeSet *, bc_cur_fitq);
+        uint32_t cid = src[3] < 16 ? src[3] : 0;
+        [BC_OBJ(id<MTLComputeCommandEncoder>, enc) setComputePipelineState:set->pipes[cid]];
+        bc_cur_fitq = 0;
+    }
     [BC_OBJ(id<MTLComputeCommandEncoder>, enc) setBytes:src length:n * 4 atIndex:index];
     return 0;
 }

@@ -154,3 +154,52 @@ pub fn OpsPipes.enc_argmax(p: OpsPipes, e: Enc, logits: At, tokens: At, n_rows: 
     e.params(2, [n_vocab, n_rows, 0u32])?
     e.dispatch([n_rows, 1u32, 1u32], [1024u32, 1u32, 1u32])?
 }
+
+/// Optional LFM3-only pipelines (gated shortConv1d and head-wise attention gate).
+@derive(Copy)
+pub struct Lfm3Pipes {
+    priv sc_prefill: Pipe
+    priv sc_decode: Pipe
+    priv head_gate: Pipe
+}
+
+pub fn Lfm3Pipes.open(g: Gpu, s: Shape) -> Lfm3Pipes needs { GpuSys } fails { GpuError } {
+    let c = s.consts()
+    Lfm3Pipes {
+        sc_prefill: g.pipeline("shortconv_prefill", c)?,
+        sc_decode: g.pipeline("shortconv_decode", c)?,
+        head_gate: g.pipeline("attn_head_gate", c)?,
+    }
+}
+
+/// Fused LFM3 shortconv prefill: splits bcx [n, 3*E] into (b, c, x), updates rolling conv_state [K-1, E],
+/// computes depthwise Conv1d(b*x, conv_w [E, K]), and writes out [n, E] = c * conv_out.
+pub fn Lfm3Pipes.enc_shortconv_prefill(p: Lfm3Pipes, e: Enc, bcx: At, conv_w: At, state: At, out: At, n: u32, n_embd: u32, l_cache: u32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.sc_prefill)?
+    e.buf(0, bcx.buf, bcx.off)?
+    e.buf(1, conv_w.buf, conv_w.off)?
+    e.buf(2, state.buf, state.off)?
+    e.buf(3, out.buf, out.off)?
+    e.params(4, [n, n_embd, l_cache])?
+    e.dispatch([(n_embd + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// Fused LFM3 shortconv decode: 1 step per row for `n_rows`, updating state [n_rows, K-1, E] in place.
+pub fn Lfm3Pipes.enc_shortconv_decode(p: Lfm3Pipes, e: Enc, bcx: At, conv_w: At, state: At, out: At, n_rows: u32, n_embd: u32, l_cache: u32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.sc_decode)?
+    e.buf(0, bcx.buf, bcx.off)?
+    e.buf(1, conv_w.buf, conv_w.off)?
+    e.buf(2, state.buf, state.off)?
+    e.buf(3, out.buf, out.off)?
+    e.params(4, [n_rows, n_embd, l_cache])?
+    e.dispatch([(n_embd + 255) / 256, n_rows, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// Head-wise sigmoid gate: att[row, h, d] *= sigmoid(gate[row, h]).
+pub fn Lfm3Pipes.enc_attn_head_gate(p: Lfm3Pipes, e: Enc, att: At, gate: At, n: u32, heads: u32, head_dim: u32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.head_gate)?
+    e.buf(0, att.buf, att.off)?
+    e.buf(1, gate.buf, gate.off)?
+    e.params(2, [n, heads, head_dim])?
+    e.dispatch([(heads * head_dim + 255) / 256, n, 1u32], [256u32, 1u32, 1u32])?
+}

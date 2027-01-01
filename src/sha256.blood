@@ -1,0 +1,167 @@
+/// Pure-Blood FIPS 180-4 SHA-256 implementation (zero external/network dependencies).
+namespace bcpp
+
+priv const SHA256_K: [u32; 64] = [
+    0x428a2f98u32, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]
+
+priv fn add32(a: u32, b: u32) -> u32 { ((a.to_u64() + b.to_u64()) & 0xFFFF_FFFFu64).to_u32() }
+
+priv fn rotr32(x: u32, n: u32) -> u32 { (x >> n) | (x << (32u32 - n)) }
+
+pub struct Sha256 {
+    priv h: [u32; 8]
+    priv buf: [u8; 64]
+    priv buf_len: u64
+    priv total_bytes: u64
+}
+
+pub fn Sha256.new() -> Sha256 {
+    Sha256 {
+        h: [
+            0x6a09e667u32, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        ],
+        buf: [0u8; 64],
+        buf_len: 0,
+        total_bytes: 0,
+    }
+}
+
+priv fn Sha256.compress(mut s: Sha256, blk: [u8], off: u64) {
+    let w: [u32; 64] = [0u32; 64]
+    for i in 0u64..16 {
+        let p = off + i * 4
+        w[i] = (blk[p].to_u32() << 24) | (blk[p + 1].to_u32() << 16) | (blk[p + 2].to_u32() << 8) | blk[p + 3].to_u32()
+    }
+    for i in 16u64..64 {
+        let s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3)
+        let s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10)
+        w[i] = add32(add32(w[i - 16], s0), add32(w[i - 7], s1))
+    }
+    let a = s.h[0]
+    let b = s.h[1]
+    let c = s.h[2]
+    let d = s.h[3]
+    let e = s.h[4]
+    let f = s.h[5]
+    let g = s.h[6]
+    let hh = s.h[7]
+    for i in 0u64..64 {
+        let S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+        let ch = (e & f) ^ ((e ^ 0xFFFF_FFFFu32) & g)
+        let temp1 = add32(add32(add32(hh, S1), ch), add32(SHA256_K[i], w[i]))
+        let S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = add32(S0, maj)
+        hh = g
+        g = f
+        f = e
+        e = add32(d, temp1)
+        d = c
+        c = b
+        b = a
+        a = add32(temp1, temp2)
+    }
+    s.h[0] = add32(s.h[0], a)
+    s.h[1] = add32(s.h[1], b)
+    s.h[2] = add32(s.h[2], c)
+    s.h[3] = add32(s.h[3], d)
+    s.h[4] = add32(s.h[4], e)
+    s.h[5] = add32(s.h[5], f)
+    s.h[6] = add32(s.h[6], g)
+    s.h[7] = add32(s.h[7], hh)
+}
+
+pub fn Sha256.update(mut s: Sha256, data: [u8]) {
+    let n = data.len()
+    s.total_bytes += n
+    let i: u64 = 0
+    if s.buf_len > 0 {
+        while s.buf_len < 64 && i < n {
+            s.buf[s.buf_len] = data[i]
+            s.buf_len += 1
+            i += 1
+        }
+        if s.buf_len == 64 {
+            let blk = s.buf
+            s.compress(blk, 0)
+            s.buf_len = 0
+        }
+    }
+    while i + 64 <= n {
+        s.compress(data, i)
+        i += 64
+    }
+    while i < n {
+        s.buf[s.buf_len] = data[i]
+        s.buf_len += 1
+        i += 1
+    }
+}
+
+pub fn Sha256.finish(mut s: Sha256) -> [u8; 32] {
+    let total_bits = s.total_bytes * 8
+    s.buf[s.buf_len] = 0x80u8
+    s.buf_len += 1
+    if s.buf_len > 56 {
+        while s.buf_len < 64 {
+            s.buf[s.buf_len] = 0u8
+            s.buf_len += 1
+        }
+        let blk = s.buf
+        s.compress(blk, 0)
+        s.buf_len = 0
+    }
+    while s.buf_len < 56 {
+        s.buf[s.buf_len] = 0u8
+        s.buf_len += 1
+    }
+    for k in 0u64..8 {
+        s.buf[56 + k] = ((total_bits >> (56 - 8 * k)) & 0xFFu64).to_u8()
+    }
+    let blk = s.buf
+    s.compress(blk, 0)
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..8 {
+        out[i * 4 + 0] = ((s.h[i] >> 24) & 0xFFu32).to_u8()
+        out[i * 4 + 1] = ((s.h[i] >> 16) & 0xFFu32).to_u8()
+        out[i * 4 + 2] = ((s.h[i] >> 8) & 0xFFu32).to_u8()
+        out[i * 4 + 3] = (s.h[i] & 0xFFu32).to_u8()
+    }
+    out
+}
+
+priv fn hex_nibble(v: u8) -> u8 { if v < 10u8 { 48u8 + v } else { 87u8 + v } }
+
+pub fn hex_of_bytes(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for x in b {
+        out.push_bytes([hex_nibble(x >> 4), hex_nibble(x & 15u8)])
+    }
+    out.into_str_lossy()
+}
+
+pub fn hex_u32_be(v: u32) -> str {
+    let b: [u8; 4] = [
+        ((v >> 24) & 0xFFu32).to_u8(),
+        ((v >> 16) & 0xFFu32).to_u8(),
+        ((v >> 8) & 0xFFu32).to_u8(),
+        (v & 0xFFu32).to_u8(),
+    ]
+    hex_of_bytes(b)
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let s = Sha256.new()
+    s.update(data)
+    let d = s.finish()
+    hex_of_bytes(d)
+}

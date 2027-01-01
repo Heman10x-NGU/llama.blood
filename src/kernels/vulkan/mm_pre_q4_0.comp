@@ -1,0 +1,110 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+// Shared-memory tiled Q4_0 GEMM for prefill: Y[M, N] = X[M, K] * W[N, K]^T.
+// Workgroup tile: BM = 64 rows, BN = 64 cols, BK = 32 (vec4 packed shared tiles).
+// 256 threads (16x16), each thread computes a 4x4 sub-tile (2x higher arithmetic intensity).
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer WBuf { uint16_t w16[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { vec4 x4[]; };
+layout(set = 0, binding = 2) writeonly buffer YBuf { float y_data[]; };
+
+layout(push_constant) uniform PC {
+    uint n_in;
+    uint n_out;
+    uint n_rows;
+    uint row_bytes;
+    uint w_sub_off; // byte offset (always even)
+} pc;
+
+// 64 x 8 vec4 = 8192 bytes each (16.4 KB total shared memory, fits easily in 48 KB).
+shared vec4 xs[64][9];
+shared vec4 ws[64][9];
+
+void main() {
+    uint lx = gl_LocalInvocationID.x; // 0..15 (along N)
+    uint ly = gl_LocalInvocationID.y; // 0..15 (along M)
+    uint tid = ly * 16u + lx;         // 0..255
+
+    uint n0 = gl_WorkGroupID.x * 64u;
+    uint m0 = gl_WorkGroupID.y * 64u;
+    uint w_base_u16 = pc.w_sub_off >> 1u;
+    uint stride_u16 = pc.row_bytes >> 1u;
+    uint n_in4 = pc.n_in >> 2u;
+
+    float acc[4][4];
+    for (uint i = 0u; i < 4u; i++)
+        for (uint j = 0u; j < 4u; j++)
+            acc[i][j] = 0.0;
+
+    // X tile: 64 rows * 8 vec4s = 512 vec4s -> 2 vec4s per thread
+    uint xr = tid >> 2u;          // 0..63
+    uint xc = (tid & 3u) << 1u;   // 0, 2, 4, 6
+
+    // W tile: 64 cols * 4 quarters of 2 vec4s (low + high) = 256 threads
+    uint wn = tid >> 2u;          // 0..63
+    uint wq = tid & 3u;           // 0..3
+    uint wcol = n0 + wn;
+    bool w_ok = wcol < pc.n_out;
+    uint wrow_u16 = w_base_u16 + (w_ok ? wcol : 0u) * stride_u16;
+
+    uint nb = pc.n_in >> 5u;
+    for (uint b = 0u; b < nb; b++) {
+        uint k4 = b << 3u;
+        if (m0 + xr < pc.n_rows) {
+            uint xidx = (m0 + xr) * n_in4 + k4 + xc;
+            xs[xr][xc]      = x4[xidx];
+            xs[xr][xc + 1u] = x4[xidx + 1u];
+        } else {
+            xs[xr][xc]      = vec4(0.0);
+            xs[xr][xc + 1u] = vec4(0.0);
+        }
+
+        if (w_ok) {
+            uint bp = wrow_u16 + b * 9u;
+            float d = unpackHalf2x16(uint(w16[bp])).x;
+            uint p0 = uint(w16[bp + 1u + wq * 2u]);
+            uint p1 = uint(w16[bp + 2u + wq * 2u]);
+            uint b0 = p0 & 0xFFu, b1 = p0 >> 8u;
+            uint b2 = p1 & 0xFFu, b3 = p1 >> 8u;
+            ws[wn][wq]      = (vec4(float(b0 & 0xFu), float(b1 & 0xFu), float(b2 & 0xFu), float(b3 & 0xFu)) - 8.0) * d;
+            ws[wn][wq + 4u] = (vec4(float(b0 >> 4u),  float(b1 >> 4u),  float(b2 >> 4u),  float(b3 >> 4u))  - 8.0) * d;
+        } else {
+            ws[wn][wq]      = vec4(0.0);
+            ws[wn][wq + 4u] = vec4(0.0);
+        }
+
+        barrier();
+
+        for (uint k = 0u; k < 8u; k++) {
+            vec4 xv0 = xs[ly][k];
+            vec4 xv1 = xs[ly + 16u][k];
+            vec4 xv2 = xs[ly + 32u][k];
+            vec4 xv3 = xs[ly + 48u][k];
+            vec4 wv0 = ws[lx][k];
+            vec4 wv1 = ws[lx + 16u][k];
+            vec4 wv2 = ws[lx + 32u][k];
+            vec4 wv3 = ws[lx + 48u][k];
+            acc[0][0] += dot(xv0, wv0); acc[0][1] += dot(xv0, wv1); acc[0][2] += dot(xv0, wv2); acc[0][3] += dot(xv0, wv3);
+            acc[1][0] += dot(xv1, wv0); acc[1][1] += dot(xv1, wv1); acc[1][2] += dot(xv1, wv2); acc[1][3] += dot(xv1, wv3);
+            acc[2][0] += dot(xv2, wv0); acc[2][1] += dot(xv2, wv1); acc[2][2] += dot(xv2, wv2); acc[2][3] += dot(xv2, wv3);
+            acc[3][0] += dot(xv3, wv0); acc[3][1] += dot(xv3, wv1); acc[3][2] += dot(xv3, wv2); acc[3][3] += dot(xv3, wv3);
+        }
+
+        barrier();
+    }
+
+    for (uint i = 0u; i < 4u; i++) {
+        uint gr = m0 + ly + i * 16u;
+        if (gr < pc.n_rows) {
+            for (uint j = 0u; j < 4u; j++) {
+                uint gc = n0 + lx + j * 16u;
+                if (gc < pc.n_out) {
+                    y_data[gr * pc.n_out + gc] = acc[i][j];
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,731 @@
+/// FITQ 2.0 sharded safetensors + fitq_manifest.json zero-copy loader and normative validator.
+namespace bcpp
+
+pub const FITQ_CODE_PLAIN8: u32 = 15
+pub const FITQ_CODE_EXACT: u32 = 16
+pub const FITQ_CODE_INT8ROW: u32 = 17
+pub const FITQ_CODE_SIGNS: u32 = 18
+
+@derive(Copy)
+pub struct FitqCodeSpec {
+    pub id: u32
+    pub v: u32
+    pub l: u32
+    pub ks_c: u32
+    pub f_bits: u32
+    pub sc: u32
+    pub delta: u32
+    pub w: u32
+    pub w_c: u32
+    pub centre: f32
+    pub default_unit_bits: u32
+}
+
+pub fn fitq_code_id(name: str) -> Option<u32> {
+    match name {
+        "fq0p5"  => .Some(0u32)
+        "fq0p75" => .Some(1u32)
+        "fq1"    => .Some(2u32)
+        "fq1p25" => .Some(3u32)
+        "fq1p5"  => .Some(4u32)
+        "fq1p75" => .Some(5u32)
+        "fq2"    => .Some(6u32)
+        "fq2p5"  => .Some(7u32)
+        "fq3"    => .Some(8u32)
+        "fq3p5"  => .Some(9u32)
+        "fq4"    => .Some(10u32)
+        "fq4p5"  => .Some(11u32)
+        "fq5"    => .Some(12u32)
+        "fq5p5"  => .Some(13u32)
+        "fq6"    => .Some(14u32)
+        _ => .None
+    }
+}
+
+pub fn fitq_is_legacy_v1_code(name: str) -> bool {
+    name == "t2" || name == "t2p5" || name == "t3" || name == "t3p5" || name == "t4" || name == "t5" || name == "t6"
+}
+
+pub fn fitq_code_spec(id: u32) -> FitqCodeSpec {
+    match id {
+        0  => FitqCodeSpec { id: 0,  v: 16, l: 32, ks_c:  8, f_bits: 0, sc: 1, delta: 0, w:  4, w_c:  4, centre:   1.5f32, default_unit_bits: 0x3F40BFF2u32 }
+        1  => FitqCodeSpec { id: 1,  v: 16, l: 32, ks_c: 12, f_bits: 0, sc: 1, delta: 0, w:  6, w_c:  6, centre:   1.0f32, default_unit_bits: 0x3FA43882u32 }
+        2  => FitqCodeSpec { id: 2,  v:  8, l: 32, ks_c:  8, f_bits: 0, sc: 1, delta: 0, w:  8, w_c:  8, centre:   7.5f32, default_unit_bits: 0x3E56958Au32 }
+        3  => FitqCodeSpec { id: 3,  v:  8, l: 32, ks_c: 10, f_bits: 0, sc: 1, delta: 0, w: 10, w_c: 10, centre:  15.0f32, default_unit_bits: 0x3E18AD25u32 }
+        4  => FitqCodeSpec { id: 4,  v:  8, l: 32, ks_c: 12, f_bits: 0, sc: 1, delta: 0, w: 12, w_c: 12, centre:  15.0f32, default_unit_bits: 0x3E19EED5u32 }
+        5  => FitqCodeSpec { id: 5,  v:  4, l: 32, ks_c:  7, f_bits: 0, sc: 1, delta: 0, w: 14, w_c: 14, centre:  15.0f32, default_unit_bits: 0x3E24ED9Bu32 }
+        6  => FitqCodeSpec { id: 6,  v:  4, l: 32, ks_c:  8, f_bits: 0, sc: 1, delta: 0, w: 16, w_c: 16, centre:  22.5f32, default_unit_bits: 0x3E004030u32 }
+        7  => FitqCodeSpec { id: 7,  v:  4, l: 32, ks_c: 10, f_bits: 0, sc: 1, delta: 0, w: 20, w_c: 20, centre:  22.5f32, default_unit_bits: 0x3E05617Au32 }
+        8  => FitqCodeSpec { id: 8,  v:  4, l: 32, ks_c:  8, f_bits: 1, sc: 1, delta: 8, w: 24, w_c: 16, centre:  19.0f32, default_unit_bits: 0x3E18A01Cu32 }
+        9  => FitqCodeSpec { id: 9,  v:  4, l: 24, ks_c:  6, f_bits: 2, sc: 1, delta: 4, w: 28, w_c: 12, centre:  21.0f32, default_unit_bits: 0x3E14F4B8u32 }
+        10 => FitqCodeSpec { id: 10, v:  4, l: 32, ks_c:  8, f_bits: 2, sc: 1, delta: 4, w: 32, w_c: 16, centre:  28.5f32, default_unit_bits: 0x3DF62ACFu32 }
+        11 => FitqCodeSpec { id: 11, v:  4, l: 32, ks_c: 10, f_bits: 2, sc: 1, delta: 4, w: 36, w_c: 20, centre:  28.5f32, default_unit_bits: 0x3DFCE181u32 }
+        12 => FitqCodeSpec { id: 12, v:  4, l: 32, ks_c:  8, f_bits: 3, sc: 4, delta: 7, w: 40, w_c: 16, centre: 114.5f32, default_unit_bits: 0x3D073D59u32 }
+        13 => FitqCodeSpec { id: 13, v:  4, l: 24, ks_c:  6, f_bits: 4, sc: 3, delta: 4, w: 44, w_c: 12, centre:  97.5f32, default_unit_bits: 0x3D1DDC2Bu32 }
+        _  => FitqCodeSpec { id: 14, v:  4, l: 32, ks_c:  8, f_bits: 4, sc: 3, delta: 4, w: 48, w_c: 16, centre: 120.0f32, default_unit_bits: 0x3D116618u32 }
+    }
+}
+
+pub fn fitq_code_name(id: u32) -> str {
+    match id {
+        0 => "fq0p5", 1 => "fq0p75", 2 => "fq1", 3 => "fq1p25", 4 => "fq1p5",
+        5 => "fq1p75", 6 => "fq2", 7 => "fq2p5", 8 => "fq3", 9 => "fq3p5",
+        10 => "fq4", 11 => "fq4p5", 12 => "fq5", 13 => "fq5p5", 14 => "fq6",
+        15 => "plain8", _ => "unknown",
+    }
+}
+
+pub fn fitq_ring_words(nvals: u32, cs: FitqCodeSpec) -> u32 {
+    let ns = nvals / cs.v
+    let wc = (ns * cs.ks_c + 31) / 32
+    let wf: u32 = match cs.f_bits {
+        0 => 0u32
+        1 => (ns + 7) / 8
+        2 => ns / 4
+        3 => (3 * ns + 7) / 8
+        _ => ns / 2
+    }
+    wc + wf
+}
+
+pub fn fitq_row_words(d: u32, cs: FitqCodeSpec) -> u32 {
+    let nfull = d / 256
+    let rem = d % 256
+    if rem == 0 { nfull * cs.w } else { nfull * cs.w + fitq_ring_words(rem, cs) }
+}
+
+priv fn is_pow2_u32(x: u32) -> bool { x >= 1 && (x & (x - 1)) == 0 }
+
+priv fn largest_pow2_divisor(x: u32) -> u32 {
+    if x == 0 { return 1 }
+    let p: u32 = 1
+    while (x & p) == 0 { p = p << 1 }
+    p
+}
+
+pub fn fitq_eff_a8_block(a8_block_size: u32, k: u32) -> u32 {
+    if a8_block_size == 0 { return k }
+    let d = largest_pow2_divisor(k)
+    if a8_block_size < d { a8_block_size } else { d }
+}
+
+priv fn fitq_dtype_bytes(t: str) -> u64 {
+    match t {
+        "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" => 1
+        "U16" | "I16" | "F16" | "BF16" => 2
+        "U32" | "I32" | "F32" => 4
+        "U64" | "I64" | "F64" => 8
+        _ => 0
+    }
+}
+
+priv struct FitqStPart { dtype: str, shape: Vec<u64>, off: u64, len: u64 }
+
+priv fn parse_fitq_st_header(text: [u8], data_len: u64) -> Map<str, FitqStPart> fails { GpuError } {
+    let out = Map.new<str, FitqStPart>()
+    try {
+        let c = std.json.Cursor.new(text)
+        while c.next_field()? is .Some(f) {
+            let name = std.text.from_utf8_slice(f.key_raw)?
+            if name == "__metadata__" { continue }
+            let shape: Vec<u64> = []
+            let n: u64 = 1
+            let dims = f.value.field("shape")?
+            while dims.next_elem()? is .Some(x) {
+                let d = x.as_u64()?
+                n *= d
+                shape.push(d)
+            }
+            let ends: Vec<u64> = []
+            let offs = f.value.field("data_offsets")?
+            while offs.next_elem()? is .Some(x) { ends.push(x.as_u64()?) }
+            let dtype = f.value.field("dtype")?.as_str()?
+            let esz = fitq_dtype_bytes(dtype)
+            if esz == 0 { fail GpuError { message: "safetensors tensor $name has unknown dtype $dtype" } }
+            if ends.len() != 2 || ends[0] > ends[1] || ends[1] > data_len || ends[1] - ends[0] != n * esz {
+                fail GpuError { message: "safetensors tensor $name has bad offsets" }
+            }
+            let len = ends[1] - ends[0]
+            let is_pad = name == "__fitq_shard_pad" || name.starts_with("__fitq_pad_")
+            let need_align = !is_pad && (len >= 256 || name.ends_with(".streams") || name.ends_with(".q") || name.ends_with(".s_row") || name.ends_with(".scales"))
+            if need_align && (ends[0] % 256) != 0 {
+                fail GpuError { message: "FITQ 2.0 alignment violation: $name at data offset ${ends[0]} (not 256-byte aligned)" }
+            }
+            out.insert(name, FitqStPart { dtype, shape, off: ends[0], len })
+        }
+    } catch {
+        std.json.Bad { .. } => fail GpuError { message: "invalid safetensors JSON header" },
+        std.Malformed { .. } => fail GpuError { message: "non-UTF-8 safetensors header" },
+        GpuError { message } => fail GpuError { message },
+    }
+    out
+}
+
+pub struct FitqTensor {
+    pub name: str
+    pub kind: str
+    pub layer: i64
+    pub role: str
+    pub shape: Vec<u32>
+    pub shard: u32
+    pub code_id: u32
+    pub effort: str
+    pub unit: f32
+    pub unit_bits: u32
+    pub rot_in: u32
+    pub rot_out: u32
+    pub sign_in_name: str
+    pub sign_in_shard: u32
+    pub sign_in_off: u64
+    pub dtype: str
+    pub block: u32
+    pub n_signs: u32
+    pub expected_sha256: str
+    /// Sorted (part_name, abs_off, len) for tensor_sha256 verification.
+    pub part_spans: Vec<(str, u64, u64)>
+    /// Primary payload: streams / u8 / data / bits.
+    pub data_off: u64
+    pub data_len: u64
+    /// Row scale: s_row (FP32) or scale (FP16).
+    pub scale_off: u64
+    pub scale_len: u64
+    /// Output sign bits (U32, iff rot_out > 1).
+    pub out_signs_off: u64
+    pub out_signs_len: u64
+}
+
+pub struct FitqShard {
+    pub file: str
+    pub bytes: u64
+    pub data_offset: u64
+    pub sha256: str
+    pub buf: Buf
+}
+
+pub struct FitqCheckpoint {
+    pub dir: str
+    pub snapshot: str
+    pub a8_block_size: u32
+    pub weights_sha256: str
+    pub signature: str
+    pub names_embedding: str
+    pub names_experts: str
+    pub names_head: str
+    pub names_layers: str
+    pub shards: Vec<FitqShard>
+    pub tensors: Vec<FitqTensor>
+    pub index: Map<str, u64>
+}
+
+/// True when `path` is a FITQ 2.0 checkpoint directory (contains `fitq_manifest.json`) or a `fitq_manifest.json` file.
+pub fn is_fitq_path(path: str) -> bool needs { std.sys.Fs } {
+    if path.ends_with("fitq_manifest.json") {
+        return try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    }
+    try { std.sys.Fs.exists("$path/fitq_manifest.json")? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Escapes a string as canonical ASCII JSON (FORMAT.md §1.2).
+priv fn canon_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([34u8]) // '"'
+    for b in std.bytes.of_str(s) {
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 8u8 { out.push_str("\\b") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 12u8 { out.push_str("\\f") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b >= 32u8 && b <= 126u8 { out.push_bytes([b]) }
+        else {
+            out.push_str("\\u00")
+            out.push_bytes([
+                if (b >> 4) < 10u8 { 48u8 + (b >> 4) } else { 87u8 + (b >> 4) },
+                if (b & 15u8) < 10u8 { 48u8 + (b & 15u8) } else { 87u8 + (b & 15u8) },
+            ])
+        }
+    }
+    out.push_bytes([34u8])
+    out.into_str_lossy()
+}
+
+priv fn canon_shape(shape: [u32]) -> str {
+    let s: str = "["
+    for i in 0u64..shape.len() {
+        if i > 0 { s.push(",") }
+        s.push("${shape[i]}")
+    }
+    s.push("]")
+    s
+}
+
+/// Normative float-free v2 weights_sha256 preimage for one logical tensor record (FORMAT.md §1.2).
+priv fn canon_logical_tensor(t: FitqTensor) -> str {
+    let s: str = "{"
+    if t.kind == "packed" {
+        s.push("\"code\":${canon_str(fitq_code_name(t.code_id))}")
+        s.push(",\"effort\":${canon_str(t.effort)}")
+        s.push(",\"kind\":\"packed\"")
+        s.push(",\"layer\":${t.layer}")
+        s.push(",\"role\":${canon_str(t.role)}")
+        s.push(",\"rot_in\":${t.rot_in}")
+        s.push(",\"rot_out\":${t.rot_out}")
+        s.push(",\"shape\":${canon_shape(t.shape)}")
+        if t.sign_in_name == "" { s.push(",\"sign_in\":null") } else { s.push(",\"sign_in\":${canon_str(t.sign_in_name)}") }
+        s.push(",\"tile_order\":\"input_major\"")
+        s.push(",\"unit\":${canon_str(hex_u32_be(t.unit_bits))}")
+    } else if t.kind == "plain8" {
+        s.push("\"kind\":\"plain8\"")
+        s.push(",\"layer\":${t.layer}")
+        s.push(",\"role\":${canon_str(t.role)}")
+        s.push(",\"rot_in\":${t.rot_in}")
+        s.push(",\"rot_out\":${t.rot_out}")
+        s.push(",\"shape\":${canon_shape(t.shape)}")
+        if t.sign_in_name == "" { s.push(",\"sign_in\":null") } else { s.push(",\"sign_in\":${canon_str(t.sign_in_name)}") }
+    } else if t.kind == "int8row" {
+        s.push("\"kind\":\"int8row\"")
+        s.push(",\"layer\":${t.layer}")
+        s.push(",\"role\":${canon_str(t.role)}")
+        s.push(",\"shape\":${canon_shape(t.shape)}")
+    } else if t.kind == "packedrow" {
+        s.push("\"code\":${canon_str(fitq_code_name(t.code_id))}")
+        s.push(",\"effort\":${canon_str(t.effort)}")
+        s.push(",\"kind\":\"packedrow\"")
+        s.push(",\"layer\":${t.layer}")
+        s.push(",\"role\":${canon_str(t.role)}")
+        s.push(",\"shape\":${canon_shape(t.shape)}")
+        s.push(",\"unit\":${canon_str(hex_u32_be(t.unit_bits))}")
+    } else if t.kind == "exact" {
+        s.push("\"dtype\":${canon_str(t.dtype)}")
+        s.push(",\"kind\":\"exact\"")
+        s.push(",\"layer\":${t.layer}")
+        s.push(",\"role\":${canon_str(t.role)}")
+        s.push(",\"shape\":${canon_shape(t.shape)}")
+    } else {
+        // signs
+        s.push("\"block\":${t.block}")
+        s.push(",\"kind\":\"signs\"")
+        s.push(",\"layer\":${t.layer}")
+        s.push(",\"n\":${t.n_signs}")
+        s.push(",\"role\":${canon_str(t.role)}")
+        s.push(",\"shape\":${canon_shape(t.shape)}")
+    }
+    s.push("}")
+    s
+}
+
+/// Computes the normative float-free v2 weights_sha256 digest across all sorted tensors.
+pub fn compute_v2_weights_sha256(tensors: [FitqTensor]) -> str {
+    let order: Vec<u64> = [i for i in 0u64..tensors.len()]
+    order.sort_by({ a, b => tensors[a].name.cmp(tensors[b].name) })
+    let s = std.bytes.Bytes.new()
+    s.push_str("{\"tensor_sha256\":{")
+    for k in 0u64..order.len() {
+        let t = tensors[order[k]]
+        if k > 0 { s.push_str(",") }
+        s.push_str(canon_str(t.name))
+        s.push_str(":")
+        s.push_str(canon_str(t.expected_sha256))
+    }
+    s.push_str("},\"tensors\":{")
+    for k in 0u64..order.len() {
+        let t = tensors[order[k]]
+        if k > 0 { s.push_str(",") }
+        s.push_str(canon_str(t.name))
+        s.push_str(":")
+        s.push_str(canon_logical_tensor(t))
+    }
+    s.push_str("}}")
+    sha256_hex(s.view_of())
+}
+
+/// Verifies meta.signature: SHA-256 of raw manifest bytes with the 64 signature hex chars replaced by '0'.
+priv fn verify_manifest_signature(raw: [u8], want_sig: str) -> () fails { GpuError } {
+    if want_sig.len() != 64 { fail GpuError { message: "FITQ 2.0 meta.signature must be 64 hex chars" } }
+    let pat = std.bytes.of_str("\"signature\":\"$want_sig\"")
+    let n = raw.len()
+    let m = pat.len()
+    let found: u64 = n
+    for i in 0u64..(if n >= m { n - m + 1 } else { 0u64 }) {
+        let eq = for j in 0u64..m {
+            if raw[i + j] != pat[j] { break false }
+        } else { true }
+        if eq { found = i; break }
+    }
+    if found == n { fail GpuError { message: "cannot locate meta.signature in fitq_manifest.json" } }
+    let masked: Vec<u8> = Vec.filled(n, 0u8)
+    for i in 0u64..n { masked[i] = raw[i] }
+    let hex_start = found + 13
+    for j in 0u64..64 { masked[hex_start + j] = 48u8 } // '0'
+    let got = sha256_hex(masked)
+    if got != want_sig {
+        fail GpuError { message: "FITQ 2.0 meta.signature mismatch: got $got, want $want_sig" }
+    }
+}
+
+priv fn parse_i64_raw(raw: [u8]) -> i64 fails { GpuError } {
+    let s = try { std.text.from_utf8_slice(raw)?.trim() } catch { std.Malformed { .. } => fail GpuError { message: "non-UTF-8 int" } }
+    std.num.parse_i64(s) catch { _ => fail GpuError { message: "bad integer $s" } }
+}
+
+priv fn parse_f32_raw(raw: [u8]) -> f32 fails { GpuError } {
+    let s = try { std.text.from_utf8_slice(raw)?.trim() } catch { std.Malformed { .. } => fail GpuError { message: "non-UTF-8 float" } }
+    let x = std.num.parse_f64(s) catch { _ => fail GpuError { message: "bad float $s" } }
+    let xf = x.to_f32()
+    if !std.f32.is_finite(xf) || xf <= 0.0f32 { fail GpuError { message: "non-finite or non-positive unit $s" } }
+    xf
+}
+
+/// Opens and validates a FITQ 2.0 checkpoint directory (or path to fitq_manifest.json), zero-copy mapping all shards.
+pub fn FitqCheckpoint.open(g: Gpu, path: str) -> FitqCheckpoint needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    if path.ends_with(".fitq") {
+        fail GpuError { message: "legacy FITQ 1.0 .fitq binary containers are refused; expected FITQ 2.0 folder" }
+    }
+    let dir = if path.ends_with("fitq_manifest.json") {
+        let idx: u64 = 0
+        let bs = std.bytes.of_str(path)
+        for i in 0u64..bs.len() { if bs[i] == 47u8 { idx = i } }
+        if idx > 0 {
+            try { std.text.from_utf8_slice(bs[0..idx])? } catch { std.Malformed { .. } => fail GpuError { message: "non-UTF-8 FITQ path" } }
+        } else { "." }
+    } else {
+        path.clone()
+    }
+    let man_path = "$dir/fitq_manifest.json"
+    let raw = try { std.sys.Fs.read(man_path)? } catch { std.sys.IoError { .. } => fail GpuError { message: "cannot read $man_path" } }
+
+    let snapshot: str = ""
+    let a8_block_size: u32 = 128
+    let weights_sha256: str = ""
+    let signature: str = ""
+    let names_emb: str = ""
+    let names_exp: str = ""
+    let names_head: str = ""
+    let names_layers: str = ""
+    let shard_files: Vec<str> = []
+    let shard_bytes: Vec<u64> = []
+    let shard_doffs: Vec<u64> = []
+    let shard_shas: Vec<str> = []
+    let tensor_shas = Map.new<str, str>()
+    let raw_tensors: Vec<(str, str, i64, str, Vec<u32>, u32, u32, str, f32, u32, u32, str, str, u32, u32, Vec<(str, str)>)> = []
+
+    try {
+        let root = std.json.Cursor.new(raw)
+        let format = root.field("format")?.as_str()?
+        if format != "FITQ" { fail GpuError { message: "FITQ manifest format=$format, want FITQ" } }
+        let ver = root.field("version")?.as_u64()?
+        if ver != 2 { fail GpuError { message: "FITQ manifest version=$ver, want 2" } }
+        let to = root.field("tile_order")?.as_str()?
+        if to != "input_major" { fail GpuError { message: "FITQ manifest tile_order=$to, want input_major" } }
+
+        let meta = root.field("meta")?
+        let has_partial = false
+        let has_names = false
+        while meta.next_field()? is .Some(mf) {
+            let mk = std.text.from_utf8_slice(mf.key_raw)?
+            if mk == "sizes" || mk == "stats" {
+                fail GpuError { message: "forbidden meta.$mk key in FITQ 2.0 manifest" }
+            } else if mk == "snapshot" {
+                snapshot = mf.value.as_str()?
+                if snapshot != "2.0" && snapshot != "2.0-dev" {
+                    fail GpuError { message: "unsupported FITQ meta.snapshot=$snapshot" }
+                }
+            } else if mk == "partial" {
+                has_partial = true
+                let pr = std.text.from_utf8_slice(mf.value.raw()?)?.trim()
+                if pr != "null" { fail GpuError { message: "refusing partial FITQ 2.0 checkpoint (meta.partial != null)" } }
+            } else if mk == "trim" {
+                let tr = std.text.from_utf8_slice(mf.value.raw()?)?.trim()
+                if tr != "null" { fail GpuError { message: "refusing trimmed FITQ 2.0 checkpoint (meta.trim != null)" } }
+            } else if mk == "required_features" {
+                let rf = mf.value
+                while rf.next_elem()? is .Some(x) {
+                    let feat = x.as_str()?
+                    fail GpuError { message: "unsupported FITQ 2.0 required_feature: $feat" }
+                }
+            } else if mk == "a8_block_size" {
+                let ar = std.text.from_utf8_slice(mf.value.raw()?)?.trim()
+                if ar == "null" {
+                    a8_block_size = 0
+                } else {
+                    let v = mf.value.as_u64()?
+                    if v < 16 || v > 1_048_576 || !is_pow2_u32(v.to_u32()) {
+                        fail GpuError { message: "invalid meta.a8_block_size=$v" }
+                    }
+                    a8_block_size = v.to_u32()
+                }
+            } else if mk == "weights_sha256" {
+                weights_sha256 = mf.value.as_str()?
+            } else if mk == "signature" {
+                signature = mf.value.as_str()?
+            } else if mk == "names" {
+                has_names = true
+                names_emb = mf.value.field("embedding")?.as_str()?
+                names_exp = mf.value.field("experts")?.as_str()?
+                names_head = mf.value.field("head")?.as_str()?
+                names_layers = mf.value.field("layers")?.as_str()?
+                if names_emb == "" || names_exp == "" || names_head == "" || names_layers == "" {
+                    fail GpuError { message: "meta.names requires 4 non-empty strings" }
+                }
+            } else if mk == "shards" {
+                let sh = mf.value
+                while sh.next_elem()? is .Some(s) {
+                    let sf = s.field("file")?.as_str()?
+                    let sb = s.field("bytes")?.as_u64()?
+                    let sd = s.field("data_offset")?.as_u64()?
+                    let ss = s.field("sha256")?.as_str()?
+                    if sb == 0 || (sb % 16384) != 0 { fail GpuError { message: "shard $sf size $sb not 16 KiB aligned" } }
+                    if sd == 0 || (sd % 256) != 0 || sd >= sb { fail GpuError { message: "shard $sf data_offset $sd not 256B aligned" } }
+                    shard_files.push(sf)
+                    shard_bytes.push(sb)
+                    shard_doffs.push(sd)
+                    shard_shas.push(ss)
+                }
+            } else if mk == "tensor_sha256" {
+                let ts = mf.value
+                while ts.next_field()? is .Some(tf) {
+                    let tn = std.text.from_utf8_slice(tf.key_raw)?
+                    tensor_shas.insert(tn, tf.value.as_str()?)
+                }
+            }
+        }
+        if !has_names { fail GpuError { message: "missing required meta.names in FITQ 2.0 manifest" } }
+        if !has_partial { fail GpuError { message: "missing required meta.partial in FITQ 2.0 manifest" } }
+        if shard_files.len() == 0 { fail GpuError { message: "missing meta.shards in FITQ 2.0 manifest" } }
+        if snapshot == "" { snapshot = "2.0" }
+
+        let tens = root.field("tensors")?
+        while tens.next_field()? is .Some(tf) {
+            let tname = std.text.from_utf8_slice(tf.key_raw)?
+            let rec = tf.value
+            let kind = rec.field("kind")?.as_str()?
+            if kind != "packed" && kind != "plain8" && kind != "int8row" && kind != "packedrow" && kind != "exact" && kind != "signs" {
+                fail GpuError { message: "unsupported/retired FITQ 2.0 tensor kind '$kind' in $tname" }
+            }
+            let layer = parse_i64_raw(rec.field("layer")?.raw()?)?
+            let role = rec.field("role")?.as_str()?
+            let shard = rec.field("shard")?.as_u64()?.to_u32()
+            if shard.to_u64() >= shard_files.len() { fail GpuError { message: "tensor $tname shard $shard out of range" } }
+            let shape: Vec<u32> = []
+            let shc = rec.field("shape")?
+            while shc.next_elem()? is .Some(d) { shape.push(d.as_u64()?.to_u32()) }
+            let parts_kv: Vec<(str, str)> = []
+            let pc = rec.field("parts")?
+            while pc.next_field()? is .Some(pf) {
+                let pk = std.text.from_utf8_slice(pf.key_raw)?
+                parts_kv.push((pk, pf.value.as_str()?))
+            }
+            let code_id: u32 = FITQ_CODE_EXACT
+            let effort: str = ""
+            let unit: f32 = 1.0f32
+            let rot_in: u32 = 1
+            let rot_out: u32 = 1
+            let sign_in_name: str = ""
+            let dtype: str = ""
+            let block: u32 = 0
+            let n_signs: u32 = 0
+
+            if kind == "packed" || kind == "packedrow" {
+                let cname = rec.field("code")?.as_str()?
+                if fitq_is_legacy_v1_code(cname) {
+                    fail GpuError { message: "illegal FITQ 1.0 code '$cname' in container v2 tensor $tname" }
+                }
+                let .Some(cid) = fitq_code_id(cname) else { fail GpuError { message: "unknown FITQ 2.0 code '$cname' in $tname" } }
+                code_id = cid
+                effort = rec.field("effort")?.as_str()?
+                unit = parse_f32_raw(rec.field("unit")?.raw()?)?
+                if kind == "packed" {
+                    if rec.field("tile_order")?.as_str()? != "input_major" {
+                        fail GpuError { message: "packed tensor $tname tile_order != input_major" }
+                    }
+                    rot_in = rec.field("rot_in")?.as_u64()?.to_u32()
+                    rot_out = rec.field("rot_out")?.as_u64()?.to_u32()
+                    let sir = std.text.from_utf8_slice(rec.field("sign_in")?.raw()?)?.trim()
+                    if sir != "null" { sign_in_name = rec.field("sign_in")?.as_str()? }
+                }
+            } else if kind == "plain8" {
+                code_id = FITQ_CODE_PLAIN8
+                rot_in = rec.field("rot_in")?.as_u64()?.to_u32()
+                rot_out = rec.field("rot_out")?.as_u64()?.to_u32()
+                let sir = std.text.from_utf8_slice(rec.field("sign_in")?.raw()?)?.trim()
+                if sir != "null" { sign_in_name = rec.field("sign_in")?.as_str()? }
+            } else if kind == "int8row" {
+                code_id = FITQ_CODE_INT8ROW
+            } else if kind == "exact" {
+                code_id = FITQ_CODE_EXACT
+                dtype = rec.field("dtype")?.as_str()?
+            } else if kind == "signs" {
+                code_id = FITQ_CODE_SIGNS
+                block = rec.field("block")?.as_u64()?.to_u32()
+                n_signs = rec.field("n")?.as_u64()?.to_u32()
+            }
+            raw_tensors.push((tname, kind, layer, role, shape, shard, code_id, effort, unit, rot_in, rot_out, sign_in_name, dtype, block, n_signs, parts_kv))
+        }
+    } catch {
+        std.json.Bad { .. } => fail GpuError { message: "malformed JSON in $man_path" },
+        std.Malformed { .. } => fail GpuError { message: "non-UTF-8 in $man_path" },
+        GpuError { message } => fail GpuError { message },
+    }
+
+    // Verify manifest signature before mapping shards.
+    verify_manifest_signature(raw, signature)?
+
+    // Map all safetensors shards zero-copy and parse their headers.
+    let shards: Vec<FitqShard> = []
+    let shard_headers: Vec<Map<str, FitqStPart>> = []
+    for si in 0u64..shard_files.len() {
+        let sf = shard_files[si].clone()
+        let sp = "$dir/$sf"
+        let flen: u64 = 0
+        let buf = g.map_file(sp, mut flen)?
+        if flen != shard_bytes[si] {
+            fail GpuError { message: "shard $sf file length $flen != manifest ${shard_bytes[si]}" }
+        }
+        let len8: Vec<u8> = Vec.filled(8, 0u8)
+        buf.read(0, mut len8)?
+        let hlen: u64 = 0
+        for k in 0u64..8 { hlen = hlen | (len8[k].to_u64() << (8 * k)) }
+        let doff = 8 + hlen
+        if doff != shard_doffs[si] || (doff % 256) != 0 || doff >= flen {
+            fail GpuError { message: "shard $sf safetensors data_offset $doff != manifest ${shard_doffs[si]}" }
+        }
+        let hbytes: Vec<u8> = Vec.filled(hlen, 0u8)
+        buf.read(8, mut hbytes)?
+        let st_map = parse_fitq_st_header(hbytes, flen - doff)?
+        shards.push(FitqShard { file: sf, bytes: flen, data_offset: doff, sha256: shard_shas[si].clone(), buf })
+        shard_headers.push(st_map)
+    }
+
+    // Assemble FitqTensor records with absolute shard offsets.
+    let tensors: Vec<FitqTensor> = []
+    let index = Map.new<str, u64>()
+    for rt in raw_tensors {
+        let tname = rt.0.clone()
+        let kind = rt.1.clone()
+        let si = rt.5.to_u64()
+        let doff = shards[si].data_offset
+        let .Some(tsha) = tensor_shas.lookup(tname) else {
+            fail GpuError { message: "missing meta.tensor_sha256 entry for $tname" }
+        }
+        let pspans: Vec<(str, u64, u64)> = []
+        let data_off: u64 = 0
+        let data_len: u64 = 0
+        let scale_off: u64 = 0
+        let scale_len: u64 = 0
+        let out_signs_off: u64 = 0
+        let out_signs_len: u64 = 0
+        for pk_st in rt.15 {
+            let pkey = pk_st.0.clone()
+            let st_name = pk_st.1.clone()
+            let .Some(part) = shard_headers[si].lookup(st_name) else {
+                fail GpuError { message: "tensor $tname part $pkey ($st_name) missing from shard ${shards[si].file}" }
+            }
+            let abs_off = doff + part.off
+            pspans.push((pkey.clone(), abs_off, part.len))
+            if pkey == "streams" || pkey == "u8" || pkey == "data" || pkey == "bits" {
+                data_off = abs_off
+                data_len = part.len
+            } else if pkey == "s_row" || pkey == "scale" {
+                scale_off = abs_off
+                scale_len = part.len
+            } else if pkey == "out_signs" {
+                out_signs_off = abs_off
+                out_signs_len = part.len
+            }
+        }
+        pspans.sort_by({ a, b => a.0.cmp(b.0) })
+        index.insert(tname.clone(), tensors.len())
+        tensors.push(FitqTensor {
+            name: tname,
+            kind: kind,
+            layer: rt.2,
+            role: rt.3.clone(),
+            shape: rt.4.clone(),
+            shard: rt.5,
+            code_id: rt.6,
+            effort: rt.7.clone(),
+            unit: rt.8,
+            unit_bits: rt.8.to_bits(),
+            rot_in: rt.9,
+            rot_out: rt.10,
+            sign_in_name: rt.11.clone(),
+            sign_in_shard: 0,
+            sign_in_off: 0,
+            dtype: rt.12.clone(),
+            block: rt.13,
+            n_signs: rt.14,
+            expected_sha256: tsha,
+            part_spans: pspans,
+            data_off: data_off,
+            data_len: data_len,
+            scale_off: scale_off,
+            scale_len: scale_len,
+            out_signs_off: out_signs_off,
+            out_signs_len: out_signs_len,
+        })
+    }
+
+    // Resolve sign_in cross-references.
+    for i in 0u64..tensors.len() {
+        let sname = tensors[i].sign_in_name.clone()
+        if sname != "" {
+            let .Some(sidx) = index.lookup(sname) else {
+                fail GpuError { message: "tensor ${tensors[i].name} references missing sign_in $sname" }
+            }
+            let st_kind = tensors[sidx].kind.clone()
+            let st_shard = tensors[sidx].shard
+            let st_off = tensors[sidx].data_off
+            if st_kind != "signs" {
+                fail GpuError { message: "sign_in $sname is not kind=signs" }
+            }
+            tensors[i].sign_in_shard = st_shard
+            tensors[i].sign_in_off = st_off
+        }
+    }
+
+    // Verify normative float-free v2 weights_sha256.
+    let got_wsha = compute_v2_weights_sha256(tensors)
+    if got_wsha != weights_sha256 {
+        fail GpuError { message: "FITQ 2.0 meta.weights_sha256 mismatch: got $got_wsha, want $weights_sha256" }
+    }
+
+    FitqCheckpoint {
+        dir, snapshot, a8_block_size, weights_sha256, signature,
+        names_embedding: names_emb, names_experts: names_exp, names_head: names_head, names_layers: names_layers,
+        shards, tensors, index,
+    }
+}
+
+/// Verifies every tensor's SHA-256 across all shards (concatenated in sorted part-name order).
+pub fn FitqCheckpoint.verify_tensor_hashes(ck: FitqCheckpoint) -> u64 needs { GpuSys } fails { GpuError } {
+    let chunk_cap: u64 = 4_194_304
+    let tmp: Vec<u8> = Vec.filled(chunk_cap, 0u8)
+    for t in ck.tensors {
+        let h = Sha256.new()
+        let buf = ck.shards[t.shard.to_u64()].buf
+        for sp in t.part_spans {
+            let off = sp.1
+            let rem = sp.2
+            while rem > 0 {
+                let take = if rem < chunk_cap { rem } else { chunk_cap }
+                if take == chunk_cap {
+                    buf.read(off, mut tmp)?
+                    h.update(tmp)
+                } else {
+                    let tail: Vec<u8> = Vec.filled(take, 0u8)
+                    buf.read(off, mut tail)?
+                    h.update(tail)
+                }
+                off += take
+                rem -= take
+            }
+        }
+        let d = h.finish()
+        let got = hex_of_bytes(d)
+        if got != t.expected_sha256 {
+            fail GpuError { message: "tensor_sha256 mismatch for ${t.name}: got $got, want ${t.expected_sha256}" }
+        }
+    }
+    ck.tensors.len()
+}

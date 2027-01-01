@@ -1,0 +1,101 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+// Optimized Q4_0 matmul for decode (1..16 rows) on Intel Iris Xe & portable Vulkan 1.2.
+// 128 threads = 8 output columns x 16 threads per workgroup; vec4 X loads + dot().
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer WBuf { uint16_t w16[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { vec4 x4[]; };
+layout(set = 0, binding = 2) writeonly buffer YBuf { float y_data[]; };
+
+layout(push_constant) uniform PC {
+    uint n_in;
+    uint n_out;
+    uint n_rows;
+    uint row_bytes;
+    uint w_sub_off; // byte offset (always even)
+} pc;
+
+shared float s_red[8][16];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint grp = tid >> 4u;   // 0..7
+    uint lane = tid & 15u;  // 0..15
+    uint col = gl_WorkGroupID.x * 8u + grp;
+    bool active_col = col < pc.n_out;
+
+    uint nb = pc.n_in >> 5u;
+    uint row_u16 = (pc.w_sub_off >> 1u) + (active_col ? col : 0u) * (pc.row_bytes >> 1u);
+
+    if (pc.n_rows == 1u) {
+        float acc = 0.0;
+        if (active_col) {
+            for (uint b = lane; b < nb; b += 16u) {
+                uint bp = row_u16 + b * 9u;
+                float d = unpackHalf2x16(uint(w16[bp])).x;
+                uint xb = b << 3u; // b * 32 / 4
+                float s = 0.0;
+                for (uint i = 0u; i < 4u; i++) {
+                    uint p0 = uint(w16[bp + 1u + i * 2u]);
+                    uint p1 = uint(w16[bp + 2u + i * 2u]);
+                    uint b0 = p0 & 0xFFu, b1 = p0 >> 8u;
+                    uint b2 = p1 & 0xFFu, b3 = p1 >> 8u;
+                    vec4 wlo = vec4(float(b0 & 0xFu), float(b1 & 0xFu), float(b2 & 0xFu), float(b3 & 0xFu)) - 8.0;
+                    vec4 whi = vec4(float(b0 >> 4u),  float(b1 >> 4u),  float(b2 >> 4u),  float(b3 >> 4u))  - 8.0;
+                    s += dot(wlo, x4[xb + i]) + dot(whi, x4[xb + i + 4u]);
+                }
+                acc += d * s;
+            }
+        }
+        s_red[grp][lane] = acc;
+        barrier();
+        if (lane < 8u) s_red[grp][lane] += s_red[grp][lane + 8u];
+        barrier();
+        if (lane < 4u) s_red[grp][lane] += s_red[grp][lane + 4u];
+        barrier();
+        if (lane < 2u) s_red[grp][lane] += s_red[grp][lane + 2u];
+        barrier();
+        if (lane == 0u && active_col) y_data[col] = s_red[grp][0] + s_red[grp][1];
+    } else {
+        float acc[16];
+        for (uint r = 0u; r < pc.n_rows; r++) acc[r] = 0.0;
+        uint n_in4 = pc.n_in >> 2u;
+        if (active_col) {
+            for (uint b = lane; b < nb; b += 16u) {
+                uint bp = row_u16 + b * 9u;
+                float d = unpackHalf2x16(uint(w16[bp])).x;
+                uint xb = b << 3u;
+                vec4 wv[8];
+                for (uint i = 0u; i < 4u; i++) {
+                    uint p0 = uint(w16[bp + 1u + i * 2u]);
+                    uint p1 = uint(w16[bp + 2u + i * 2u]);
+                    uint b0 = p0 & 0xFFu, b1 = p0 >> 8u;
+                    uint b2 = p1 & 0xFFu, b3 = p1 >> 8u;
+                    wv[i]      = (vec4(float(b0 & 0xFu), float(b1 & 0xFu), float(b2 & 0xFu), float(b3 & 0xFu)) - 8.0) * d;
+                    wv[i + 4u] = (vec4(float(b0 >> 4u),  float(b1 >> 4u),  float(b2 >> 4u),  float(b3 >> 4u))  - 8.0) * d;
+                }
+                for (uint r = 0u; r < pc.n_rows; r++) {
+                    uint rx = r * n_in4 + xb;
+                    float s = 0.0;
+                    for (uint j = 0u; j < 8u; j++) s += dot(wv[j], x4[rx + j]);
+                    acc[r] += s;
+                }
+            }
+        }
+        for (uint r = 0u; r < pc.n_rows; r++) {
+            s_red[grp][lane] = acc[r];
+            barrier();
+            if (lane < 8u) s_red[grp][lane] += s_red[grp][lane + 8u];
+            barrier();
+            if (lane < 4u) s_red[grp][lane] += s_red[grp][lane + 4u];
+            barrier();
+            if (lane < 2u) s_red[grp][lane] += s_red[grp][lane + 2u];
+            barrier();
+            if (lane == 0u && active_col) y_data[r * pc.n_out + col] = s_red[grp][0] + s_red[grp][1];
+            barrier();
+        }
+    }
+}
