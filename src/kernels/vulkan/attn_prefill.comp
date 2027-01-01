@@ -1,0 +1,83 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Causal (+ optional sliding-window) prefill attention.
+// Workgroup: (heads, n, 1), local_size_x = 128 (or head_dim <= 128).
+// One workgroup per (query token qi, query head h).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { float q_data[]; };
+layout(set = 0, binding = 1) readonly buffer KBuf { float16_t k_cache[]; };
+layout(set = 0, binding = 2) readonly buffer VBuf { float16_t v_cache[]; };
+layout(set = 0, binding = 3) writeonly buffer OutBuf { float out_data[]; };
+
+layout(push_constant) uniform PC {
+    uint heads;
+    uint kv_heads;
+    uint head_dim;
+    uint prefix_cap;
+    uint pos0;
+    uint n;
+    uint window;
+    float scale;
+    uint k_off;
+    uint v_off;
+} pc;
+
+shared float s_part[32];
+shared float s_dot;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint qi = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (h >= pc.heads || qi >= pc.n) return;
+
+    uint R = pc.heads / pc.kv_heads;
+    uint g = h / R;
+    uint D = pc.head_dim;
+
+    uint q_pos = pc.pos0 + qi;
+    uint k_start = (pc.window > 0u && q_pos + 1u > pc.window) ? (q_pos + 1u - pc.window) : 0u;
+    uint k_end = q_pos + 1u;
+
+    uint q_base = (qi * pc.heads + h) * D;
+    uint kv_base = g * pc.prefix_cap * D;
+
+    float qv = (tid < D) ? (q_data[q_base + tid] * pc.scale) : 0.0;
+    float acc = 0.0;
+    float m = -3.402823466e+38;
+    float z = 0.0;
+
+    for (uint t = k_start; t < k_end; t++) {
+        float kv = (tid < D) ? float(k_cache[pc.k_off + kv_base + t * D + tid]) : 0.0;
+        float dot_val = subgroupAdd(qv * kv);
+        if (gl_SubgroupInvocationID == 0u) s_part[gl_SubgroupID] = dot_val;
+        barrier();
+        if (gl_SubgroupID == 0u) {
+            float v = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_part[gl_SubgroupInvocationID] : 0.0;
+            v = subgroupAdd(v);
+            if (gl_SubgroupInvocationID == 0u) s_dot = v;
+        }
+        barrier();
+
+        float s = s_dot;
+        if (s > m) {
+            float f = (z > 0.0) ? exp(m - s) : 0.0;
+            z *= f;
+            acc *= f;
+            m = s;
+        }
+        float w = exp(s - m);
+        z += w;
+        if (tid < D) {
+            acc += w * float(v_cache[pc.v_off + kv_base + t * D + tid]);
+        }
+    }
+
+    if (tid < D) {
+        out_data[q_base + tid] = (z > 0.0) ? (acc / z) : 0.0;
+    }
+}

@@ -1,0 +1,107 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+// Generic matmul for Q4_1, Q8_0, Q4_K, F16, BF16 (decode and prefill).
+// 128 threads = 4 output columns x 32 threads per workgroup.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer WBuf { uint8_t w8[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { float x_data[]; };
+layout(set = 0, binding = 2) writeonly buffer YBuf { float y_data[]; };
+
+layout(push_constant) uniform PC {
+    uint n_in;
+    uint n_out;
+    uint n_rows;
+    uint row_bytes;
+    uint w_sub_off;
+    uint ggml_type;
+} pc;
+
+shared float s_red[4][32];
+
+float read_f16(uint off) {
+    return unpackHalf2x16(uint(w8[off]) | (uint(w8[off + 1u]) << 8u)).x;
+}
+
+float read_bf16(uint off) {
+    return uintBitsToFloat((uint(w8[off]) | (uint(w8[off + 1u]) << 8u)) << 16u);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint grp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint col = gl_WorkGroupID.x * 4u + grp;
+    uint row = gl_WorkGroupID.y;
+    bool active_col = col < pc.n_out && row < pc.n_rows;
+
+    uint rb = pc.w_sub_off + (active_col ? col : 0u) * pc.row_bytes;
+    uint xb = (active_col ? row : 0u) * pc.n_in;
+    float acc = 0.0;
+
+    if (active_col) {
+        if (pc.ggml_type == 3u) { // Q4_1
+            uint nb = pc.n_in / 32u;
+            for (uint b = lane; b < nb; b += 32u) {
+                uint bp = rb + b * 20u;
+                float d = read_f16(bp), m = read_f16(bp + 2u);
+                float s = 0.0, sx = 0.0;
+                for (uint i = 0u; i < 16u; i++) {
+                    uint v = uint(w8[bp + 4u + i]);
+                    float x0 = x_data[xb + b * 32u + i];
+                    float x1 = x_data[xb + b * 32u + i + 16u];
+                    s += float(v & 15u) * x0 + float(v >> 4u) * x1;
+                    sx += x0 + x1;
+                }
+                acc += d * s + m * sx;
+            }
+        } else if (pc.ggml_type == 8u) { // Q8_0
+            uint nb = pc.n_in / 32u;
+            for (uint b = lane; b < nb; b += 32u) {
+                uint bp = rb + b * 34u;
+                float d = read_f16(bp);
+                float s = 0.0;
+                for (uint i = 0u; i < 32u; i++) {
+                    s += float(int(int8_t(w8[bp + 2u + i]))) * x_data[xb + b * 32u + i];
+                }
+                acc += d * s;
+            }
+        } else if (pc.ggml_type == 12u) { // Q4_K
+            uint nb = pc.n_in / 256u;
+            for (uint b = lane; b < nb; b += 32u) {
+                uint bp = rb + b * 144u;
+                float d = read_f16(bp), dmin = read_f16(bp + 2u);
+                for (uint s = 0u; s < 8u; s++) {
+                    uint sc_s = uint(w8[bp + 4u + s]);
+                    uint sc_sp4 = uint(w8[bp + 4u + s + 4u]);
+                    uint sc_sm4 = s >= 4u ? uint(w8[bp + 4u + s - 4u]) : 0u;
+                    uint ls = s < 4u ? (sc_s & 63u) : ((sc_sp4 & 15u) | ((sc_sm4 >> 6u) << 4u));
+                    uint lm = s < 4u ? (sc_sp4 & 63u) : ((sc_sp4 >> 4u) | ((sc_s >> 6u) << 4u));
+                    uint qbase = bp + 16u + 32u * (s / 2u);
+                    uint shift = 4u * (s & 1u);
+                    float sq = 0.0, sx = 0.0;
+                    for (uint i = 0u; i < 32u; i++) {
+                        float xv = x_data[xb + b * 256u + s * 32u + i];
+                        sq += float((uint(w8[qbase + i]) >> shift) & 15u) * xv;
+                        sx += xv;
+                    }
+                    acc += d * float(ls) * sq - dmin * float(lm) * sx;
+                }
+            }
+        } else if (pc.ggml_type == 1u) { // F16
+            for (uint i = lane; i < pc.n_in; i += 32u) acc += read_f16(rb + i * 2u) * x_data[xb + i];
+        } else if (pc.ggml_type == 30u) { // BF16
+            for (uint i = lane; i < pc.n_in; i += 32u) acc += read_bf16(rb + i * 2u) * x_data[xb + i];
+        }
+    }
+    s_red[grp][lane] = acc;
+    barrier();
+    for (uint st = 16u; st > 0u; st >>= 1u) {
+        if (lane < st) s_red[grp][lane] += s_red[grp][lane + st];
+        barrier();
+    }
+    if (lane == 0u && active_col) y_data[row * pc.n_out + col] = s_red[grp][0];
+}
