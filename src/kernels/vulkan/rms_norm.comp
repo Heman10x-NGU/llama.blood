@@ -1,7 +1,7 @@
 #version 450
 #include "common.glsl"
 
-// RMSNorm (WITH_ADD=0) and fused residual add + RMSNorm (WITH_ADD=1).
+// RMSNorm (WITH_ADD=0, optional w=0 for weightless) and fused residual add + RMSNorm (WITH_ADD=1).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant, scalar) uniform PC {
@@ -49,6 +49,15 @@ void main() {
     for (uint i = 0u; i < gl_NumSubgroups; i++) tot += sm_sum[i];
 
     float inv = 1.0 / sqrt(tot / float(pc.n_embd) + uintBitsToFloat(pc.eps_bits));
+#if WITH_ADD
     Vec4Buf wb = Vec4Buf(pc.w);
     for (uint i = tid; i < n4; i += 256u) ob.d[i] = xb.d[i] * inv * wb.d[i];
+#else
+    if (pc.w != 0ul) {
+        Vec4Buf wb = Vec4Buf(pc.w);
+        for (uint i = tid; i < n4; i += 256u) ob.d[i] = xb.d[i] * inv * wb.d[i];
+    } else {
+        for (uint i = tid; i < n4; i += 256u) ob.d[i] = xb.d[i] * inv;
+    }
+#endif
 }

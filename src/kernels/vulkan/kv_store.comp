@@ -37,11 +37,13 @@ void main() {
     F32Buf vb = F32Buf(pc.v_in + src_bytes);
     float k0 = kb.d[0];
     float k1 = kb.d[step];
+#if !NOPE
     float f = F32Buf(pc.inv_freq).d[i];
     uint p = U32Buf(pc.pos).d[row];
     vec2 r = rot_pair(k0, k1, f, p);
     k0 = r.x;
     k1 = r.y;
+#endif
     uint64_t dst_bytes = (uint64_t(U32Buf(pc.row_base).d[row]) * uint64_t(pc.row_unit) + uint64_t(g) * uint64_t(pc.head_stride) + uint64_t(d)) * 2ul;
     U16BufW kc = U16BufW(pc.k_cache + dst_bytes);
     U16BufW vc = U16BufW(pc.v_cache + dst_bytes);
