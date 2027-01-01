@@ -1,0 +1,49 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer KBuf { float k_in[]; };
+layout(set = 0, binding = 1) readonly buffer VBuf { float v_in[]; };
+layout(set = 0, binding = 2) writeonly buffer KCache { float16_t k_cache[]; };
+layout(set = 0, binding = 3) writeonly buffer VCache { float16_t v_cache[]; };
+layout(set = 0, binding = 4) readonly buffer InvBuf { float inv_freq[]; };
+layout(set = 0, binding = 5) readonly buffer PosBuf { uint pos_buf[]; };
+layout(set = 0, binding = 6) readonly buffer RowBaseBuf { uint row_base[]; };
+
+layout(push_constant) uniform PC {
+    uint n_rows;
+    uint kv_heads;
+    uint head_dim;
+    uint head_stride;
+    uint row_unit;
+    uint split;
+    uint k_off_elems;
+    uint v_off_elems;
+} pc;
+
+void main() {
+    uint half_d = pc.head_dim / 2u;
+    uint gid_x = gl_GlobalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    if (gid_x >= pc.kv_heads * half_d || row >= pc.n_rows) return;
+
+    uint g = gid_x / half_d;
+    uint i = gid_x % half_d;
+    uint step = (pc.split != 0u) ? half_d : 1u;
+    uint d = (pc.split != 0u) ? i : (2u * i);
+    uint src = (row * pc.kv_heads + g) * pc.head_dim + d;
+
+    float ang = float(pos_buf[row]) * inv_freq[i];
+    float c = cos(ang);
+    float s = sin(ang);
+    float a = k_in[src];
+    float b = k_in[src + step];
+
+    uint dst = row_base[row] * pc.row_unit + g * pc.head_stride + d;
+    k_cache[pc.k_off_elems + dst] = float16_t(a * c - b * s);
+    k_cache[pc.k_off_elems + dst + step] = float16_t(a * s + b * c);
+    v_cache[pc.v_off_elems + dst] = float16_t(v_in[src]);
+    v_cache[pc.v_off_elems + dst + step] = float16_t(v_in[src + step]);
+}

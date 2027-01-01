@@ -1,0 +1,79 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer TokensBuf { uint tokens[]; };
+layout(set = 0, binding = 1) readonly buffer WeightBuf { uint8_t weight[]; };
+layout(set = 0, binding = 2) writeonly buffer OutBuf { float out_data[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint n_rows;
+    uint row_bytes;
+    uint ggml_type;
+    uint w_sub_off;
+    uint out_sub_off;
+} pc;
+
+float read_f16(uint off) {
+    uint lo = uint(weight[off]);
+    uint hi = uint(weight[off + 1]);
+    return unpackHalf2x16(lo | (hi << 8)).x;
+}
+
+float read_bf16(uint off) {
+    uint lo = uint(weight[off]);
+    uint hi = uint(weight[off + 1]);
+    return uintBitsToFloat((lo | (hi << 8)) << 16);
+}
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    if (j >= pc.n || row >= pc.n_rows) return;
+    uint base = pc.w_sub_off + tokens[row] * pc.row_bytes;
+    float val = 0.0;
+    if (pc.ggml_type == 14u) { // Q6_K
+        uint b = base + (j / 256u) * 210u;
+        uint k = j % 256u;
+        uint h = k / 128u;
+        uint rem = k % 128u;
+        uint quad = rem / 32u;
+        uint i = rem % 32u;
+        uint l = uint(weight[b + 64u * h + i + (quad & 1u) * 32u]);
+        uint low = (quad < 2u) ? (l & 15u) : (l >> 4u);
+        uint hi = uint(weight[b + 128u + 32u * h + i]);
+        uint v = low | (((hi >> (2u * quad)) & 3u) << 4u);
+        float d = read_f16(b + 208u);
+        int sc = int(int8_t(weight[b + 192u + k / 16u]));
+        val = d * float(sc) * (float(v) - 32.0);
+    } else if (pc.ggml_type == 2u) { // Q4_0
+        uint b = base + (j / 32u) * 18u;
+        uint i = j % 32u;
+        uint q = (uint(weight[b + 2u + (i % 16u)]) >> (4u * (i / 16u))) & 15u;
+        val = read_f16(b) * (float(q) - 8.0);
+    } else if (pc.ggml_type == 8u) { // Q8_0
+        uint b = base + (j / 32u) * 34u;
+        int q = int(int8_t(weight[b + 2u + (j % 32u)]));
+        val = read_f16(b) * float(q);
+    } else if (pc.ggml_type == 12u) { // Q4_K
+        uint b = base + (j / 256u) * 144u;
+        uint k = j % 256u;
+        uint s = k / 32u;
+        uint sc_s = uint(weight[b + 4u + s]);
+        uint sc_sp4 = uint(weight[b + 4u + s + 4u]);
+        uint sc_sm4 = s >= 4u ? uint(weight[b + 4u + s - 4u]) : 0u;
+        uint ls = s < 4u ? (sc_s & 63u) : ((sc_sp4 & 15u) | ((sc_sm4 >> 6u) << 4u));
+        uint lm = s < 4u ? (sc_sp4 & 63u) : ((sc_sp4 >> 4u) | ((sc_s >> 6u) << 4u));
+        uint q = (uint(weight[b + 16u + 32u * (s / 2u) + (k % 32u)]) >> (4u * (s & 1u))) & 15u;
+        val = read_f16(b) * float(ls) * float(q) - read_f16(b + 2u) * float(lm);
+    } else if (pc.ggml_type == 1u) { // F16
+        val = read_f16(base + j * 2u);
+    } else if (pc.ggml_type == 30u) { // BF16
+        val = read_bf16(base + j * 2u);
+    }
+    out_data[pc.out_sub_off + row * pc.n + j] = val;
+}
