@@ -2,13 +2,13 @@
 
 # llama.blood
 
-**LLM inference written from scratch in [Blood `0.0.25`](https://github.com/anomalyco/blood), on Apple Metal and NVIDIA CUDA**
+**LLM inference written from scratch in [Blood `0.0.30`](https://github.com/anomalyco/blood), on Apple Metal and NVIDIA CUDA**
 
 Reads GGUF files and raw Inkling 2 Mini checkpoints · A CLI with no network code · An OpenAI and Anthropic API server · Up to **64 agents** on one shared prompt ([Inkling 2 Mini benchmarks](#inkling-2-mini-on-cuda))
 
 <p>
   <a href="https://github.com/Heman10x-NGU/llama.blood/stargazers"><img src="https://img.shields.io/github/stars/Heman10x-NGU/llama.blood?style=flat-square&color=E81728" alt="GitHub stars"></a>
-  <img src="https://img.shields.io/badge/Blood-0.0.25-E81728?style=flat-square" alt="Blood 0.0.25">
+  <img src="https://img.shields.io/badge/Blood-0.0.30-E81728?style=flat-square" alt="Blood 0.0.30">
   <img src="https://img.shields.io/badge/Apple_Silicon-Metal-111111?style=flat-square" alt="Apple Silicon Metal">
   <img src="https://img.shields.io/badge/NVIDIA-CUDA_PTX-111111?style=flat-square" alt="NVIDIA CUDA PTX">
   <img src="https://img.shields.io/badge/Inkling_2_Mini-26.4B_MoE-E81728?style=flat-square" alt="Inkling 2 Mini 26.4B MoE">
@@ -34,7 +34,7 @@ Reads GGUF files and raw Inkling 2 Mini checkpoints · A CLI with no network cod
 
 ---
 
-**`llama.blood`** is an LLM inference engine written in [Blood `0.0.25`](https://github.com/anomalyco/blood), with its own Metal and CUDA/PTX kernels (zero Python, zero PyTorch). It runs **Llama 3.2, Llama 3.1 8B, Qwen3, and Mistral Nemo 12B** from unmodified GGUFs on Apple Metal and NVIDIA CUDA (up to 16 shared-prefix agents), and **[Inkling 2 Mini](#inkling-2-mini-on-cuda) (26.4B Looped MoE, 128 experts, 163,840 context)** directly from original Hugging Face NVFP4/MXFP8 weights on NVIDIA RTX PRO 6000 Blackwell and H100 (up to **64 concurrent agents**, **`6,722 tok/s`** peak engine, **`3,640 tok/s`** over HTTP on a 32K repo, **`584 tok/s`** single-stream on H100).
+**`llama.blood`** is an LLM inference engine written in [Blood `0.0.30`](https://github.com/anomalyco/blood), with its own Metal and CUDA/PTX kernels (zero Python, zero PyTorch). It runs **Llama 3.2, Llama 3.1 8B, Qwen3, and Mistral Nemo 12B** from unmodified GGUFs on Apple Metal and NVIDIA CUDA (up to 16 shared-prefix agents), and **[Inkling 2 Mini](#inkling-2-mini-on-cuda) (26.4B Looped MoE, 128 experts, 163,840 context)** directly from original Hugging Face NVFP4/MXFP8 weights on NVIDIA RTX PRO 6000 Blackwell and H100 (up to **64 concurrent agents**, **`6,722 tok/s`** peak engine, **`3,640 tok/s`** over HTTP on a 32K repo, **`584 tok/s`** single-stream on H100).
 
 - **Two small binaries:** on macOS, the CLI is 1.3 MB (`1,331,718` bytes) with its Metal shaders inside, and the server is 2.0 MB.
 - **Unmodified GGUF files** from Hugging Face: Llama 3.2, Llama 3.1, Qwen3, and [Mistral Nemo](#mistral), with `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `BF16` weights.
@@ -44,7 +44,7 @@ Reads GGUF files and raw Inkling 2 Mini checkpoints · A CLI with no network cod
 ## Quick start
 > For WSL2, see the [GPU setup notes](#wsl2-with-an-nvidia-gpu) before running the Linux commands below.
 
-You need [Blood `0.0.25`](https://github.com/anomalyco/blood) and either a Mac with Apple Silicon and macOS 15 or later, or x86-64 Linux or Windows with an NVIDIA GPU and `nvcc`.
+You need [Blood `0.0.30`](https://github.com/anomalyco/blood) and either a Mac with Apple Silicon and macOS 15 or later, or x86-64 Linux or Windows with an NVIDIA GPU and `nvcc`.
 
 ```sh
 git clone https://github.com/Heman10x-NGU/llama.blood && cd llama.blood
@@ -59,17 +59,17 @@ blood build llama_blood_server.main --release -o llama-blood-server
 
 **Windows x64 with an NVIDIA GPU (experimental)**
 
-1. Install Blood 0.0.25, Git for Windows, Visual Studio C++ Build Tools with Clang and the Windows SDK, and a compatible CUDA Toolkit.
+1. Install Blood 0.0.30, Git for Windows, Visual Studio C++ Build Tools with Clang and the Windows SDK, and a compatible CUDA Toolkit.
 2. Open Git Bash from an x64 Native Tools Command Prompt. Run `which cl.exe clang.exe lld-link.exe nvcc.exe xxd` to check that Bash can find the build tools.
 3. Run the commands above with `-o blood_cpp.exe` and `-o llama-blood-server.exe`. Run `./blood_cpp.exe selfcheck` to check the NVIDIA driver and kernels.
 
 Tested on an RTX 4090 with CUDA 13.4. Inkling 2 models do not run on Windows yet. The server can share prompts in memory. It refuses `--kv-cache-dir` on Windows because the current file permission checks cannot confirm that saved prompts are private.
 
-The Windows CLI built with Blood 0.0.25 imports one Winsock function, `closesocket` (`WS2_32.dll` ordinal 3). A minimal Blood program that reads a local file and prints it also imports this function. The CLI has no direct imports for opening sockets, connecting, sending, or receiving.
+The previously inspected Windows CLI built with Blood 0.0.25 imported one Winsock function, `closesocket` (`WS2_32.dll` ordinal 3). A minimal Blood program that reads a local file and prints it also imports this function. That CLI had no direct imports for opening sockets, connecting, sending, or receiving.
 
 **Windows x64 without an NVIDIA GPU (optional experimental CPU build)**
 
-The default Windows build above stays on CUDA. Use the [official Blood 0.0.25 Windows x64 toolchain](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Git for Windows, and native x64 PowerShell 7 with the Visual Studio developer environment loaded (matching Clang and LLD installed). Fetch the pinned packages first and opt in:
+The default Windows build above stays on CUDA. Use the [official Blood 0.0.30 Windows x64 toolchain](https://github.com/anomalyco/blood/releases/tag/v0.0.30), Git for Windows, and native x64 PowerShell 7 with the Visual Studio developer environment loaded (matching Clang and LLD installed). Fetch the pinned packages first and opt in:
 
 ```powershell
 blood pkg fetch
@@ -78,7 +78,7 @@ git diff --exit-code -- package.lock
 .\blood_cpp_cpu.exe --help
 ```
 
-Install the matching compiler and standard store using the [version-pinned upstream Windows bootstrap instructions](https://github.com/anomalyco/blood/blob/427981f4d5a53da52eaa1f70b75170bd23c2de46/docs/windows-bootstrap.md) if needed; select version 0.0.25 (prefer an isolated install root and `-NoPathUpdate` if you already use newer Blood). The fetch is the explicit dependency-download step. If the lock changed, review it before building. The script requires a clean tracked source tree and the official compiler executable hash, then checks/builds committed HEAD offline in a disposable source directory. Your manifest, CUDA executable, and working source files are not modified. `-Output` selects an unused ordinary local `.exe` path; existing outputs are never overwritten. The [x64 Visual C++ v14 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) may be required if absent. Inkling 2 and Windows persistent KV caches remain unsupported in this CPU route. Full GGUF model-output and performance parity are not established by synthetic/error-path tests.
+Install the matching compiler and standard store using the [version-pinned upstream Windows bootstrap instructions](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/docs/windows-bootstrap.md) if needed; select version 0.0.30 (prefer an isolated install root and `-NoPathUpdate` if you already use newer Blood). The fetch is the explicit dependency-download step. If the lock changed, review it before building. The script requires a clean tracked source tree and the official compiler executable hash, then checks/builds committed HEAD offline in a disposable source directory. Your manifest, CUDA executable, and working source files are not modified. `-Output` selects an unused ordinary local `.exe` path; existing outputs are never overwritten. The [x64 Visual C++ v14 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) may be required if absent. Inkling 2 and Windows persistent KV caches remain unsupported in this CPU route. Full GGUF model-output and performance parity are not established by synthetic/error-path tests.
 
 **1. Chat in the terminal**
 

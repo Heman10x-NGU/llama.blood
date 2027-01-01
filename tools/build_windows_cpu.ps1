@@ -41,7 +41,7 @@ $saved = @{}
 foreach ($name in $names) { $saved[$name] = [Environment]::GetEnvironmentVariable($name,'Process') }
 try {
     Set-Location -LiteralPath $root
-    & $git diff --quiet HEAD -- workspace.blood package.lock src gate0 gate1 server tools/build_windows_cpu.ps1
+    & $git diff --quiet HEAD -- workspace.blood package.lock cli src gate0 gate1 server tools/build_windows_cpu.ps1
     if ($LASTEXITCODE -ne 0) {
         throw 'Commit or preserve your tracked source edits first; this optional build uses exact committed HEAD.'
     }
@@ -86,7 +86,7 @@ try {
 
     # Git tree paths are ASCII here. Reject links, special files, aliasing path
     # components and future archive-unsafe names before extracting.
-    $sourcePaths = @('workspace.blood','package.lock','src','gate0','gate1','server')
+    $sourcePaths = @('workspace.blood','package.lock','cli','src','gate0','gate1','server')
     $rows = & $git ls-tree -r --full-tree $head -- @sourcePaths
     if ($LASTEXITCODE -ne 0 -or -not $rows) { throw 'Cannot enumerate committed source paths.' }
     $files = @{}
@@ -129,13 +129,13 @@ try {
     $lock = Join-Path $stage 'package.lock'
     $lockHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $lock).Hash
     $pinMatch = [regex]::Match([IO.File]::ReadAllText((Join-Path $stage 'workspace.blood')), 'toolchain:\s*"([0-9]+\.[0-9]+\.[0-9]+)"')
-    if (-not $pinMatch.Success -or $pinMatch.Groups[1].Value -ne '0.0.25') { throw 'This optional entrypoint currently requires the upstream Blood 0.0.25 pin.' }
-    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $compiler).Hash -ne '14ed48d623421642edd0cbd16265f00714286f0c1ad4c347a70a129a9a9b8973') {
-        throw 'The official native Windows x64 Blood 0.0.25 executable hash does not match.'
+    if (-not $pinMatch.Success -or $pinMatch.Groups[1].Value -ne '0.0.30') { throw 'This optional entrypoint currently requires the upstream Blood 0.0.30 pin.' }
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $compiler).Hash -ne 'b140ce823490fffd26022b20d885490147b599a667d5eb3be40050dd8a7fad71') {
+        throw 'The official native Windows x64 Blood 0.0.30 executable hash does not match.'
     }
     $version = (& $compiler --version | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0 -or $version -cne 'blood 0.0.25 (#02fef4fd, store vintage #e480e909)') {
-        throw 'Use the official native Windows x64 Blood 0.0.25 executable. No compiler will be downloaded.'
+    if ($LASTEXITCODE -ne 0 -or $version -cne 'blood 0.0.30 (#29ac5249, store vintage #0a10e4f8)') {
+        throw 'Use the official native Windows x64 Blood 0.0.30 executable. No compiler will be downloaded.'
     }
     if (-not [IO.File]::Exists((Join-Path $stage 'src\win_bridge.c'))) { throw 'The optional CPU source is absent.' }
     $manifest = Join-Path $stage 'src\package.blood'
