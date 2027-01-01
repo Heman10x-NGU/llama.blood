@@ -624,6 +624,8 @@ static const struct { const char *name, *sig; uint32_t lx; } k_fixed[] = {
     { "add_rms_norm", "pppp3", 256 }, { "rope_q", "pppp4", 64 }, { "rope_q_split", "pppp4", 64 },
     { "kv_store", "ppppppp41", 64 }, { "kv_store_split", "ppppppp41", 64 }, { "argmax", "pp3", 256 },
     { "kv_store_nope", "ppppppp41", 64 }, { "sigmoid_mul", "ppp3", 256 }, { "logit_softcap", "p3", 256 },
+    { "tap_copy", "pp4", 256 }, { "dflash_conv", "pppp4", 256 },
+    { "topk16", "ppp3", 256 }, { "dflash_select", "pppppp5", 256 },
 };
 
 int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t name_len,
@@ -677,6 +679,9 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
             shared_bytes = 8ULL * local_x * sizeof(float);
         } else if (sscanf(kname, "attn_tail_b%u_r%u_d%u", &b_arg, &r_gqa, &dim) == 3) {
             mod_name = "attn_tail"; ADD_SPEC(5, dim); local_x = dim; sig = "pppppAp";
+            shared_bytes = 8ULL * local_x * sizeof(float);
+        } else if (sscanf(kname, "attn_prefill_dflash_r%u_d%u", &r_gqa, &dim) == 2) {
+            mod_name = "attn_prefill_dflash"; ADD_SPEC(5, dim); local_x = dim; sig = "ppppA1";
             shared_bytes = 8ULL * local_x * sizeof(float);
         } else if (sscanf(kname, "attn_prefill_r%u_d%u", &r_gqa, &dim) == 2) {
             mod_name = "attn_prefill"; ADD_SPEC(5, dim); local_x = dim; sig = "ppppA1";

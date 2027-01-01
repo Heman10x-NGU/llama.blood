@@ -33,6 +33,8 @@ when requesting thinking on Anthropic) to `low`, `medium`, `high`, or `xhigh`. T
 to `high`. Anthropic returns thinking blocks only when requested. GPU memory is needed for the
 15.7 GB model and the KV cache, which grows with `--ctx`, `--tail`, and `--agents`.
 
+See [GGUF speculative decoding](GGUF_SPECULATION.md) for DFlash2 and n-gram options.
+
 ## Kernel checks
 
 ```sh

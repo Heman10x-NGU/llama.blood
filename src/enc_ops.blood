@@ -215,3 +215,69 @@ pub fn OpsPipes.enc_argmax(p: OpsPipes, e: Enc, logits: At, tokens: At, n_rows: 
     e.params(2, [n_vocab, n_rows, 0u32])?
     e.dispatch([n_rows, 1u32, 1u32], [1024u32, 1u32, 1u32])?
 }
+
+
+/// Vulkan-only drafter kernels, opened only when a drafter is loaded.
+@derive(Copy)
+pub struct DFlashPipes { priv conv: Pipe, priv topk16: Pipe, priv select: Pipe, priv attn: Pipe }
+
+pub fn DFlashPipes.open(g: Gpu, s: Shape) -> DFlashPipes needs { GpuSys } fails { GpuError } {
+    let c = s.consts()
+    let r = s.heads / s.kv_heads
+    DFlashPipes {
+        conv: g.pipeline("dflash_conv", c)?,
+        topk16: g.pipeline("topk16", c)?,
+        select: g.pipeline("dflash_select", c)?,
+        attn: g.pipeline("attn_prefill_dflash_r${r}_d${s.head_dim}", c)?,
+    }
+}
+
+/// All query positions can see the entire noise block; preceding context is windowed.
+pub fn DFlashPipes.enc_attn(p: DFlashPipes, e: Enc, s: Shape, a: AttnParams, q: At, k: At, v: At, out: At, n: u32) needs { GpuSys } fails { GpuError } {
+    p.attn.enc_prefill_attention(e, s, a, q, k, v, out, n)?
+}
+
+/// Copies `[n_rows, n_embd]` from `src` into tap slot `tap_idx` of `dst` (`[n_rows, n_taps * n_embd]`).
+pub fn enc_tap_copy(pipe: Pipe, e: Enc, src: At, dst: At, n_rows: u32, n_embd: u32, n_taps: u32, tap_idx: u32) needs { GpuSys } fails { GpuError } {
+    let total = n_rows * n_embd
+    e.pipe(pipe)?
+    e.buf(0, src.buf, src.off)?
+    e.buf(1, dst.buf, dst.off)?
+    e.params(2, [n_rows, n_embd, n_taps, tap_idx])?
+    e.dispatch([(total + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// DFlash2 dynamic grouped depthwise causal conv (kernel_size=2) for `side` (0=in, 1=out).
+pub fn DFlashPipes.enc_dflash_conv(p: DFlashPipes, e: Enc, hidden: At, dyn: At, base: At, out: At, n_rows: u32, n_embd: u32, group_size: u32, side: u32) needs { GpuSys } fails { GpuError } {
+    let total = n_rows * n_embd
+    e.pipe(p.conv)?
+    e.buf(0, hidden.buf, hidden.off)?
+    e.buf(1, dyn.buf, dyn.off)?
+    e.buf(2, base.buf, base.off)?
+    e.buf(3, out.buf, out.off)?
+    e.params(4, [n_rows, n_embd, group_size, side])?
+    e.dispatch([(total + 255) / 256, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// Selects per-row top-k token IDs and logit values from `logits [n_rows, n_vocab]`.
+pub fn DFlashPipes.enc_topk16(p: DFlashPipes, e: Enc, logits: At, out_ids: At, out_vals: At, n_rows: u32, n_vocab: u32, top_k: u32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.topk16)?
+    e.buf(0, logits.buf, logits.off)?
+    e.buf(1, out_ids.buf, out_ids.off)?
+    e.buf(2, out_vals.buf, out_vals.off)?
+    e.params(3, [n_rows, n_vocab, top_k])?
+    e.dispatch([n_rows, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// GPU-resident DFlash2 greedy pairwise selector walk writing `[count, tok0, ...]`.
+pub fn DFlashPipes.enc_dflash_select(p: DFlashPipes, e: Enc, topk_ids: At, topk_vals: At, sel_gate: At, sel_prev: At, sel_next: At, out_toks: At, anchor_tok: u32, n_draft: u32, top_k: u32, rank: u32, p_min: f32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.select)?
+    e.buf(0, topk_ids.buf, topk_ids.off)?
+    e.buf(1, topk_vals.buf, topk_vals.off)?
+    e.buf(2, sel_gate.buf, sel_gate.off)?
+    e.buf(3, sel_prev.buf, sel_prev.off)?
+    e.buf(4, sel_next.buf, sel_next.off)?
+    e.buf(5, out_toks.buf, out_toks.off)?
+    e.params(6, [anchor_tok, n_draft, top_k, rank, p_min.to_bits()])?
+    e.dispatch([1u32, 1u32, 1u32], [256u32, 1u32, 1u32])?
+}
