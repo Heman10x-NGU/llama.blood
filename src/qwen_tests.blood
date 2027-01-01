@@ -134,6 +134,41 @@ priv fn tiny_tensors(mut g: Gg) {
     g.tensor("blk.0.ffn_down.weight", 1, [128u64, 64])
 }
 
+test "Glimmer loads layer gates, post norms, SWA and NoPE from its GGUF" {
+    let g = tiny_keys("muse-glimmer")
+    g.flag("tokenizer.ggml.add_bos_token", false)
+    g.u32s("muse-glimmer.attention.sliding_window", 4)
+    g.u32s("muse-glimmer.context_length", 16)
+    g.f32s("muse-glimmer.rope.freq_base_swa", 500000.0f32)
+    g.f32s("muse-glimmer.logit_scale", 0.25f32)
+    g.f32s("muse-glimmer.final_logit_softcapping", 20.0f32)
+    tiny_tensors(mut g)
+    g.tensor("blk.0.attn_q_norm.weight", 0, [32u64])
+    g.tensor("blk.0.attn_k_norm.weight", 0, [32u64])
+    g.tensor("blk.0.attn_gate.weight", 1, [64u64, 128])
+    g.tensor("blk.0.post_attention_norm.weight", 0, [64u64])
+    g.tensor("blk.0.post_ffw_norm.weight", 0, [64u64])
+    let h = g.head()
+    let fallback = parse_meta(h, h.len() + g.data)?
+    assert fallback.weights.layers[0].is_swa && fallback.weights.layers[0].has_rope
+
+    let wrong = g.clone()
+    wrong.u32s("muse-glimmer.attention.sliding_window_pattern", 4)
+    assert load_error(wrong).contains("want one bool per layer")
+
+    g.key("muse-glimmer.attention.sliding_window_pattern", 9)
+    g.kv.push_u32_le(7)
+    put_u64(mut g.kv, 1)
+    g.kv.push(0u8)
+    let h = g.head()
+    let m = parse_meta(h, h.len() + g.data)?
+    let layer = m.weights.layers[0]
+    assert !layer.is_swa && !layer.has_rope
+    assert layer.attn_gate.n_out == 128 && layer.attn_post_norm.n_in == 64 && layer.ffn_post_norm.n_in == 64
+    assert m.config.embd_rms_norm && !m.config.split_rope && m.config.swa_window == 4 && m.config.rope_base == 500000.0f32
+    assert m.config.logit_scale == 0.25f32 && m.config.final_logit_softcapping == 20.0f32
+}
+
 /// A complete Qwen3 header without BOS.
 priv fn tiny_qwen3() -> Gg {
     let g = tiny_keys("qwen3")
@@ -281,15 +316,15 @@ test "the pre-tokenizer name picks the digit rule, and an unknown one is refused
     let l = try { Tokenizer.from_head(tiny_vocab("llama-bpe", ms))? } catch { GpuError { .. } => { assert false; return } }
     assert q.encode("2026", false) == [50u32, 48, 50, 54]
     assert l.encode("2026", false) == [258u32, 50, 54]
-    assert vocab_error(tiny_vocab("gpt-2", ms)).contains("unsupported pre-tokenizer gpt-2, want llama-bpe, qwen2, or tekken")
+    assert vocab_error(tiny_vocab("gpt-2", ms)).contains("unsupported pre-tokenizer gpt-2, want llama-bpe, qwen2, tekken, inkling2, or gpt-4o")
 }
 
-test "tekken splits at a change to capitals, and leaves digits and contractions apart" {
+test "Tekken and Glimmer split cased words with different digit and contraction rules" {
     let toks: Vec<str> = [byte_text(b) for b in 0u32..256]
-    for t in ["aB", "Ba", "a'", "20", "</s>"] { toks.push(t.clone()) }
+    for t in ["aB", "Ba", "a'", "20", "</s>", "<|eot|>", "<|eom|>"] { toks.push(t.clone()) }
     let types: Vec<u32> = Vec.filled(260, 1u32)
-    types.push(3u32)
-    let cases: Vec<(str, Vec<u32>)> = [("tekken", [97u32, 257, 50, 48, 97, 39, 115]), ("llama-bpe", [256u32, 97, 259, 97, 39, 115])]
+    for _i in 0u32..3 { types.push(3u32) }
+    let cases: Vec<(str, Vec<u32>)> = [("tekken", [97u32, 257, 50, 48, 97, 39, 115]), ("llama-bpe", [256u32, 97, 259, 97, 39, 115]), ("inkling2", [97u32, 257, 259, 258, 115]), ("gpt-4o", [97u32, 257, 259, 258, 115])]
     for (pre, want) in cases {
         let g = Gg.new()
         g.text("tokenizer.ggml.model", "gpt2")
@@ -301,7 +336,8 @@ test "tekken splits at a change to capitals, and leaves digits and contractions 
         g.flag("tokenizer.ggml.add_bos_token", false)
         let t = try { Tokenizer.from_head(g.head())? } catch { GpuError { .. } => { assert false; return } }
         assert t.encode("aBa20a's", false) == want
-        assert t.eog == [260u32]
+        assert t.eog == [260u32, 261]
+        assert !t.is_eog(262)
     }
     let spm = Gg.new()
     spm.text("tokenizer.ggml.model", "llama")

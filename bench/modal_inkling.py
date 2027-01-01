@@ -111,7 +111,7 @@ llama = llama_source.run_function(build_llama, cpu=32, memory=65536, timeout=180
 # The source tree as a mount, so an edit does not rebuild an image.
 dev = base
 for d in ("src", "gate0", "gate1", "server", "tests", "tools", "bench"):
-    dev = dev.add_local_dir(d, f"/src/{d}", ignore=["**/__pycache__", "fixtures", "**/kernels_fatbin.h", "**/kernels.fatbin"])
+    dev = dev.add_local_dir(d, f"/src/{d}", ignore=["**/__pycache__", "fixtures", "**/kernels_fatbin.h", "**/kernels.fatbin", "**/kernels_spv.h"])
 for f in ("package.blood", "workspace.blood", "package.lock"):
     dev = dev.add_local_file(f, f"/src/{f}")
 
