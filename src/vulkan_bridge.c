@@ -53,6 +53,7 @@ typedef enum {
     VK_SH_KV_STORE,
     VK_SH_ELEM,
     VK_SH_ARGMAX,
+    VK_SH_SHORTCONV,
     VK_SH_MM_DEC_Q4_0,
     VK_SH_MM_PRE_Q4_0,
     VK_SH_MM_DEC_Q6_K,
@@ -78,9 +79,15 @@ typedef enum {
     VOP_MM_Q6_K,
     VOP_MM_GENERIC,
     VOP_ATTN_PREFIX,
+    VOP_ATTN_PREFIX_SWA,
     VOP_ATTN_TAIL,
+    VOP_ATTN_TAIL_SWA,
     VOP_ATTN_PREFILL,
+    VOP_ATTN_PREFILL_SWA,
     VOP_ATTN_MERGE,
+    VOP_SHORTCONV_PREFILL,
+    VOP_SHORTCONV_DECODE,
+    VOP_ATTN_HEAD_GATE,
 } vk_op_t;
 
 typedef struct {
@@ -754,8 +761,9 @@ static int32_t vk_library_new(uint64_t dev_h, uint64_t *out_lib) {
         { VK_SH_ROPE_Q,       spv_rope_q,       sizeof spv_rope_q },
         { VK_SH_KV_STORE,     spv_kv_store,     sizeof spv_kv_store },
         { VK_SH_ELEM,         spv_elem,         sizeof spv_elem },
-        { VK_SH_ARGMAX,         spv_argmax,         sizeof spv_argmax },
-        { VK_SH_MM_DEC_Q4_0,    spv_mm_dec_q4_0,    sizeof spv_mm_dec_q4_0 },
+        { VK_SH_ARGMAX,       spv_argmax,       sizeof spv_argmax },
+        { VK_SH_SHORTCONV,    spv_shortconv,    sizeof spv_shortconv },
+        { VK_SH_MM_DEC_Q4_0,  spv_mm_dec_q4_0,  sizeof spv_mm_dec_q4_0 },
         { VK_SH_MM_PRE_Q4_0,    spv_mm_pre_q4_0,    sizeof spv_mm_pre_q4_0 },
         { VK_SH_MM_DEC_Q6_K,    spv_mm_dec_q6_K,    sizeof spv_mm_dec_q6_K },
         { VK_SH_MM_GENERIC,     spv_mm_generic,     sizeof spv_mm_generic },
@@ -789,7 +797,10 @@ static int parse_vk_op(const char *name, vk_op_t *op, vk_shader_id *sh, uint32_t
     if (strcmp(name, "kv_store_split") == 0) { *op = VOP_KV_STORE_SPLIT; *sh = VK_SH_KV_STORE; return 1; }
     if (strcmp(name, "swiglu") == 0)         { *op = VOP_SWIGLU; *sh = VK_SH_ELEM; return 1; }
     if (strcmp(name, "add") == 0)            { *op = VOP_ADD; *sh = VK_SH_ELEM; return 1; }
+    if (strcmp(name, "attn_head_gate") == 0) { *op = VOP_ATTN_HEAD_GATE; *sh = VK_SH_ELEM; return 1; }
     if (strcmp(name, "argmax") == 0)         { *op = VOP_ARGMAX; *sh = VK_SH_ARGMAX; return 1; }
+    if (strcmp(name, "shortconv_prefill") == 0) { *op = VOP_SHORTCONV_PREFILL; *sh = VK_SH_SHORTCONV; return 1; }
+    if (strcmp(name, "shortconv_decode") == 0)  { *op = VOP_SHORTCONV_DECODE; *sh = VK_SH_SHORTCONV; return 1; }
 
     if (strncmp(name, "mul_mm_dec_q4_0_", 16) == 0) { *op = VOP_MM_DEC_Q4_0; *sh = VK_SH_MM_DEC_Q4_0; *ggml_ty = 2; return 1; }
     if (strcmp(name, "mul_mm_pre_q4_0") == 0)       { *op = VOP_MM_PRE_Q4_0; *sh = VK_SH_MM_PRE_Q4_0; *ggml_ty = 2; return 1; }
@@ -801,8 +812,11 @@ static int parse_vk_op(const char *name, vk_op_t *op, vk_shader_id *sh, uint32_t
     if (strncmp(name, "mul_mm_dec_bf16_", 16) == 0 || strcmp(name, "mul_mm_pre_bf16") == 0) { *op = VOP_MM_GENERIC; *sh = VK_SH_MM_GENERIC; *ggml_ty = 30; return 1; }
 
     if (strcmp(name, "attn_merge") == 0)             { *op = VOP_ATTN_MERGE; *sh = VK_SH_ATTN_DECODE; return 1; }
+    if (strncmp(name, "attn_prefix_swa_", 16) == 0)  { *op = VOP_ATTN_PREFIX_SWA; *sh = VK_SH_ATTN_DECODE; return 1; }
     if (strncmp(name, "attn_prefix_", 12) == 0)      { *op = VOP_ATTN_PREFIX; *sh = VK_SH_ATTN_DECODE; return 1; }
+    if (strncmp(name, "attn_tail_swa_", 14) == 0)    { *op = VOP_ATTN_TAIL_SWA; *sh = VK_SH_ATTN_DECODE; return 1; }
     if (strncmp(name, "attn_tail_", 10) == 0)        { *op = VOP_ATTN_TAIL; *sh = VK_SH_ATTN_DECODE; return 1; }
+    if (strncmp(name, "attn_prefill_swa_", 17) == 0) { *op = VOP_ATTN_PREFILL_SWA; *sh = VK_SH_ATTN_PREFILL; return 1; }
     if (strncmp(name, "attn_prefill_", 13) == 0)     { *op = VOP_ATTN_PREFILL; *sh = VK_SH_ATTN_PREFILL; return 1; }
     return 0;
 }
@@ -1041,6 +1055,15 @@ static int32_t vk_enc_dispatch(uint64_t enc_h, uint32_t gx_in, uint32_t gy_in, u
             gx = (count + 255u) / 256u; gy = 1; gz = 1;
             break;
         }
+        case VOP_ATTN_HEAD_GATE: {
+            bi[0] = bind_buf_aligned(d, e->slots[0].buf, e->slots[0].off, &sub[0]);
+            bi[1] = bind_buf_aligned(d, e->slots[1].buf, e->slots[1].off, &sub[1]);
+            uint32_t n = e->slots[2].words[0], heads = e->slots[2].words[1], head_dim = e->slots[2].words[2];
+            pc[0] = 2u; pc[1] = n; pc[2] = heads; pc[3] = head_dim;
+            pc_bytes = 4 * 4;
+            gx = (heads * head_dim + 255u) / 256u; gy = n; gz = 1;
+            break;
+        }
         case VOP_ARGMAX: {
             bi[0] = bind_buf_aligned(d, e->slots[0].buf, e->slots[0].off, &sub[0]);
             bi[1] = bind_buf_aligned(d, e->slots[1].buf, e->slots[1].off, &sub[1]);
@@ -1048,6 +1071,18 @@ static int32_t vk_enc_dispatch(uint64_t enc_h, uint32_t gx_in, uint32_t gy_in, u
             pc[0] = n_vocab; pc[1] = n_rows;
             pc_bytes = 2 * 4;
             gx = n_rows; gy = 1; gz = 1;
+            break;
+        }
+        case VOP_SHORTCONV_PREFILL:
+        case VOP_SHORTCONV_DECODE: {
+            for (int i = 0; i < 4; i++) bi[i] = bind_buf_aligned(d, e->slots[i].buf, e->slots[i].off, &sub[i]);
+            uint32_t n = e->slots[4].words[0], E = e->slots[4].words[1], K = e->slots[4].words[2];
+            pc[0] = (p->op == VOP_SHORTCONV_DECODE) ? 1u : 0u;
+            pc[1] = n; pc[2] = E; pc[3] = K; pc[4] = sub[1] / 4u; pc[5] = sub[2] / 4u;
+            pc_bytes = 6 * 4;
+            gx = (E + 255u) / 256u;
+            gy = (p->op == VOP_SHORTCONV_DECODE) ? n : 1u;
+            gz = 1;
             break;
         }
         case VOP_MM_DEC_Q4_0: {
@@ -1086,17 +1121,19 @@ static int32_t vk_enc_dispatch(uint64_t enc_h, uint32_t gx_in, uint32_t gy_in, u
             gx = (n_out + 3u) / 4u; gy = n_rows; gz = 1;
             break;
         }
-        case VOP_ATTN_PREFILL: {
+        case VOP_ATTN_PREFILL:
+        case VOP_ATTN_PREFILL_SWA: {
             for (int i = 0; i < 4; i++) bi[i] = bind_buf_aligned(d, e->slots[i].buf, e->slots[i].off, &sub[i]);
             const uint32_t *ap = e->slots[4].words;
             uint32_t n = e->slots[5].words[0];
+            uint32_t window = (p->op == VOP_ATTN_PREFILL_SWA) ? e->slots[5].words[1] : 0u;
             pc[0] = p->consts[1]; // heads
             pc[1] = p->consts[2]; // kv_heads
             pc[2] = p->consts[3]; // head_dim
             pc[3] = ap[1];        // prefix_cap
             pc[4] = ap[7];        // pos0
             pc[5] = n;
-            pc[6] = 0u;
+            pc[6] = window;
             pc[7] = ap[6];        // scale_bits
             pc[8] = sub[1] / 2u;  // k_off
             pc[9] = sub[2] / 2u;  // v_off
@@ -1104,25 +1141,30 @@ static int32_t vk_enc_dispatch(uint64_t enc_h, uint32_t gx_in, uint32_t gy_in, u
             gx = p->consts[1]; gy = n; gz = 1;
             break;
         }
-        case VOP_ATTN_PREFIX: {
+        case VOP_ATTN_PREFIX:
+        case VOP_ATTN_PREFIX_SWA: {
             for (int i = 0; i < 5; i++) bi[i] = bind_buf_aligned(d, e->slots[i].buf, e->slots[i].off, &sub[i]);
+            if (p->op == VOP_ATTN_PREFIX_SWA) bi[5] = bind_buf_aligned(d, e->slots[6].buf, e->slots[6].off, &sub[5]);
             const uint32_t *ap = e->slots[5].words;
+            uint32_t window = (p->op == VOP_ATTN_PREFIX_SWA) ? e->slots[7].words[0] : 0u;
             pc[0] = 0u; // mode = prefix
             pc[1] = p->consts[0]; pc[2] = p->consts[1]; pc[3] = p->consts[2]; pc[4] = p->consts[3]; pc[5] = p->consts[4];
             pc[6] = ap[0]; pc[7] = ap[1]; pc[8] = ap[2]; pc[9] = ap[3]; pc[10] = ap[4]; pc[11] = ap[5];
-            pc[12] = ap[6]; pc[13] = 0u; pc[14] = sub[1] / 2u; pc[15] = sub[2] / 2u;
+            pc[12] = ap[6]; pc[13] = window; pc[14] = sub[1] / 2u; pc[15] = sub[2] / 2u;
             pc_bytes = 16 * 4;
             gx = p->consts[1]; gy = p->consts[0]; gz = ap[4];
             break;
         }
-        case VOP_ATTN_TAIL: {
+        case VOP_ATTN_TAIL:
+        case VOP_ATTN_TAIL_SWA: {
             for (int i = 0; i < 5; i++) bi[i] = bind_buf_aligned(d, e->slots[i].buf, e->slots[i].off, &sub[i]);
             bi[5] = bind_buf_aligned(d, e->slots[6].buf, e->slots[6].off, &sub[5]);
             const uint32_t *ap = e->slots[5].words;
+            uint32_t window = (p->op == VOP_ATTN_TAIL_SWA) ? e->slots[7].words[0] : 0u;
             pc[0] = 1u; // mode = tail
             pc[1] = p->consts[0]; pc[2] = p->consts[1]; pc[3] = p->consts[2]; pc[4] = p->consts[3]; pc[5] = p->consts[4];
             pc[6] = ap[0]; pc[7] = ap[1]; pc[8] = ap[2]; pc[9] = ap[3]; pc[10] = ap[4]; pc[11] = ap[5];
-            pc[12] = ap[6]; pc[13] = 0u; pc[14] = sub[1] / 2u; pc[15] = sub[2] / 2u;
+            pc[12] = ap[6]; pc[13] = window; pc[14] = sub[1] / 2u; pc[15] = sub[2] / 2u;
             pc_bytes = 16 * 4;
             gx = p->consts[1]; gy = p->consts[0]; gz = 1;
             break;

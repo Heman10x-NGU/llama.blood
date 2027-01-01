@@ -252,3 +252,143 @@ kernel void attn_merge(
     }
     out[row * width + col] = z > 0.0f ? o / z : float4(0.0f);
 }
+
+// Streaming single-row attention for R query heads over tokens 0..len-1 (shared by SWA prefix, tail, prefill).
+template <uint R, uint D, uint SG>
+static inline void attn_stream_n(const device float *q, const device half *k, const device half *v,
+                                 uint len, float scale, threadgroup float *o, threadgroup float2 *mz,
+                                 uint tid, uint sg, uint lane)
+{
+    constexpr uint W = D / ATTN_SIMD;
+    float qr[R][W], acc[R][W], m[R], z[R];
+    for (uint r = 0; r < R; r++) {
+        m[r] = -FLT_MAX;
+        z[r] = 0.0f;
+        for (uint j = 0; j < W; j++) {
+            qr[r][j] = q[r * D + lane + j * ATTN_SIMD] * scale;
+            acc[r][j] = 0.0f;
+        }
+    }
+    for (uint t = sg; t < len; t += SG) {
+        float kk[W], vv[W];
+        for (uint j = 0; j < W; j++) {
+            kk[j] = float(k[ulong(t) * D + lane + j * ATTN_SIMD]);
+            vv[j] = float(v[ulong(t) * D + lane + j * ATTN_SIMD]);
+        }
+        for (uint r = 0; r < R; r++) {
+            float s = 0.0f;
+            for (uint j = 0; j < W; j++) s += qr[r][j] * kk[j];
+            s = simd_sum(s);
+            if (s > m[r]) {
+                const float f = z[r] > 0.0f ? precise::exp(m[r] - s) : 0.0f;
+                z[r] *= f;
+                for (uint j = 0; j < W; j++) acc[r][j] *= f;
+                m[r] = s;
+            }
+            const float w = precise::exp(s - m[r]);
+            z[r] += w;
+            for (uint j = 0; j < W; j++) acc[r][j] += w * vv[j];
+        }
+    }
+
+    for (uint r = 0; r < R; r++) {
+        for (uint j = 0; j < W; j++) o[(sg * R + r) * D + lane + j * ATTN_SIMD] = acc[r][j];
+        if (lane == 0) mz[sg * R + r] = float2(m[r], z[r]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr uint STEP = SG * ATTN_SIMD;
+    float2 res[(R * D + STEP - 1) / STEP];
+    for (uint i = tid, n = 0; i < R * D; i += STEP, n++) {
+        const uint r = i / D;
+        float top = -FLT_MAX;
+        for (uint s = 0; s < SG; s++) {
+            const float2 x = mz[s * R + r];
+            if (x.y > 0.0f) top = max(top, x.x);
+        }
+        float x = 0.0f, zz = 0.0f;
+        for (uint s = 0; s < SG; s++) {
+            const float2 y = mz[s * R + r];
+            if (y.y > 0.0f) {
+                const float f = precise::exp(y.x - top);
+                x += f * o[s * R * D + i];
+                zz += f * y.y;
+            }
+        }
+        o[i] = x;
+        res[n] = float2(top, zz);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid, n = 0; i < R * D; i += STEP, n++)
+        if (i % D == 0) mz[i / D] = res[n];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Sliding-window prefix attention. Grid: (ceil(FC_ROWS / B), KV heads, n_prefix_parts). Threads: D.
+template <uint B, uint R, uint D>
+[[max_total_threads_per_threadgroup(D)]]
+kernel void attn_prefix_swa(
+    const device float *q [[buffer(0)]],
+    const device half *k [[buffer(1)]],
+    const device half *v [[buffer(2)]],
+    device float *part_o [[buffer(3)]],
+    device float2 *part_ms [[buffer(4)]],
+    constant AttnParams &p [[buffer(5)]],
+    const device uint *tail_len [[buffer(6)]],
+    constant uint &window [[buffer(7)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint SG = D / ATTN_SIMD;
+    const uint a0 = tg.x * B, g = tg.y, part = tg.z;
+    const uint p_start = part * FC_CHUNK;
+    const uint p_end = min(p_start + FC_CHUNK, p.prefix_len);
+    const ulong kv_base = ulong(g) * p.prefix_cap * D;
+    k += kv_base;
+    v += kv_base;
+
+    threadgroup float o[SG * R * D];
+    threadgroup float2 mz[SG * R];
+
+    for (uint bi = 0; bi < B; bi++) {
+        const uint a = a0 + bi;
+        if (a >= FC_ROWS) break;
+        const uint total = p.prefix_len + tail_len[a];
+        const uint min_k = (window > 0 && total > window) ? (total - window) : 0u;
+        const uint k0 = max(p_start, min_k);
+        const ulong row = ulong(a) * FC_HEADS + g * R;
+        const ulong out_row = ulong(part) * FC_ROWS * FC_HEADS + row;
+
+        if (k0 >= p_end) {
+            for (uint i = tid; i < R * D; i += D) part_o[out_row * D + i] = 0.0f;
+            if (tid < R) part_ms[out_row + tid] = float2(as_type<float>(0xFF800000u), 0.0f);
+            continue;
+        }
+        attn_stream_n<R, D, SG>(q + row * D, k + ulong(k0) * D, v + ulong(k0) * D,
+                                p_end - k0, p.scale, o, mz, tid, sg, lane);
+        for (uint i = tid; i < R * D; i += D) part_o[out_row * D + i] = o[i];
+        if (tid < R) {
+            const float2 x = mz[tid];
+            part_ms[out_row + tid] = x.y > 0.0f ? x : float2(as_type<float>(0xFF800000u), 0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+#define ATTN_PREFIX_SWA(B, R, D) \
+    template [[host_name("attn_prefix_swa_b" #B "_r" #R "_d" #D)]] \
+    kernel void attn_prefix_swa<B, R, D>(const device float *, const device half *, const device half *, \
+        device float *, device float2 *, constant AttnParams &, const device uint *, constant uint &, \
+        uint3, uint, uint, uint);
+ATTN_PREFIX_SWA(1, 2, 128)
+ATTN_PREFIX_SWA(1, 3, 64)
+ATTN_PREFIX_SWA(1, 3, 128)
+ATTN_PREFIX_SWA(1, 4, 64)
+ATTN_PREFIX_SWA(1, 4, 128)
+ATTN_PREFIX_SWA(8, 2, 128)
+ATTN_PREFIX_SWA(8, 3, 64)
+ATTN_PREFIX_SWA(8, 3, 128)
+ATTN_PREFIX_SWA(8, 4, 64)
+ATTN_PREFIX_SWA(8, 4, 128)
+#undef ATTN_PREFIX_SWA

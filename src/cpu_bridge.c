@@ -55,9 +55,15 @@ typedef enum {
     OP_MM_F16,
     OP_MM_BF16,
     OP_ATTN_PREFIX,
+    OP_ATTN_PREFIX_SWA,
     OP_ATTN_TAIL,
+    OP_ATTN_TAIL_SWA,
     OP_ATTN_PREFILL,
+    OP_ATTN_PREFILL_SWA,
     OP_ATTN_MERGE,
+    OP_SHORTCONV_PREFILL,
+    OP_SHORTCONV_DECODE,
+    OP_ATTN_HEAD_GATE,
 } cpu_op_t;
 
 // Persistent worker thread pool for parallel kernel execution.
@@ -1031,6 +1037,78 @@ static void exec_attn_merge(const cpu_cmd *cmd) {
     }
 }
 
+static void exec_shortconv_prefill(const cpu_cmd *cmd) {
+    const float *bcx = (const float *)cmd->slots[0].ptr;
+    const float *w = (const float *)cmd->slots[1].ptr;
+    float *state = (float *)cmd->slots[2].ptr; // [d_conv, E]
+    float *out = (float *)cmd->slots[3].ptr;   // [n, E]
+    uint32_t n = cmd->slots[4].words[0];
+    uint32_t E = cmd->slots[4].words[1];
+    uint32_t K = cmd->slots[4].words[2];
+    uint32_t d_conv = K - 1;
+
+    for (uint32_t ch = 0; ch < E; ch++) {
+        float s[16];
+        for (uint32_t j = 0; j < d_conv; j++) s[j] = state[(size_t)j * E + ch];
+        const float *wc = w + (size_t)ch * K;
+        for (uint32_t t = 0; t < n; t++) {
+            const float *row = bcx + (size_t)t * 3 * E;
+            float b = row[ch];
+            float c = row[E + ch];
+            float x = row[2 * E + ch];
+            float bx = b * x;
+            float acc = bx * wc[d_conv];
+            for (uint32_t j = 0; j < d_conv; j++) acc += s[j] * wc[j];
+            out[(size_t)t * E + ch] = c * acc;
+            for (uint32_t j = 0; j + 1 < d_conv; j++) s[j] = s[j + 1];
+            s[d_conv - 1] = bx;
+        }
+        for (uint32_t j = 0; j < d_conv; j++) state[(size_t)j * E + ch] = s[j];
+    }
+}
+
+static void exec_shortconv_decode(const cpu_cmd *cmd) {
+    const float *bcx = (const float *)cmd->slots[0].ptr;
+    const float *w = (const float *)cmd->slots[1].ptr;
+    float *state = (float *)cmd->slots[2].ptr; // [n_rows, d_conv, E]
+    float *out = (float *)cmd->slots[3].ptr;   // [n_rows, E]
+    uint32_t n_rows = cmd->slots[4].words[0];
+    uint32_t E = cmd->slots[4].words[1];
+    uint32_t K = cmd->slots[4].words[2];
+    uint32_t d_conv = K - 1;
+
+    for (uint32_t r = 0; r < n_rows; r++) {
+        const float *row = bcx + (size_t)r * 3 * E;
+        float *st = state + (size_t)r * d_conv * E;
+        float *o = out + (size_t)r * E;
+        for (uint32_t ch = 0; ch < E; ch++) {
+            const float *wc = w + (size_t)ch * K;
+            float b = row[ch], c = row[E + ch], x = row[2 * E + ch];
+            float bx = b * x;
+            float acc = bx * wc[d_conv];
+            for (uint32_t j = 0; j < d_conv; j++) acc += st[(size_t)j * E + ch] * wc[j];
+            o[ch] = c * acc;
+            for (uint32_t j = 0; j + 1 < d_conv; j++) st[(size_t)j * E + ch] = st[(size_t)(j + 1) * E + ch];
+            st[(size_t)(d_conv - 1) * E + ch] = bx;
+        }
+    }
+}
+
+static void exec_attn_head_gate(const cpu_cmd *cmd) {
+    float *att = (float *)cmd->slots[0].ptr;
+    const float *gate = (const float *)cmd->slots[1].ptr;
+    uint32_t n = cmd->slots[2].words[0];
+    uint32_t H = cmd->slots[2].words[1];
+    uint32_t D = cmd->slots[2].words[2];
+    for (uint32_t r = 0; r < n; r++) {
+        for (uint32_t h = 0; h < H; h++) {
+            float g = 1.0f / (1.0f + expf(-gate[(size_t)r * H + h]));
+            float *ap = att + ((size_t)r * H + h) * D;
+            for (uint32_t d = 0; d < D; d++) ap[d] *= g;
+        }
+    }
+}
+
 static void exec_cmd(cpu_dev *dev, const cpu_cmd *cmd) {
     switch (cmd->pipe->op) {
         case OP_EMBED_Q6K: case OP_EMBED_Q4_0: case OP_EMBED_Q4_K:
@@ -1094,7 +1172,8 @@ static void exec_cmd(cpu_dev *dev, const cpu_cmd *cmd) {
             pool_run(&dev->pool, mc.n_out, mm_worker, &mc);
             break;
         }
-        case OP_ATTN_PREFILL: {
+        case OP_ATTN_PREFILL:
+        case OP_ATTN_PREFILL_SWA: {
             const uint32_t *ap = cmd->slots[4].words;
             float scale;
             memcpy(&scale, &ap[6], 4);
@@ -1109,15 +1188,20 @@ static void exec_cmd(cpu_dev *dev, const cpu_cmd *cmd) {
                 .prefix_cap = ap[1],
                 .pos0 = ap[7],
                 .n = cmd->slots[5].words[0],
-                .window = 0,
+                .window = (cmd->pipe->op == OP_ATTN_PREFILL_SWA) ? cmd->slots[5].words[1] : 0,
                 .scale = scale,
             };
             pool_run(&dev->pool, pc.n * pc.heads, prefill_attn_worker, &pc);
             break;
         }
-        case OP_ATTN_PREFIX: exec_attn_prefix(cmd, 0); break;
-        case OP_ATTN_TAIL:   exec_attn_tail(cmd, 0); break;
-        case OP_ATTN_MERGE:  exec_attn_merge(cmd); break;
+        case OP_ATTN_PREFIX:     exec_attn_prefix(cmd, 0); break;
+        case OP_ATTN_PREFIX_SWA: exec_attn_prefix(cmd, 1); break;
+        case OP_ATTN_TAIL:       exec_attn_tail(cmd, 0); break;
+        case OP_ATTN_TAIL_SWA:   exec_attn_tail(cmd, 1); break;
+        case OP_ATTN_MERGE:      exec_attn_merge(cmd); break;
+        case OP_SHORTCONV_PREFILL: exec_shortconv_prefill(cmd); break;
+        case OP_SHORTCONV_DECODE:  exec_shortconv_decode(cmd); break;
+        case OP_ATTN_HEAD_GATE:    exec_attn_head_gate(cmd); break;
     }
 }
 
@@ -1140,6 +1224,9 @@ static int parse_cpu_op(const char *name, cpu_op_t *out_op) {
     if (strcmp(name, "add") == 0)            { *out_op = OP_ADD; return 1; }
     if (strcmp(name, "argmax") == 0)         { *out_op = OP_ARGMAX; return 1; }
     if (strcmp(name, "attn_merge") == 0)     { *out_op = OP_ATTN_MERGE; return 1; }
+    if (strcmp(name, "shortconv_prefill") == 0) { *out_op = OP_SHORTCONV_PREFILL; return 1; }
+    if (strcmp(name, "shortconv_decode") == 0)  { *out_op = OP_SHORTCONV_DECODE; return 1; }
+    if (strcmp(name, "attn_head_gate") == 0)    { *out_op = OP_ATTN_HEAD_GATE; return 1; }
 
     if (strncmp(name, "mul_mm_dec_q4_0_", 16) == 0 || strcmp(name, "mul_mm_pre_q4_0") == 0) { *out_op = OP_MM_Q4_0; return 1; }
     if (strncmp(name, "mul_mm_dec_q4_1_", 16) == 0 || strcmp(name, "mul_mm_pre_q4_1") == 0) { *out_op = OP_MM_Q4_1; return 1; }
@@ -1149,8 +1236,11 @@ static int parse_cpu_op(const char *name, cpu_op_t *out_op) {
     if (strncmp(name, "mul_mm_dec_f16_", 15) == 0  || strcmp(name, "mul_mm_pre_f16") == 0)  { *out_op = OP_MM_F16; return 1; }
     if (strncmp(name, "mul_mm_dec_bf16_", 16) == 0 || strcmp(name, "mul_mm_pre_bf16") == 0) { *out_op = OP_MM_BF16; return 1; }
 
+    if (strncmp(name, "attn_prefix_swa_", 16) == 0)  { *out_op = OP_ATTN_PREFIX_SWA; return 1; }
     if (strncmp(name, "attn_prefix_", 12) == 0)      { *out_op = OP_ATTN_PREFIX; return 1; }
+    if (strncmp(name, "attn_tail_swa_", 14) == 0)    { *out_op = OP_ATTN_TAIL_SWA; return 1; }
     if (strncmp(name, "attn_tail_", 10) == 0)        { *out_op = OP_ATTN_TAIL; return 1; }
+    if (strncmp(name, "attn_prefill_swa_", 17) == 0) { *out_op = OP_ATTN_PREFILL_SWA; return 1; }
     if (strncmp(name, "attn_prefill_", 13) == 0)     { *out_op = OP_ATTN_PREFILL; return 1; }
     return 0;
 }

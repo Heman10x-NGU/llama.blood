@@ -1,0 +1,184 @@
+/// Unit tests for LFM3 tri-hybrid GGUF metadata parsing, lfm2 pre-tokenizer, and ChatStyle.Lfm3.
+namespace bcpp
+
+priv struct LfmGg {
+    kv: Vec<u8>
+    n_kv: u64
+    ti: Vec<u8>
+    n_t: u64
+    data: u64
+}
+
+priv fn lfm_u64(mut b: Vec<u8>, v: u64) {
+    b.push_u32_le((v & 0xFFFF_FFFFu64).to_u32())
+    b.push_u32_le((v >> 32).to_u32())
+}
+
+priv fn lfm_str(mut b: Vec<u8>, s: str) {
+    let raw = std.bytes.of_str(s)
+    lfm_u64(mut b, raw.len())
+    for x in raw { b.push(x) }
+}
+
+priv fn LfmGg.new() -> LfmGg { LfmGg { kv: [], n_kv: 0, ti: [], n_t: 0, data: 0 } }
+
+priv fn LfmGg.key(mut g: LfmGg, key: str, ty: u32) {
+    lfm_str(mut g.kv, key)
+    g.kv.push_u32_le(ty)
+    g.n_kv += 1
+}
+
+priv fn LfmGg.u32s(mut g: LfmGg, key: str, v: u32) { g.key(key, 4); g.kv.push_u32_le(v) }
+priv fn LfmGg.f32s(mut g: LfmGg, key: str, v: f32) { g.key(key, 6); g.kv.push_u32_le(v.to_bits()) }
+priv fn LfmGg.flag(mut g: LfmGg, key: str, v: bool) { g.key(key, 7); g.kv.push(if v { 1u8 } else { 0u8 }) }
+priv fn LfmGg.text(mut g: LfmGg, key: str, v: str) { g.key(key, 8); lfm_str(mut g.kv, v) }
+
+priv fn LfmGg.texts(mut g: LfmGg, key: str, vs: [str]) {
+    g.key(key, 9); g.kv.push_u32_le(8); lfm_u64(mut g.kv, vs.len())
+    for v in vs { lfm_str(mut g.kv, v) }
+}
+
+priv fn LfmGg.i32s(mut g: LfmGg, key: str, vs: [u32]) {
+    g.key(key, 9); g.kv.push_u32_le(5); lfm_u64(mut g.kv, vs.len())
+    for v in vs { g.kv.push_u32_le(v) }
+}
+
+priv fn LfmGg.u32_arr(mut g: LfmGg, key: str, vs: [u32]) {
+    g.key(key, 9); g.kv.push_u32_le(4); lfm_u64(mut g.kv, vs.len())
+    for v in vs { g.kv.push_u32_le(v) }
+}
+
+priv fn LfmGg.bool_arr(mut g: LfmGg, key: str, vs: [bool]) {
+    g.key(key, 9); g.kv.push_u32_le(7); lfm_u64(mut g.kv, vs.len())
+    for v in vs { g.kv.push(if v { 1u8 } else { 0u8 }) }
+}
+
+priv fn LfmGg.tensor(mut g: LfmGg, name: str, ty: u32, dims: [u64]) {
+    lfm_str(mut g.ti, name)
+    g.ti.push_u32_le(dims.len().to_u32())
+    let n: u64 = if ty == 0 { 4 } else { 2 }
+    for d in dims { lfm_u64(mut g.ti, d); n *= d }
+    g.ti.push_u32_le(ty)
+    lfm_u64(mut g.ti, g.data)
+    g.data += (n + 31) & ~31u64
+    g.n_t += 1
+}
+
+priv fn LfmGg.head(g: LfmGg) -> Vec<u8> {
+    let b: Vec<u8> = [71u8, 71, 85, 70] // "GGUF"
+    b.push_u32_le(3)
+    lfm_u64(mut b, g.n_t)
+    lfm_u64(mut b, g.n_kv)
+    for x in g.kv { b.push(x) }
+    for x in g.ti { b.push(x) }
+    while (b.len() & 31) != 0 { b.push(0u8) }
+    b
+}
+
+priv fn lfm3_gguf(l_cache: u32, mismatch_post_norm: bool) -> LfmGg {
+    let g = LfmGg.new()
+    g.text("general.architecture", "lfm3")
+    g.u32s("lfm3.block_count", 3)
+    g.u32s("lfm3.embedding_length", 64)
+    g.u32s("lfm3.feed_forward_length", 128)
+    g.u32s("lfm3.attention.head_count", 4)
+    // Layer 0 = ShortConv (0), Layer 1 = SWA (2), Layer 2 = Global Attn (2)
+    g.u32_arr("lfm3.attention.head_count_kv", [0u32, 2, 2])
+    g.bool_arr("lfm3.attention.sliding_window_pattern", [false, true, false])
+    g.u32s("lfm3.attention.sliding_window", 256)
+    g.u32s("lfm3.attention.key_length", 16)
+    g.u32s("lfm3.shortconv.l_cache", l_cache)
+    g.f32s("lfm3.rope.freq_base", 1_000_000.0f32)
+    g.f32s("lfm3.rope.freq_base_swa", 10_000.0f32)
+    g.f32s("lfm3.attention.layer_norm_rms_epsilon", 1e-5f32)
+    g.u32s("lfm3.context_length", 32768)
+    g.u32s("tokenizer.ggml.bos_token_id", 1)
+    g.u32s("tokenizer.ggml.eos_token_id", 2)
+
+    g.tensor("token_embd.weight", 1, [64, 16])
+    g.tensor("output_norm.weight", 0, [64])
+    g.tensor("rope_freqs.weight", 0, [8])
+    for l in 0u32..3 {
+        let p = "blk.$l."
+        g.tensor("${p}attn_norm.weight", 0, [64])
+        g.tensor("${p}ffn_norm.weight", 0, [64])
+        g.tensor("${p}post_attention_norm.weight", 0, [64])
+        if !(mismatch_post_norm && l == 0) {
+            g.tensor("${p}post_ffw_norm.weight", 0, [64])
+        }
+        g.tensor("${p}ffn_gate.weight", 1, [64, 128])
+        g.tensor("${p}ffn_up.weight", 1, [64, 128])
+        g.tensor("${p}ffn_down.weight", 1, [128, 64])
+        if l == 0 {
+            g.tensor("${p}shortconv.conv.weight", 0, [l_cache.to_u64(), 64])
+            g.tensor("${p}shortconv.in_proj.weight", 1, [64, 192])
+            g.tensor("${p}shortconv.out_proj.weight", 1, [64, 64])
+        } else {
+            g.tensor("${p}attn_q_norm.weight", 0, [16])
+            g.tensor("${p}attn_k_norm.weight", 0, [16])
+            g.tensor("${p}attn_q.weight", 1, [64, 64])
+            g.tensor("${p}attn_k.weight", 1, [64, 32])
+            g.tensor("${p}attn_v.weight", 1, [64, 32])
+            g.tensor("${p}attn_output.weight", 1, [64, 64])
+            g.tensor("${p}attn_gate.weight", 30, [64, 4])
+        }
+    }
+    g
+}
+
+priv fn lfm_byte_text(b: u32) -> str {
+    let plain = (b >= 33 && b < 127) || (b >= 161 && b < 173) || (b >= 174 && b < 256)
+    let cp = if plain { b } else if b < 33 { 256 + b } else if b < 161 { 256 + 33 + (b - 127) } else { 256 + 67 }
+    let out = std.bytes.Bytes.new()
+    if cp < 0x80 { out.push_bytes([cp.to_u8()]) } else { out.push_bytes([(0xC0 | (cp >> 6)).to_u8(), (0x80 | (cp & 0x3F)).to_u8()]) }
+    out.into_str_lossy()
+}
+
+test "LFM3 tri-hybrid GGUF metadata parses ShortConv, SWA, Global Attn, and refuses bad l_cache or half-sandwich norms" {
+    let g_ok = lfm3_gguf(7, false)
+    let h_ok = g_ok.head()
+    let m = try { parse_meta(h_ok, h_ok.len() + g_ok.data)? } catch { GpuError { .. } => { assert false; return } }
+    assert m.config.is_lfm3 && m.config.split_rope
+    assert m.config.n_recr_layers == 1 && m.config.n_attn_layers == 2
+    assert m.config.sliding_window == 256 && m.config.shortconv_l_cache == 7
+    assert m.config.rope_base_swa == 10_000.0f32
+    assert m.weights.layers[0].is_recr && !m.weights.layers[0].is_swa
+    assert !m.weights.layers[1].is_recr && m.weights.layers[1].is_swa && m.weights.layers[1].attn_idx == 0
+    assert !m.weights.layers[2].is_recr && !m.weights.layers[2].is_swa && m.weights.layers[2].attn_idx == 1
+    assert m.weights.layers[0].post_attn_norm.n_in == 64 && m.weights.layers[0].post_ffw_norm.n_in == 64
+
+    let g_bad_lc = lfm3_gguf(1, false)
+    let h_lc = g_bad_lc.head()
+    let e_lc = try { let _x = parse_meta(h_lc, h_lc.len() + g_bad_lc.data)?; "none" } catch { GpuError { message } => message }
+    assert e_lc.contains("shortconv.l_cache")
+
+    let g_bad_sn = lfm3_gguf(7, true)
+    let h_sn = g_bad_sn.head()
+    let e_sn = try { let _x = parse_meta(h_sn, h_sn.len() + g_bad_sn.data)?; "none" } catch { GpuError { message } => message }
+    assert e_sn.contains("post_attention_norm")
+}
+
+test "LFM3 chat style detects <think></think> ChatML and lfm2 pre-tokenizer groups 3 digits" {
+    assert chat_style("<|im_start|>assistant\n<think></think>") == .Some(ChatStyle.Lfm3)
+    assert chat_style_named("lfm3") == .Some(ChatStyle.Lfm3)
+
+    let toks: Vec<str> = [lfm_byte_text(b) for b in 0u32..256]
+    let types: Vec<u32> = Vec.filled(259, 1u32)
+    for t in ["ab", "abc", "20", "<|startoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>"] { toks.push(t.clone()) }
+    for t in [3u32, 3, 3, 4, 4] { types.push(t) }
+    let g = LfmGg.new()
+    g.text("tokenizer.ggml.pre", "lfm2")
+    g.texts("tokenizer.ggml.tokens", toks)
+    g.i32s("tokenizer.ggml.token_type", types)
+    g.texts("tokenizer.ggml.merges", ["a b", "ab c", "2 0"])
+    g.u32s("tokenizer.ggml.bos_token_id", 259)
+    g.u32s("tokenizer.ggml.eos_token_id", 261)
+    g.flag("tokenizer.ggml.add_bos_token", true)
+    let tok = try { Tokenizer.from_head(g.head())? } catch { GpuError { .. } => { assert false; return } }
+    assert tok.max_digits == 3
+    assert tok.encode("2026", false) == [258u32, 50, 54]
+    let ids = try { chat_encode(tok, ChatStyle.Lfm3, [ChatMsg { role: ChatRole.User, text: "ab" }])? } catch { GpuError { .. } => [] }
+    assert ids.len() > 0 && ids[0] == 259u32
+    let nt_ok = try { chat_no_think(tok, ChatStyle.Lfm3, mut ids)?; true } catch { GpuError { .. } => false }
+    assert nt_ok && ids[ids.len() - 2] == 262u32 && ids[ids.len() - 1] == 263u32
+}

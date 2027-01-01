@@ -15,6 +15,7 @@ SHADERS=(
   kv_store
   elem
   argmax
+  shortconv
   mm_dec_q4_0
   mm_pre_q4_0
   mm_dec_q6_K
