@@ -1,0 +1,66 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer XBuf { float x_data[]; };
+layout(set = 0, binding = 1) readonly buffer ResBuf { float res_data[]; };
+layout(set = 0, binding = 2) readonly buffer WBuf { float w_data[]; };
+layout(set = 0, binding = 3) writeonly buffer OutBuf { float out_data[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint n_embd;
+    float eps;
+    uint fused_add;
+    uint x_off;
+    uint res_off;
+    uint w_off;
+    uint out_off;
+} pc;
+
+shared float s_part[32];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.n) return;
+
+    uint base = pc.x_off + row * pc.n_embd;
+    uint rbase = pc.res_off + row * pc.n_embd;
+    uint obase = pc.out_off + row * pc.n_embd;
+
+    float sum = 0.0;
+    if (pc.fused_add != 0u) {
+        for (uint i = tid; i < pc.n_embd; i += 256u) {
+            float v = x_data[base + i] + res_data[rbase + i];
+            x_data[base + i] = v;
+            sum += v * v;
+        }
+    } else {
+        for (uint i = tid; i < pc.n_embd; i += 256u) {
+            float v = x_data[base + i];
+            sum += v * v;
+        }
+    }
+
+    sum = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_part[gl_SubgroupID] = sum;
+    }
+    barrier();
+
+    if (gl_SubgroupID == 0u) {
+        float v = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_part[gl_SubgroupInvocationID] : 0.0;
+        v = subgroupAdd(v);
+        if (gl_SubgroupInvocationID == 0u) {
+            s_part[0] = inversesqrt(v / float(pc.n_embd) + pc.eps);
+        }
+    }
+    barrier();
+
+    float inv = s_part[0];
+    for (uint i = tid; i < pc.n_embd; i += 256u) {
+        out_data[obase + i] = x_data[base + i] * inv * w_data[pc.w_off + i];
+    }
+}

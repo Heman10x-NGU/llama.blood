@@ -1,0 +1,36 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QInBuf { float q_in[]; };
+layout(set = 0, binding = 1) writeonly buffer QOutBuf { float q_out[]; };
+layout(set = 0, binding = 2) readonly buffer InvBuf { float inv_freq[]; };
+layout(set = 0, binding = 3) readonly buffer PosBuf { uint pos_buf[]; };
+
+layout(push_constant) uniform PC {
+    uint n_rows;
+    uint n_heads;
+    uint head_dim;
+    uint split;
+} pc;
+
+void main() {
+    uint half_d = pc.head_dim / 2u;
+    uint gid_x = gl_GlobalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    if (gid_x >= pc.n_heads * half_d || row >= pc.n_rows) return;
+
+    uint h = gid_x / half_d;
+    uint i = gid_x % half_d;
+    uint step = (pc.split != 0u) ? half_d : 1u;
+    uint d = (pc.split != 0u) ? i : (2u * i);
+    uint at = (row * pc.n_heads + h) * pc.head_dim + d;
+
+    float ang = float(pos_buf[row]) * inv_freq[i];
+    float c = cos(ang);
+    float s = sin(ang);
+    float a = q_in[at];
+    float b = q_in[at + step];
+    q_out[at] = a * c - b * s;
+    q_out[at + step] = a * s + b * c;
+}

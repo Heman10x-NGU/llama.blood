@@ -14,10 +14,10 @@ Package {
             frameworks: ["Metal", "Foundation"]
         }
         linux: Link {
-            c_sources: ["cuda_bridge.c"]
+            c_sources: ["linux_bridge.c", "cuda_bridge.c", "cpu_bridge.c", "vulkan_bridge.c"]
             include_dirs: ["."]
-            c_flags: ["-std=gnu23", "-O2", "-Wall", "-Wextra", "-Werror"]
-            libs: ["dl"]
+            c_flags: ["-std=gnu23", "-O3", "-Wall", "-Wextra", "-Werror", "-DBC_CUDA_AS_BACKEND"]
+            libs: ["dl", "m", "pthread"]
         }
         windows: Link {
             c_sources: ["cuda_bridge.c"]

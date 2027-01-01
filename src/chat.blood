@@ -13,6 +13,8 @@ pub enum ChatStyle {
     Mistral
     /// Inkling 2, which ink_chat.blood writes.
     Inkling
+    /// LFM3 ChatML with leading BOS and `<think>`/`<think></think>` control.
+    Lfm3
 }
 
 @derive(Copy, Eq)
@@ -40,11 +42,12 @@ pub struct ChatMsg {
 }
 
 /// What `--chat-template` accepts.
-pub const CHAT_TEMPLATE_NAMES: str = "llama3|chatml|gemma|mistral"
+pub const CHAT_TEMPLATE_NAMES: str = "llama3|chatml|gemma|mistral|lfm3"
 
 /// Picks a style from the text of `tokenizer.chat_template`.
 pub fn chat_style(template: str) -> Option<ChatStyle> {
     if template.contains("<|start_header_id|>") { return .Some(ChatStyle.Llama3) }
+    if template.contains("<|im_start|>") && template.contains("<think></think>") { return .Some(ChatStyle.Lfm3) }
     if template.contains("<|im_start|>") { return .Some(ChatStyle.ChatMl) }
     if template.contains("<start_of_turn>") { return .Some(ChatStyle.Gemma) }
     // Other Mistral templates put spaces around [INST] or use [SYSTEM_PROMPT], which gives other tokens.
@@ -58,6 +61,7 @@ pub fn chat_style_named(name: str) -> Option<ChatStyle> {
     if name == "chatml" { return .Some(ChatStyle.ChatMl) }
     if name == "gemma" { return .Some(ChatStyle.Gemma) }
     if name == "mistral" { return .Some(ChatStyle.Mistral) }
+    if name == "lfm3" { return .Some(ChatStyle.Lfm3) }
     .None
 }
 
@@ -119,10 +123,18 @@ pub fn ChatBuf.mark(mut b: ChatBuf, tok: Tokenizer, name: str) fails { GpuError 
 
 pub fn ChatBuf.text(mut b: ChatBuf, s: str) { b.plain.push(s) }
 
-/// Appends the empty thinking block that Qwen3's template writes for `enable_thinking=false`, so the
+/// Appends the empty thinking block for `enable_thinking=false`, so the
 /// model answers at once. Goes after `chat_encode`.
 pub fn chat_no_think(tok: Tokenizer, style: ChatStyle, mut ids: Vec<u32>) fails { GpuError } {
-    if style != ChatStyle.ChatMl { fail GpuError { message: "--no-think needs a Qwen3 model" } }
+    if style == ChatStyle.Lfm3 {
+        let b = ChatBuf { ids: [], plain: "" }
+        b.mark(tok, "<think>")?
+        b.mark(tok, "</think>")?
+        b.flush(tok)
+        for id in b.ids { ids.push(id) }
+        return
+    }
+    if style != ChatStyle.ChatMl { fail GpuError { message: "--no-think needs a Qwen3 or LFM3 model" } }
     let b = ChatBuf { ids: [], plain: "" }
     b.mark(tok, "<think>")?
     b.text("\n\n")
@@ -208,6 +220,20 @@ pub fn chat_encode_tools(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tool
             b.text("assistant")
             b.mark(tok, "<|end_header_id|>")?
             b.text("\n\n")
+        }
+        .Lfm3 => {
+            b.ids.push(tok.bos)
+            for i in 0u64..msgs.len() {
+                let m = msgs[i]
+                b.mark(tok, "<|im_start|>")?
+                b.text(role_name(m.role))
+                b.text("\n")
+                b.text(m.text)
+                b.mark(tok, "<|im_end|>")?
+                b.text("\n")
+            }
+            b.mark(tok, "<|im_start|>")?
+            b.text("assistant\n")
         }
         .ChatMl => {
             let start: u64 = 0

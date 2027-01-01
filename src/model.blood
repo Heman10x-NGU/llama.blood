@@ -1,9 +1,9 @@
-/// Llama or Qwen3 model: config, the mapped file as one Metal buffer, the GGUF header bytes, and every weight.
+/// Llama, Qwen3, or LFM3 model: config, the mapped file as one GPU buffer, the GGUF header bytes, and every weight.
 namespace bcpp
 
 @derive(Copy)
 pub struct Config {
-    /// Rotate pairs (i, i + D/2), as Qwen files need, in place of (2i, 2i + 1).
+    /// Rotate pairs (i, i + D/2), as Qwen and LFM3 files need, in place of (2i, 2i + 1).
     pub split_rope: bool
     pub layers: u32
     pub n_embd: u32
@@ -19,6 +19,13 @@ pub struct Config {
     pub data_offset: u64
     /// Most tokens the model was trained for, or 0 when the file does not say.
     pub context_length: u32
+    /// LFM3 tri-hybrid fields (0 / false for Llama and Qwen3).
+    pub rope_base_swa: f32 = 0.0f32
+    pub sliding_window: u32 = 0
+    pub shortconv_l_cache: u32 = 0
+    pub n_attn_layers: u32 = 0
+    pub n_recr_layers: u32 = 0
+    pub is_lfm3: bool = false
 }
 
 /// Fails when `prompt` tokens plus `n` new ones do not fit the model's context. A file without a
@@ -32,7 +39,7 @@ pub fn Config.check_context(c: Config, prompt: u64, n: u32) -> () fails { GpuErr
 }
 
 /// The weights of one transformer block. `off` is an absolute byte offset into the model buffer.
-/// An absent tensor has `n_in == 0`: `attn_q_norm` and `attn_k_norm` exist only in Qwen3.
+/// An absent tensor has `n_in == 0`.
 @derive(Copy)
 pub struct Layer {
     pub attn_norm: TensorRef
@@ -46,6 +53,17 @@ pub struct Layer {
     pub ffn_gate: TensorRef
     pub ffn_up: TensorRef
     pub ffn_down: TensorRef
+    /// LFM3 tri-hybrid fields.
+    pub is_recr: bool = false
+    pub is_swa: bool = false
+    pub attn_idx: u32 = 0
+    pub recr_idx: u32 = 0
+    pub post_attn_norm: TensorRef = TensorRef { off: 0, ggml_type: 0, n_in: 0, n_out: 0, row_bytes: 0 }
+    pub post_ffw_norm: TensorRef = TensorRef { off: 0, ggml_type: 0, n_in: 0, n_out: 0, row_bytes: 0 }
+    pub attn_gate: TensorRef = TensorRef { off: 0, ggml_type: 0, n_in: 0, n_out: 0, row_bytes: 0 }
+    pub shortconv_conv: TensorRef = TensorRef { off: 0, ggml_type: 0, n_in: 0, n_out: 0, row_bytes: 0 }
+    pub shortconv_in_proj: TensorRef = TensorRef { off: 0, ggml_type: 0, n_in: 0, n_out: 0, row_bytes: 0 }
+    pub shortconv_out_proj: TensorRef = TensorRef { off: 0, ggml_type: 0, n_in: 0, n_out: 0, row_bytes: 0 }
 }
 
 /// `output` is `token_embd` when the file has no `output.weight`. `rope_freqs` is absent (`n_in == 0`)
@@ -103,6 +121,10 @@ pub fn Model.info_text(m: Model) -> str {
     s.push("layers ${c.layers}\nn_embd ${c.n_embd}\nn_ff ${c.n_ff}\nheads ${c.heads}\nkv_heads ${c.kv_heads}\n")
     s.push("head_dim ${c.head_dim}\nn_vocab ${c.n_vocab}\nbos ${c.bos}\neos ${c.eos}\n")
     s.push("rope_base_bits ${c.rope_base.to_bits()}\nnorm_eps_bits ${c.norm_eps.to_bits()}\ndata_offset ${c.data_offset}\n")
+    if c.is_lfm3 {
+        s.push("arch lfm3\nattn_layers ${c.n_attn_layers}\nshortconv_layers ${c.n_recr_layers}\n")
+        s.push("sliding_window ${c.sliding_window}\nshortconv_l_cache ${c.shortconv_l_cache}\n")
+    }
     s.push("tensors ${m.refs.len()}\n")
     for ty in [0u32, 2u32, 3u32, 14u32, 1u32, 8u32, 12u32, 30u32] {
         let count: u64 = 0

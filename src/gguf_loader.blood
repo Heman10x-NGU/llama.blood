@@ -1,4 +1,4 @@
-/// Reads a GGUF header out of the mapped model buffer and turns it into a Llama or Qwen3 config and weight table.
+/// Reads a GGUF header out of the mapped model buffer and turns it into a Llama, Qwen3, or LFM3 config and weight table.
 namespace bcpp
 
 priv const FIRST_HEAD_BYTES: u64 = 16_777_216
@@ -68,7 +68,7 @@ priv fn type_name(t: u32) -> str {
 /// Types with matrix product kernels.
 priv fn weight_type_ok(t: u32) -> bool { t == 1 || t == 2 || t == 3 || t == 8 || t == 12 || t == 14 || t == 30 }
 
-/// Norms and `rope_freqs` are read as plain floats.
+/// Norms, `rope_freqs`, and `shortconv.conv` are read as plain floats.
 priv fn vector_type_ok(t: u32) -> bool { t == 0 }
 
 priv fn need_weight(index: Map<str, u64>, refs: [TensorRef], name: str, want_in: u32, want_out: u32) -> TensorRef fails { GpuError } {
@@ -82,15 +82,58 @@ priv fn need_weight(index: Map<str, u64>, refs: [TensorRef], name: str, want_in:
     t
 }
 
-priv fn need_vector(index: Map<str, u64>, refs: [TensorRef], name: str, want_in: u32) -> TensorRef fails { GpuError } {
+priv fn need_f32_2d(index: Map<str, u64>, refs: [TensorRef], name: str, want_in: u32, want_out: u32) -> TensorRef fails { GpuError } {
     let t = need_tensor(index, refs, name)?
     if !vector_type_ok(t.ggml_type) {
         fail GpuError { message: "unsupported tensor type ${t.ggml_type} (${type_name(t.ggml_type)}) in $name, want F32" }
     }
-    if t.n_in != want_in || t.n_out != 1 {
-        fail GpuError { message: "unexpected shape [${t.n_in}, ${t.n_out}] for $name, want [$want_in, 1]" }
+    if t.n_in != want_in || t.n_out != want_out {
+        fail GpuError { message: "unexpected shape [${t.n_in}, ${t.n_out}] for $name, want [$want_in, $want_out]" }
     }
     t
+}
+
+priv fn need_vector(index: Map<str, u64>, refs: [TensorRef], name: str, want_in: u32) -> TensorRef fails { GpuError } {
+    need_f32_2d(index, refs, name, want_in, 1)?
+}
+
+/// Reads a per-layer u32 array (or broadcasts a scalar u32) from GGUF metadata.
+priv fn read_u32_per_layer(head: [u8], key: str, n_layers: u32) -> Vec<u32> fails { GpuError } {
+    if gguf.get_u32(head, key) is .Some(v) {
+        return std.Vec.filled(n_layers.to_u64(), v)
+    }
+    let .Some(arr) = gguf.get_array_info(head, key) else {
+        fail GpuError { message: "missing GGUF key $key" }
+    }
+    if (arr.elem_type != .Uint32 && arr.elem_type != .Int32) || arr.count != n_layers.to_u64() {
+        fail GpuError { message: "bad GGUF u32 array $key (count ${arr.count}, want $n_layers)" }
+    }
+    if arr.data_offset + arr.count * 4 > head.len() {
+        fail GpuError { message: "truncated GGUF array $key" }
+    }
+    let out: Vec<u32> = []
+    for i in 0u64..arr.count {
+        out.push(std.bytes.load_u32_le(head, arr.data_offset + i * 4))
+    }
+    out
+}
+
+/// Reads a per-layer bool array from GGUF metadata.
+priv fn read_bool_per_layer(head: [u8], key: str, n_layers: u32) -> Vec<bool> fails { GpuError } {
+    let .Some(arr) = gguf.get_array_info(head, key) else {
+        fail GpuError { message: "missing GGUF key $key" }
+    }
+    if arr.elem_type != .Bool || arr.count != n_layers.to_u64() {
+        fail GpuError { message: "bad GGUF bool array $key (count ${arr.count}, want $n_layers)" }
+    }
+    if arr.data_offset + arr.count > head.len() {
+        fail GpuError { message: "truncated GGUF array $key" }
+    }
+    let out: Vec<bool> = []
+    for i in 0u64..arr.count {
+        out.push(head[arr.data_offset + i] != 0)
+    }
+    out
 }
 
 /// True when the header asks for RoPE scaling, so a missing `rope_freqs.weight` would give wrong
@@ -136,10 +179,12 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let .Some(arch) = gguf.get_str(head, "general.architecture") else {
         fail GpuError { message: "missing GGUF key general.architecture" }
     }
-    if arch != "llama" && arch != "qwen3" { fail GpuError { message: "unsupported architecture $arch, want llama or qwen3" } }
+    if arch != "llama" && arch != "qwen3" && arch != "lfm3" {
+        fail GpuError { message: "unsupported architecture $arch, want llama, qwen3, or lfm3" }
+    }
+    let is_lfm3 = arch == "lfm3"
 
     let names: Vec<str> = []
-    // Tensor name to its place in `refs`.
     let index: Map<str, u64> = Map.new()
     let refs: Vec<TensorRef> = []
     let starts: Vec<u64> = []
@@ -177,7 +222,17 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let n_embd = need_u32(head, "$arch.embedding_length")?
     let n_ff = need_u32(head, "$arch.feed_forward_length")?
     let heads = need_u32(head, "$arch.attention.head_count")?
-    let kv_heads = need_u32(head, "$arch.attention.head_count_kv")?
+    let kv_per_layer = read_u32_per_layer(head, "$arch.attention.head_count_kv", n_layers)?
+    let kv_heads: u32 = 0
+    for kh in kv_per_layer {
+        if kh > 0 {
+            if kv_heads == 0 {
+                kv_heads = kh
+            } else if kv_heads != kh {
+                fail GpuError { message: "variable non-zero KV head counts ($kv_heads vs $kh) are not supported" }
+            }
+        }
+    }
     if heads == 0 || kv_heads == 0 || n_embd == 0 || n_ff == 0 {
         fail GpuError { message: "invalid zero model dimension in GGUF metadata" }
     }
@@ -185,11 +240,21 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
         fail GpuError { message: "head count $heads is not a multiple of the KV head count $kv_heads" }
     }
     let context = gguf.get_u32(head, "$arch.context_length") ?? 0
-    // A window as long as the context never drops a token.
     let window = gguf.get_u32(head, "$arch.attention.sliding_window") ?? 0
-    if window > 0 && (context == 0 || window < context) {
+    if !is_lfm3 && window > 0 && (context == 0 || window < context) {
         fail GpuError { message: "sliding-window attention ($window tokens) is not supported" }
     }
+    let swa_pattern: Vec<bool> = if is_lfm3 {
+        read_bool_per_layer(head, "$arch.attention.sliding_window_pattern", n_layers)?
+    } else {
+        std.Vec.filled(n_layers.to_u64(), false)
+    }
+    let shortconv_l_cache = if is_lfm3 { need_u32(head, "$arch.shortconv.l_cache")? } else { 0u32 }
+    if is_lfm3 && shortconv_l_cache < 2 {
+        fail GpuError { message: "invalid lfm3.shortconv.l_cache $shortconv_l_cache" }
+    }
+    let rope_base_swa = if is_lfm3 { need_f32(head, "$arch.rope.freq_base_swa")? } else { 0.0f32 }
+
     let head_dim = gguf.get_u32(head, "$arch.attention.key_length") ?? (n_embd / heads)
     if head_dim == 0 || head_dim % 2 != 0 {
         fail GpuError { message: "invalid head_dim $head_dim in GGUF metadata" }
@@ -203,7 +268,6 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let kv_dim = kv_dim_u64.to_u32()
 
     let token_embd = need_tensor(index, refs, "token_embd.weight")?
-    // Q4_1 has a matrix product kernel but no embed kernel.
     if !weight_type_ok(token_embd.ggml_type) || token_embd.ggml_type == 3 {
         fail GpuError { message: "token_embd.weight has type ${token_embd.ggml_type} (${type_name(token_embd.ggml_type)}), want F16, Q4_0, Q8_0, Q4_K, Q6_K, or BF16" }
     }
@@ -220,29 +284,80 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let output = if index.contains("output.weight") { need_weight(index, refs, "output.weight", n_embd, n_vocab)? } else { token_embd }
 
     let layers: Vec<Layer> = []
+    let n_attn_layers: u32 = 0
+    let n_recr_layers: u32 = 0
     for l in 0u32..n_layers {
         let p = "blk.$l."
-        layers.push(Layer {
-            attn_norm: need_vector(index, refs, "${p}attn_norm.weight", n_embd)?,
-            attn_q_norm: if arch == "qwen3" { need_vector(index, refs, "${p}attn_q_norm.weight", head_dim)? } else { none },
-            attn_k_norm: if arch == "qwen3" { need_vector(index, refs, "${p}attn_k_norm.weight", head_dim)? } else { none },
-            attn_q: need_weight(index, refs, "${p}attn_q.weight", n_embd, q_dim)?,
-            attn_k: need_weight(index, refs, "${p}attn_k.weight", n_embd, kv_dim)?,
-            attn_v: need_weight(index, refs, "${p}attn_v.weight", n_embd, kv_dim)?,
-            attn_output: need_weight(index, refs, "${p}attn_output.weight", q_dim, n_embd)?,
-            ffn_norm: need_vector(index, refs, "${p}ffn_norm.weight", n_embd)?,
-            ffn_gate: need_weight(index, refs, "${p}ffn_gate.weight", n_embd, n_ff)?,
-            ffn_up: need_weight(index, refs, "${p}ffn_up.weight", n_embd, n_ff)?,
-            ffn_down: need_weight(index, refs, "${p}ffn_down.weight", n_ff, n_embd)?,
-        })
+        let is_recr = kv_per_layer[l.to_u64()] == 0
+        let is_swa = !is_recr && swa_pattern[l.to_u64()]
+        let attn_idx = n_attn_layers
+        let recr_idx = n_recr_layers
+        if is_recr { n_recr_layers += 1 } else { n_attn_layers += 1 }
+
+        let has_post_attn = index.contains("${p}post_attention_norm.weight")
+        let has_post_ffw = index.contains("${p}post_ffw_norm.weight")
+        if has_post_attn != has_post_ffw {
+            fail GpuError { message: "layer $l requires both post_attention_norm and post_ffw_norm or neither" }
+        }
+        let post_attn_norm = if has_post_attn { need_vector(index, refs, "${p}post_attention_norm.weight", n_embd)? } else { none }
+        let post_ffw_norm = if has_post_ffw { need_vector(index, refs, "${p}post_ffw_norm.weight", n_embd)? } else { none }
+
+        if is_recr {
+            layers.push(Layer {
+                attn_norm: need_vector(index, refs, "${p}attn_norm.weight", n_embd)?,
+                attn_q_norm: none,
+                attn_k_norm: none,
+                attn_q: none,
+                attn_k: none,
+                attn_v: none,
+                attn_output: none,
+                ffn_norm: need_vector(index, refs, "${p}ffn_norm.weight", n_embd)?,
+                ffn_gate: need_weight(index, refs, "${p}ffn_gate.weight", n_embd, n_ff)?,
+                ffn_up: need_weight(index, refs, "${p}ffn_up.weight", n_embd, n_ff)?,
+                ffn_down: need_weight(index, refs, "${p}ffn_down.weight", n_ff, n_embd)?,
+                is_recr: true,
+                is_swa: false,
+                attn_idx: 0,
+                recr_idx: recr_idx,
+                post_attn_norm: post_attn_norm,
+                post_ffw_norm: post_ffw_norm,
+                attn_gate: none,
+                shortconv_conv: need_f32_2d(index, refs, "${p}shortconv.conv.weight", shortconv_l_cache, n_embd)?,
+                shortconv_in_proj: need_weight(index, refs, "${p}shortconv.in_proj.weight", n_embd, 3 * n_embd)?,
+                shortconv_out_proj: need_weight(index, refs, "${p}shortconv.out_proj.weight", n_embd, n_embd)?,
+            })
+        } else {
+            layers.push(Layer {
+                attn_norm: need_vector(index, refs, "${p}attn_norm.weight", n_embd)?,
+                attn_q_norm: if arch == "qwen3" || is_lfm3 { need_vector(index, refs, "${p}attn_q_norm.weight", head_dim)? } else { none },
+                attn_k_norm: if arch == "qwen3" || is_lfm3 { need_vector(index, refs, "${p}attn_k_norm.weight", head_dim)? } else { none },
+                attn_q: need_weight(index, refs, "${p}attn_q.weight", n_embd, q_dim)?,
+                attn_k: need_weight(index, refs, "${p}attn_k.weight", n_embd, kv_dim)?,
+                attn_v: need_weight(index, refs, "${p}attn_v.weight", n_embd, kv_dim)?,
+                attn_output: need_weight(index, refs, "${p}attn_output.weight", q_dim, n_embd)?,
+                ffn_norm: need_vector(index, refs, "${p}ffn_norm.weight", n_embd)?,
+                ffn_gate: need_weight(index, refs, "${p}ffn_gate.weight", n_embd, n_ff)?,
+                ffn_up: need_weight(index, refs, "${p}ffn_up.weight", n_embd, n_ff)?,
+                ffn_down: need_weight(index, refs, "${p}ffn_down.weight", n_ff, n_embd)?,
+                is_recr: false,
+                is_swa: is_swa,
+                attn_idx: attn_idx,
+                recr_idx: 0,
+                post_attn_norm: post_attn_norm,
+                post_ffw_norm: post_ffw_norm,
+                attn_gate: if is_lfm3 { need_weight(index, refs, "${p}attn_gate.weight", n_embd, heads)? } else { none },
+                shortconv_conv: none,
+                shortconv_in_proj: none,
+                shortconv_out_proj: none,
+            })
+        }
     }
 
     check_no_overlaps(names, starts, ends)?
 
-    // A file that never adds BOS may leave its ID out (some Qwen3 files do). EOS then fills the unused field.
     let eos = need_u32(head, "tokenizer.ggml.eos_token_id")?
     let config = Config {
-        split_rope: arch == "qwen3",
+        split_rope: arch == "qwen3" || is_lfm3,
         layers: n_layers,
         n_embd: n_embd,
         n_ff: n_ff,
@@ -256,6 +371,12 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
         norm_eps: need_f32(head, "$arch.attention.layer_norm_rms_epsilon")?,
         data_offset: info.data_offset,
         context_length: context,
+        rope_base_swa: rope_base_swa,
+        sliding_window: if is_lfm3 { window } else { 0u32 },
+        shortconv_l_cache: shortconv_l_cache,
+        n_attn_layers: n_attn_layers,
+        n_recr_layers: n_recr_layers,
+        is_lfm3: is_lfm3,
     }
     Meta {
         config: config,

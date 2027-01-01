@@ -1,0 +1,140 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Decode attention kernels:
+//   mode == 0: attn_prefix (+ optional SWA window)
+//   mode == 1: attn_tail (+ optional SWA window)
+//   mode == 2: attn_merge
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer B0 { float b0[]; };
+layout(set = 0, binding = 1) readonly buffer B1 { float16_t b1_h[]; };
+layout(set = 0, binding = 2) readonly buffer B2 { float16_t b2_h[]; };
+layout(set = 0, binding = 3) buffer B3 { float b3[]; };
+layout(set = 0, binding = 4) buffer B4 { vec2 b4_ms[]; };
+layout(set = 0, binding = 5) readonly buffer B5 { uint tail_len[]; };
+
+layout(push_constant) uniform PC {
+    uint mode; // 0 = prefix, 1 = tail, 2 = merge
+    uint rows;
+    uint heads;
+    uint kv_heads;
+    uint head_dim;
+    uint chunk;
+    uint prefix_len;
+    uint prefix_cap;
+    uint tail_cap;
+    uint agent_stride;
+    uint n_prefix_parts;
+    uint n_parts;
+    float scale;
+    uint window;
+    uint k_off;
+    uint v_off;
+} pc;
+
+shared float s_part[32];
+shared float s_dot;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint D = pc.head_dim;
+
+    if (pc.mode == 2u) {
+        // attn_merge: b0 = part_o, b3 = out, b4_ms = part_ms
+        uint row = gl_WorkGroupID.x;
+        uint total_rows = pc.rows * pc.heads;
+        if (row >= total_rows || tid >= D) return;
+        float top = -3.402823466e+38;
+        for (uint i = 0u; i < pc.n_parts; i++) {
+            vec2 mz = b4_ms[i * total_rows + row];
+            if (mz.y > 0.0 && mz.x > top) top = mz.x;
+        }
+        float o = 0.0;
+        float z = 0.0;
+        for (uint i = 0u; i < pc.n_parts; i++) {
+            vec2 mz = b4_ms[i * total_rows + row];
+            if (mz.y > 0.0) {
+                float f = exp(mz.x - top);
+                o += f * b0[(i * total_rows + row) * D + tid];
+                z += f * mz.y;
+            }
+        }
+        b3[row * D + tid] = (z > 0.0) ? (o / z) : 0.0;
+        return;
+    }
+
+    uint h = gl_WorkGroupID.x;
+    uint a = gl_WorkGroupID.y;
+    uint part = (pc.mode == 0u) ? gl_WorkGroupID.z : pc.n_prefix_parts;
+    if (h >= pc.heads || a >= pc.rows) return;
+
+    uint R = pc.heads / pc.kv_heads;
+    uint g = h / R;
+    uint out_row = (part * pc.rows + a) * pc.heads + h;
+
+    uint k_start = 0u;
+    uint k_end = 0u;
+    uint kv_base = 0u;
+
+    if (pc.mode == 0u) {
+        uint p_start = part * pc.chunk;
+        uint p_end = min(p_start + pc.chunk, pc.prefix_len);
+        uint min_k = 0u;
+        if (pc.window > 0u) {
+            uint q_pos = pc.prefix_len + tail_len[a] - 1u;
+            min_k = (q_pos + 1u > pc.window) ? (q_pos + 1u - pc.window) : 0u;
+        }
+        k_start = max(p_start, min_k);
+        k_end = p_end;
+        kv_base = g * pc.prefix_cap * D;
+    } else {
+        uint tlen = tail_len[a];
+        k_start = (pc.window > 0u && tlen > pc.window) ? (tlen - pc.window) : 0u;
+        k_end = tlen;
+        kv_base = a * pc.agent_stride + g * pc.tail_cap * D;
+    }
+
+    if (k_start >= k_end) {
+        if (tid < D) b3[out_row * D + tid] = 0.0;
+        if (tid == 0u) b4_ms[out_row] = vec2(uintBitsToFloat(0xFF800000u), 0.0);
+        return;
+    }
+
+    uint q_base = (a * pc.heads + h) * D;
+    float qv = (tid < D) ? (b0[q_base + tid] * pc.scale) : 0.0;
+    float acc = 0.0;
+    float m = -3.402823466e+38;
+    float z = 0.0;
+
+    for (uint t = k_start; t < k_end; t++) {
+        float kv = (tid < D) ? float(b1_h[pc.k_off + kv_base + t * D + tid]) : 0.0;
+        float dot_val = subgroupAdd(qv * kv);
+        if (gl_SubgroupInvocationID == 0u) s_part[gl_SubgroupID] = dot_val;
+        barrier();
+        if (gl_SubgroupID == 0u) {
+            float v = (gl_SubgroupInvocationID < gl_NumSubgroups) ? s_part[gl_SubgroupInvocationID] : 0.0;
+            v = subgroupAdd(v);
+            if (gl_SubgroupInvocationID == 0u) s_dot = v;
+        }
+        barrier();
+
+        float s = s_dot;
+        if (s > m) {
+            float f = (z > 0.0) ? exp(m - s) : 0.0;
+            z *= f;
+            acc *= f;
+            m = s;
+        }
+        float w = exp(s - m);
+        z += w;
+        if (tid < D) {
+            acc += w * float(b2_h[pc.v_off + kv_base + t * D + tid]);
+        }
+    }
+
+    if (tid < D) b3[out_row * D + tid] = acc;
+    if (tid == 0u) b4_ms[out_row] = vec2(m, z);
+}
