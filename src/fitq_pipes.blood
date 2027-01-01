@@ -1,0 +1,90 @@
+/// Typed encoders for the 6 FITQ 2.0 compute pipelines (shared by Vulkan DP4A and CPU AVX2).
+namespace bcpp
+
+@derive(Copy)
+pub struct FitqPipes {
+    priv rot_a8: Pipe
+    priv unrot_out: Pipe
+    priv mm_dec: Pipe
+    priv mm_pre: Pipe
+    priv embed: Pipe
+    priv decode_u8: Pipe
+}
+
+pub fn FitqPipes.open(g: Gpu, s: Shape) -> FitqPipes needs { GpuSys } fails { GpuError } {
+    let c = s.consts()
+    FitqPipes {
+        rot_a8: g.pipeline("fitq_rot_a8", c)?,
+        unrot_out: g.pipeline("fitq_unrot_out", c)?,
+        mm_dec: g.pipeline("fitq_mm_dec", c)?,
+        mm_pre: g.pipeline("fitq_mm_pre", c)?,
+        embed: g.pipeline("fitq_embed", c)?,
+        decode_u8: g.pipeline("fitq_decode_u8", c)?,
+    }
+}
+
+/// Applies input Sylvester Hadamard rotation (if rot_in > 1) and block-b_a8 dynamic INT8 quantization.
+/// Outputs: x_q [M, K] i8, x_scale [M, K/b_a8] f32, x_bsum [M, K/b_a8] i32, x_wsum [M] f32.
+pub fn FitqPipes.enc_rot_a8(p: FitqPipes, e: Enc, x: At, sign_in: At, x_q: At, x_scale: At, x_bsum: At, x_wsum: At,
+                            m: u32, k: u32, rot_in: u32, b_a8: u32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.rot_a8)?
+    e.buf(0, x.buf, x.off)?
+    e.buf(1, sign_in.buf, sign_in.off)?
+    e.buf(2, x_q.buf, x_q.off)?
+    e.buf(3, x_scale.buf, x_scale.off)?
+    e.buf(4, x_bsum.buf, x_bsum.off)?
+    e.buf(5, x_wsum.buf, x_wsum.off)?
+    e.params(6, [m, k, rot_in, b_a8])?
+    let eff_b = if b_a8 == 0 { k } else { b_a8 }
+    e.dispatch([k / eff_b, m, 1u32], [128u32, 1u32, 1u32])?
+}
+
+/// In-place output Sylvester Hadamard unrotation + out_signs on y [M, N] (no-op when rot_out <= 1).
+pub fn FitqPipes.enc_unrot_out(p: FitqPipes, e: Enc, y: At, out_signs: At, m: u32, n: u32, rot_out: u32) needs { GpuSys } fails { GpuError } {
+    if rot_out <= 1 { return }
+    e.pipe(p.unrot_out)?
+    e.buf(0, y.buf, y.off)?
+    e.buf(1, out_signs.buf, out_signs.off)?
+    e.params(2, [m, n, rot_out])?
+    e.dispatch([n / rot_out, m, 1u32], [128u32, 1u32, 1u32])?
+}
+
+/// FITQ 2.0 factored-centre INT8 matmul (decode GEMV when !pre, tiled 64x64 GEMM when pre).
+pub fn FitqPipes.enc_mm(p: FitqPipes, e: Enc, streams: At, s_row: At, x_q: At, x_scale: At, x_wsum: At, y: At,
+                        m: u32, n: u32, k: u32, code_id: u32, unit_bits: u32, b_a8: u32, pre: bool) needs { GpuSys } fails { GpuError } {
+    e.pipe(if pre { p.mm_pre } else { p.mm_dec })?
+    e.buf(0, streams.buf, streams.off)?
+    e.buf(1, s_row.buf, s_row.off)?
+    e.buf(2, x_q.buf, x_q.off)?
+    e.buf(3, x_scale.buf, x_scale.off)?
+    e.buf(4, x_wsum.buf, x_wsum.off)?
+    e.buf(5, y.buf, y.off)?
+    e.params(6, [m, n, k, code_id, unit_bits, b_a8])?
+    if pre {
+        e.dispatch([(n + 63) / 64, (m + 63) / 64, 1u32], [16u32, 16u32, 1u32])?
+    } else {
+        e.dispatch([(n + 15) / 16, 1u32, 1u32], [128u32, 1u32, 1u32])?
+    }
+}
+
+/// FITQ 2.0 lookup-table embedding (`int8row` when kind_flag == 0, `packedrow` when kind_flag == 1).
+pub fn FitqPipes.enc_embed(p: FitqPipes, e: Enc, tokens: At, data: At, scales: At, out: At,
+                           d: u32, n_rows: u32, kind_flag: u32, code_id: u32, unit_bits: u32, row_words: u32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.embed)?
+    e.buf(0, tokens.buf, tokens.off)?
+    e.buf(1, data.buf, data.off)?
+    e.buf(2, scales.buf, scales.off)?
+    e.buf(3, out.buf, out.off)?
+    e.params(4, [d, n_rows, kind_flag, code_id, unit_bits, row_words])?
+    e.dispatch([(d + 255) / 256, n_rows, 1u32], [256u32, 1u32, 1u32])?
+}
+
+/// Pure-integer FITQ 2.0 ring decoder (u32 words -> u8 q) for conformance verification.
+pub fn FitqPipes.enc_decode_u8(p: FitqPipes, e: Enc, words: At, out_q: At,
+                               n_rings: u32, nvals: u32, code_id: u32, ring_words: u32) needs { GpuSys } fails { GpuError } {
+    e.pipe(p.decode_u8)?
+    e.buf(0, words.buf, words.off)?
+    e.buf(1, out_q.buf, out_q.off)?
+    e.params(2, [n_rings, nvals, code_id, ring_words])?
+    e.dispatch([n_rings, 1u32, 1u32], [64u32, 1u32, 1u32])?
+}

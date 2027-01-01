@@ -22,6 +22,12 @@ SHADERS=(
   mm_generic
   attn_prefill
   attn_decode
+  fitq_rot_a8
+  fitq_unrot_out
+  fitq_mm_dec
+  fitq_mm_pre
+  fitq_embed
+  fitq_decode_u8
 )
 
 TMP_DIR="$(mktemp -d)"

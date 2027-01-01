@@ -1,0 +1,75 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+// FITQ 2.0 in-place output Sylvester Hadamard unrotation + out_signs.
+// One workgroup (128 threads) per (row m, output block b).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer YBuf          { float y[]; };
+layout(set = 0, binding = 1) readonly buffer SBuf { uint out_signs[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint rot_out;
+    uint y_off;    // float offset
+    uint sign_off; // uint offset
+} pc;
+
+shared float sh[256];
+
+void main() {
+    if (pc.rot_out <= 1u) return;
+    uint b = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint nb = pc.N / pc.rot_out;
+    if (m >= pc.M || b >= nb) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint n0 = b * pc.rot_out;
+    uint base = pc.y_off + m * pc.N + n0;
+
+    if (pc.rot_out <= 128u) {
+        if (tid < pc.rot_out) sh[tid] = y[base + tid];
+        barrier();
+        for (uint h = 1u; h < pc.rot_out; h <<= 1u) {
+            float nv = 0.0;
+            if (tid < pc.rot_out) {
+                uint mask = (h << 1u) - 1u;
+                uint loc = tid & mask;
+                nv = (loc < h) ? (sh[tid] + sh[tid + h]) : (sh[tid - h] - sh[tid]);
+            }
+            barrier();
+            if (tid < pc.rot_out) sh[tid] = nv;
+            barrier();
+        }
+        if (tid < pc.rot_out) {
+            float v = sh[tid] * inversesqrt(float(pc.rot_out));
+            uint col = n0 + tid;
+            uint bit = (out_signs[pc.sign_off + (col >> 5u)] >> (col & 31u)) & 1u;
+            y[base + tid] = (bit != 0u) ? -v : v;
+        }
+    } else if (pc.rot_out == 256u) {
+        sh[tid]        = y[base + tid];
+        sh[tid + 128u] = y[base + tid + 128u];
+        barrier();
+        for (uint h = 1u; h < 256u; h <<= 1u) {
+            uint mask = (h << 1u) - 1u;
+            uint loc0 = tid & mask;
+            uint loc1 = (tid + 128u) & mask;
+            float v0 = (loc0 < h) ? (sh[tid] + sh[tid + h]) : (sh[tid - h] - sh[tid]);
+            float v1 = (loc1 < h) ? (sh[tid + 128u] + sh[tid + 128u + h]) : (sh[tid + 128u - h] - sh[tid + 128u]);
+            barrier();
+            sh[tid]        = v0;
+            sh[tid + 128u] = v1;
+            barrier();
+        }
+        float inv = inversesqrt(256.0);
+        for (uint e = 0u; e < 2u; e++) {
+            uint idx = tid + e * 128u;
+            float v = sh[idx] * inv;
+            uint col = n0 + idx;
+            uint bit = (out_signs[pc.sign_off + (col >> 5u)] >> (col & 31u)) & 1u;
+            y[base + idx] = (bit != 0u) ? -v : v;
+        }
+    }
+}

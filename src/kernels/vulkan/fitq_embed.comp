@@ -1,0 +1,129 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+// FITQ 2.0 lookup-table embedding kernel supporting both `int8row` (kind=0) and `packedrow` (kind=1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer TokBuf  { uint tokens[]; };
+layout(set = 0, binding = 1) readonly buffer DataU8  { uint8_t data_u8[]; };
+layout(set = 0, binding = 2) readonly buffer ScBuf   { uint16_t scales[]; };
+layout(set = 0, binding = 3) writeonly buffer OutBuf { float out_f[]; };
+layout(set = 0, binding = 4) readonly buffer DataU32 { uint data_u32[]; };
+
+layout(push_constant) uniform PC {
+    uint d;
+    uint n_rows;
+    uint kind_flag; // 0 = int8row, 1 = packedrow
+    uint code_id;
+    uint unit_bits;
+    uint row_words;
+    uint data_off;   // byte offset (for u8) or u32 offset (for u32)
+    uint scales_off; // u16 offset
+    uint out_off;    // float offset
+} pc;
+
+const uint K0[4] = uint[4](0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u);
+const uint K1[4] = uint[4](0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u);
+
+const uint T_W[15]     = uint[15]( 4u, 6u, 8u,10u,12u,14u,16u,20u,24u,28u,32u,36u,40u,44u,48u);
+const uint T_V[15]     = uint[15](16u,16u, 8u, 8u, 8u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u);
+const uint T_L[15]     = uint[15](32u,32u,32u,32u,32u,32u,32u,32u,32u,24u,32u,32u,32u,24u,32u);
+const uint T_KSC[15]   = uint[15]( 8u,12u, 8u,10u,12u, 7u, 8u,10u, 8u, 6u, 8u,10u, 8u, 6u, 8u);
+const uint T_FB[15]    = uint[15]( 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 2u, 2u, 2u, 3u, 4u, 4u);
+const uint T_SC[15]    = uint[15]( 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 4u, 3u, 3u);
+const uint T_DELTA[15] = uint[15]( 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 8u, 4u, 4u, 4u, 7u, 4u, 4u);
+const uint T_FAM[15]   = uint[15]( 0u, 1u, 2u, 3u, 3u, 3u, 4u, 4u, 3u, 3u, 4u, 4u, 4u, 4u, 5u);
+const float T_CTR[15]  = float[15](1.5,1.0,7.5,15.0,15.0,15.0,22.5,22.5,19.0,21.0,28.5,28.5,114.5,97.5,120.0);
+
+uint extract_state_ring(uint base, uint t, uint ns, uint kSc, uint L) {
+    uint B = ns * kSc;
+    uint Wc = (B + 31u) >> 5u;
+    int s0 = int((t + 1u) * kSc) - int(L);
+    while (s0 < 0) s0 += int(B);
+    uint us0 = uint(s0);
+    if (B == Wc * 32u) {
+        uint j = us0 >> 5u;
+        uint off = us0 & 31u;
+        uint w0 = data_u32[base + j];
+        uint w1 = data_u32[base + ((j + 1u == Wc) ? 0u : (j + 1u))];
+        uint hi = (off == 0u) ? w0 : ((w0 << off) | (w1 >> (32u - off)));
+        return hi >> (32u - L);
+    }
+    uint st = 0u;
+    for (uint i = 0u; i < L; i++) {
+        uint pos = (us0 + i) % B;
+        uint bit = (data_u32[base + (pos >> 5u)] >> (31u - (pos & 31u))) & 1u;
+        st = (st << 1u) | bit;
+    }
+    return st;
+}
+
+uint extract_fine_ring(uint wf_base, uint t, uint fb) {
+    if (fb == 1u) return (data_u32[wf_base + (t >> 3u)] >> (t & 7u)) & 0x01010101u;
+    if (fb == 2u) return (data_u32[wf_base + (t >> 2u)] >> (2u * (t & 3u))) & 0x03030303u;
+    if (fb == 4u) return (data_u32[wf_base + (t >> 1u)] >> (4u * (t & 1u))) & 0x0F0F0F0Fu;
+    if (fb == 3u) {
+        uint g = t >> 3u;
+        uint s = t & 7u;
+        uint b0 = wf_base + 3u * g;
+        if (s == 0u) return data_u32[b0] & 0x07070707u;
+        if (s == 1u) return (data_u32[b0] >> 3u) & 0x07070707u;
+        if (s == 2u) return data_u32[b0 + 1u] & 0x07070707u;
+        if (s == 3u) return (data_u32[b0 + 1u] >> 3u) & 0x07070707u;
+        if (s == 4u) return data_u32[b0 + 2u] & 0x07070707u;
+        if (s == 5u) return (data_u32[b0 + 2u] >> 3u) & 0x07070707u;
+        if (s == 6u) return ((data_u32[b0] >> 6u) & 0x03030303u) | ((data_u32[b0 + 1u] >> 4u) & 0x04040404u);
+        return ((data_u32[b0 + 1u] >> 7u) & 0x01010101u) | ((data_u32[b0 + 2u] >> 5u) & 0x06060606u);
+    }
+    return 0u;
+}
+
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    if (col >= pc.d || row >= pc.n_rows) return;
+    uint tok = tokens[row];
+    float sc = unpackHalf2x16(uint(scales[pc.scales_off + tok])).x;
+
+    if (pc.kind_flag == 0u) {
+        uint u = uint(data_u8[pc.data_off + tok * pc.d + col]);
+        out_f[pc.out_off + row * pc.d + col] = sc * (float(u) - 128.0);
+    } else {
+        uint cid = pc.code_id;
+        uint V = T_V[cid], L = T_L[cid], kSc = T_KSC[cid], fb = T_FB[cid];
+        uint fam = T_FAM[cid], W = T_W[cid];
+        uint piece = col >> 8u;
+        uint in_p = col & 255u;
+        uint nfull = pc.d >> 8u;
+        uint nvals = (piece < nfull) ? 256u : (pc.d & 255u);
+        uint ns = nvals / V;
+        uint Wc = (ns * kSc + 31u) >> 5u;
+        uint ring_base = pc.data_off + tok * pc.row_words + piece * W;
+
+        uint t = in_p / V;
+        uint lane = in_p - t * V;
+        uint qi = lane >> 2u;
+        uint e = lane & 3u;
+
+        uint st = extract_state_ring(ring_base, t, ns, kSc, L);
+        uint ph = t & 3u;
+        uint A = st * K0[ph];
+        uint B = st * K1[ph];
+        uint cw;
+        if (fam == 0u)      cw = (A >> (2u * qi)) & 0x03030303u;
+        else if (fam == 1u) { uint S = A - ((A >> 1u) & 0x55555555u); cw = (S >> (2u * qi)) & 0x03030303u; }
+        else if (fam == 2u) cw = (qi == 0u) ? (A & 0x0F0F0F0Fu) : ((A >> 4u) & 0x0F0F0F0Fu);
+        else if (fam == 3u) { uint X = (qi == 0u) ? A : B; cw = X - 15u * ((X >> 4u) & 0x0F0F0F0Fu); }
+        else if (fam == 4u) cw = (A - 15u * ((A >> 4u) & 0x0F0F0F0Fu)) + (B & 0x0F0F0F0Fu);
+        else                cw = (A - 15u * ((A >> 4u) & 0x0F0F0F0Fu)) + (B - 15u * ((B >> 4u) & 0x0F0F0F0Fu));
+        if (fb > 0u) {
+            uint fw = extract_fine_ring(ring_base + Wc, t, fb);
+            cw = T_SC[cid] * cw + T_DELTA[cid] * fw;
+        }
+        uint qv = (cw >> (8u * e)) & 0xFFu;
+        float unit = uintBitsToFloat(pc.unit_bits);
+        out_f[pc.out_off + row * pc.d + col] = ((float(qv) - T_CTR[cid]) * unit) * sc;
+    }
+}

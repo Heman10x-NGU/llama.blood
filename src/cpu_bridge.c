@@ -18,6 +18,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "bc_backend.h"
+#include "fitq_cpu.h"
 
 enum {
     CPU_DEV = 0xC001,
@@ -64,6 +65,12 @@ typedef enum {
     OP_SHORTCONV_PREFILL,
     OP_SHORTCONV_DECODE,
     OP_ATTN_HEAD_GATE,
+    OP_FITQ_ROT_A8,
+    OP_FITQ_UNROT_OUT,
+    OP_FITQ_MM_DEC,
+    OP_FITQ_MM_PRE,
+    OP_FITQ_EMBED,
+    OP_FITQ_DECODE_U8,
 } cpu_op_t;
 
 // Persistent worker thread pool for parallel kernel execution.
@@ -1202,6 +1209,84 @@ static void exec_cmd(cpu_dev *dev, const cpu_cmd *cmd) {
         case OP_SHORTCONV_PREFILL: exec_shortconv_prefill(cmd); break;
         case OP_SHORTCONV_DECODE:  exec_shortconv_decode(cmd); break;
         case OP_ATTN_HEAD_GATE:    exec_attn_head_gate(cmd); break;
+        case OP_FITQ_ROT_A8: {
+            fitq_rot_a8_ctx_t rc = {
+                .x = (const float *)cmd->slots[0].ptr,
+                .sign_in = (const uint32_t *)cmd->slots[1].ptr,
+                .x_q = (int8_t *)cmd->slots[2].ptr,
+                .x_scale = (float *)cmd->slots[3].ptr,
+                .x_bsum = (int32_t *)cmd->slots[4].ptr,
+                .x_wsum = (float *)cmd->slots[5].ptr,
+                .M = cmd->slots[6].words[0],
+                .K = cmd->slots[6].words[1],
+                .rot_in = cmd->slots[6].words[2],
+                .b_a8 = cmd->slots[6].words[3],
+            };
+            pool_run(&dev->pool, rc.M, fitq_rot_a8_worker, &rc);
+            break;
+        }
+        case OP_FITQ_UNROT_OUT: {
+            fitq_unrot_ctx_t uc = {
+                .y = (float *)cmd->slots[0].ptr,
+                .out_signs = (const uint32_t *)cmd->slots[1].ptr,
+                .M = cmd->slots[2].words[0],
+                .N = cmd->slots[2].words[1],
+                .rot_out = cmd->slots[2].words[2],
+            };
+            uint32_t nblk = uc.rot_out > 1u ? uc.M * (uc.N / uc.rot_out) : 1u;
+            pool_run(&dev->pool, nblk, fitq_unrot_worker, &uc);
+            break;
+        }
+        case OP_FITQ_MM_DEC:
+        case OP_FITQ_MM_PRE: {
+            float unit_f;
+            memcpy(&unit_f, &cmd->slots[6].words[4], 4);
+            fitq_mm_ctx_t mc = {
+                .streams = (const uint32_t *)cmd->slots[0].ptr,
+                .s_row = (const float *)cmd->slots[1].ptr,
+                .x_q = (const int8_t *)cmd->slots[2].ptr,
+                .x_scale = (const float *)cmd->slots[3].ptr,
+                .x_bsum = (const int32_t *)cmd->slots[4].ptr,
+                .y = (float *)cmd->slots[5].ptr,
+                .M = cmd->slots[6].words[0],
+                .N = cmd->slots[6].words[1],
+                .K = cmd->slots[6].words[2],
+                .code_id = cmd->slots[6].words[3],
+                .b_a8 = cmd->slots[6].words[5],
+                .unit = unit_f,
+                .has_avx2 = dev->has_avx2,
+            };
+            uint32_t work = (mc.code_id == FITQ_CODE_PLAIN8) ? mc.N
+                          : (mc.M == 1u ? (((mc.N >> 4u) + 15u) / 16u) : (mc.N >> 4u));
+            pool_run(&dev->pool, work, fitq_mm_worker, &mc);
+            break;
+        }
+        case OP_FITQ_EMBED: {
+            float unit_f;
+            memcpy(&unit_f, &cmd->slots[4].words[4], 4);
+            fitq_embed_cpu(
+                (const uint32_t *)cmd->slots[0].ptr,
+                cmd->slots[1].ptr,
+                (const uint16_t *)cmd->slots[2].ptr,
+                (float *)cmd->slots[3].ptr,
+                cmd->slots[4].words[0],
+                cmd->slots[4].words[1],
+                cmd->slots[4].words[2],
+                cmd->slots[4].words[3],
+                unit_f,
+                cmd->slots[4].words[5]);
+            break;
+        }
+        case OP_FITQ_DECODE_U8: {
+            fitq_decode_u8_cpu(
+                (const uint32_t *)cmd->slots[0].ptr,
+                cmd->slots[1].ptr,
+                cmd->slots[2].words[0],
+                cmd->slots[2].words[1],
+                cmd->slots[2].words[2],
+                cmd->slots[2].words[3]);
+            break;
+        }
     }
 }
 
@@ -1227,6 +1312,12 @@ static int parse_cpu_op(const char *name, cpu_op_t *out_op) {
     if (strcmp(name, "shortconv_prefill") == 0) { *out_op = OP_SHORTCONV_PREFILL; return 1; }
     if (strcmp(name, "shortconv_decode") == 0)  { *out_op = OP_SHORTCONV_DECODE; return 1; }
     if (strcmp(name, "attn_head_gate") == 0)    { *out_op = OP_ATTN_HEAD_GATE; return 1; }
+    if (strcmp(name, "fitq_rot_a8") == 0)       { *out_op = OP_FITQ_ROT_A8; return 1; }
+    if (strcmp(name, "fitq_unrot_out") == 0)    { *out_op = OP_FITQ_UNROT_OUT; return 1; }
+    if (strcmp(name, "fitq_mm_dec") == 0)       { *out_op = OP_FITQ_MM_DEC; return 1; }
+    if (strcmp(name, "fitq_mm_pre") == 0)       { *out_op = OP_FITQ_MM_PRE; return 1; }
+    if (strcmp(name, "fitq_embed") == 0)        { *out_op = OP_FITQ_EMBED; return 1; }
+    if (strcmp(name, "fitq_decode_u8") == 0)    { *out_op = OP_FITQ_DECODE_U8; return 1; }
 
     if (strncmp(name, "mul_mm_dec_q4_0_", 16) == 0 || strcmp(name, "mul_mm_pre_q4_0") == 0) { *out_op = OP_MM_Q4_0; return 1; }
     if (strncmp(name, "mul_mm_dec_q4_1_", 16) == 0 || strcmp(name, "mul_mm_pre_q4_1") == 0) { *out_op = OP_MM_Q4_1; return 1; }

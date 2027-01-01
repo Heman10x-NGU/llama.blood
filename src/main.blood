@@ -11,10 +11,15 @@ priv fn selfcheck() needs { GpuSys, std.sys.Stdio } fails { GpuError } {
     std.sys.Stdio.eprintln("shaders ok, max buffer ${g.info(0)}, page size ${g.info(5)}")
 }
 
-priv fn info(path: str) needs { GpuSys, std.sys.Stdio } fails { GpuError } {
+priv fn info(path: str) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
     let g = Gpu.open()?
-    let m = Model.open(g, path)?
-    let text = m.info_text()
+    let text = if is_fitq_path(path) {
+        let m = FitqModel.open(g, path)?
+        m.info_text()
+    } else {
+        let m = Model.open(g, path)?
+        m.info_text()
+    }
     try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
         std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" }
     }
@@ -65,8 +70,14 @@ priv fn ink_main(args: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Stdio } 
 }
 
 /// Prints the token IDs of the UTF-8 text in `file`, BOS first if the model wants one, as a JSON array on one line.
-priv fn tokenize(model: str, file: str) needs { std.sys.Fs, std.sys.Stdio } fails { GpuError } {
-    let tok = Tokenizer.from_file(model)?
+priv fn tokenize(model: str, file: str) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let tok = if is_fitq_path(model) {
+        let g = Gpu.open()?
+        let m = FitqModel.open(g, model)?
+        Tokenizer.from_hf_json("${m.ck.dir}/tokenizer.json", m.config.bos, m.config.eos, true)?
+    } else {
+        Tokenizer.from_file(model)?
+    }
     let text = try { std.sys.Fs.read_text(file)? } catch {
         std.sys.IoError { .. } => fail GpuError { message: "cannot read $file" },
         std.Malformed { .. } => fail GpuError { message: "$file is not UTF-8" },
@@ -184,26 +195,30 @@ priv fn per_sec(count: u64, ns: u64) -> str {
 }
 
 /// What `generate` was asked to do.
-priv struct GenArgs {
-    model: str
-    file: str
-    prompt: str
-    have_prompt: bool
-    n: u32
-    ignore_eos: bool
-    json: bool
-    chat: bool
-    system: str
-    have_system: bool
-    template: str
-    no_think: bool
-    sp: SampleParams
+pub struct GenArgs {
+    pub model: str
+    pub file: str
+    pub prompt: str
+    pub have_prompt: bool
+    pub n: u32
+    pub ignore_eos: bool
+    pub json: bool
+    pub chat: bool
+    pub system: str
+    pub have_system: bool
+    pub template: str
+    pub no_think: bool
+    pub sp: SampleParams
 }
 
 /// Decodes up to `n` tokens after the prompt and writes each one as it arrives. The prompt minus
 /// its last token is prefilled; the last token is the first decode step's input (PLAN.md section 7, M4).
 /// Plain greedy parameters take the GPU argmax and read no logits back.
 priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    if is_fitq_path(a.model) {
+        fitq_generate(a)?
+        return
+    }
     let g = Gpu.open()?
     let m = Model.open(g, a.model)?
     let tok = Tokenizer.from_head(m.head)?
@@ -396,8 +411,9 @@ priv const USAGE: str = "usage: blood_cpp COMMAND\n  selfcheck                  
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Signals } {
     let args = std.os.args()
     let flag = take_inkling(mut args)
-    // A model directory is an Inkling 2 model, so a directory MODEL needs no `--inkling`.
-    let inkling = inkling_route(args, flag)
+    let is_fitq_cmd = args.len() > 0 && (args[0] == "fitq-check" || args[0] == "fitq-bench" || (args.len() > 1 && is_fitq_path(args[1])))
+    // A model directory is an Inkling 2 model unless it is a FITQ 2.0 checkpoint (`fitq_manifest.json`).
+    let inkling = if is_fitq_cmd { false } else { inkling_route(args, flag) }
     let command = if args.len() > 0 { args[0].clone() } else { "" }
     provide { GpuSys } {
         try {
@@ -414,6 +430,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty,
                 }
                 "generate" => generate_cmd(args)?
                 "agents" => return agents_cmd(args)?
+                "fitq-check" => fitq_check_cmd(args)?
+                "fitq-bench" => fitq_bench_cmd(args)?
                 "help" | "-h" | "--help" => out("$USAGE $SAMPLE_USAGE\n")?
                 "-V" | "--version" => out("blood_cpp $VERSION\n")?
                 _ => fail GpuError { message: "$USAGE $SAMPLE_USAGE" }

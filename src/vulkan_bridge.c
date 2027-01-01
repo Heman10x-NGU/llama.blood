@@ -60,6 +60,10 @@ typedef enum {
     VK_SH_MM_GENERIC,
     VK_SH_ATTN_PREFILL,
     VK_SH_ATTN_DECODE,
+    VK_SH_FITQ_ROT_A8,
+    VK_SH_FITQ_UNROT_OUT,
+    VK_SH_FITQ_EMBED,
+    VK_SH_FITQ_DECODE_U8,
     VK_SH_COUNT,
 } vk_shader_id;
 
@@ -88,6 +92,12 @@ typedef enum {
     VOP_SHORTCONV_PREFILL,
     VOP_SHORTCONV_DECODE,
     VOP_ATTN_HEAD_GATE,
+    VOP_FITQ_ROT_A8,
+    VOP_FITQ_UNROT_OUT,
+    VOP_FITQ_MM_DEC,
+    VOP_FITQ_MM_PRE,
+    VOP_FITQ_EMBED,
+    VOP_FITQ_DECODE_U8,
 } vk_op_t;
 
 typedef struct {
@@ -160,6 +170,7 @@ typedef struct vk_dev {
     VkDeviceSize min_ssbo_align;
     VkDeviceSize max_ssbo_range;
     uint32_t subgroup_size;
+    int has_int_dot;
     uint64_t total_mem;
     _Atomic uint64_t allocated;
     VkDescriptorSetLayout dsl;
@@ -191,6 +202,8 @@ typedef struct {
     atomic_uint refs;
     vk_dev *dev;
     VkPipeline pipelines[VK_SH_COUNT];
+    VkPipeline fitq_dec_pipes[16];
+    VkPipeline fitq_pre_pipes[16];
 } vk_lib_t;
 
 typedef struct {
@@ -323,6 +336,10 @@ static void vk_lib_unref(vk_lib_t *l) {
     for (int i = 0; i < VK_SH_COUNT; i++) {
         if (l->pipelines[i]) l->dev->fn.vkDestroyPipeline(l->dev->device, l->pipelines[i], NULL);
     }
+    for (int i = 0; i < 16; i++) {
+        if (l->fitq_dec_pipes[i]) l->dev->fn.vkDestroyPipeline(l->dev->device, l->fitq_dec_pipes[i], NULL);
+        if (l->fitq_pre_pipes[i]) l->dev->fn.vkDestroyPipeline(l->dev->device, l->fitq_pre_pipes[i], NULL);
+    }
     vk_dev_unref(l->dev);
     free(l);
 }
@@ -433,18 +450,37 @@ static int32_t vk_device_open(uint64_t *out_dev, uint64_t *out_queue) {
     if (qfam == UINT32_MAX) { vk_dev_unref(d); return bc_fail_msg("no Vulkan compute queue family"); }
     d->queue_family = qfam;
 
-    // Query and enable Vulkan 1.1 (16-bit storage) and 1.2 (8-bit storage, int8, float16).
-    VkPhysicalDeviceVulkan12Features f12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
-    VkPhysicalDeviceVulkan11Features f11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &f12 };
-    VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f11 };
+    // Query and enable Vulkan 1.1 (16-bit storage), 1.2 (8-bit storage, int8, float16),
+    // and VK_KHR_shader_integer_dot_product (hardware DP4A for FITQ 2.0).
+    VkPhysicalDeviceShaderIntegerDotProductFeatures fdot = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
+    };
+    VkPhysicalDeviceVulkan12Features f12 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = &fdot,
+    };
+    VkPhysicalDeviceVulkan11Features f11 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+        .pNext = &f12,
+    };
+    VkPhysicalDeviceFeatures2 f2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &f11,
+    };
     d->fn.vkGetPhysicalDeviceFeatures2(d->phys, &f2);
     if (!f11.storageBuffer16BitAccess || !f12.storageBuffer8BitAccess || !f12.shaderFloat16 || !f12.shaderInt8) {
         vk_dev_unref(d);
         return bc_fail_msg("Vulkan device lacks required 8/16-bit storage or float16/int8 compute features");
     }
+    d->has_int_dot = fdot.shaderIntegerDotProduct ? 1 : 0;
 
+    VkPhysicalDeviceShaderIntegerDotProductFeatures end_dot = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
+        .shaderIntegerDotProduct = VK_TRUE,
+    };
     VkPhysicalDeviceVulkan12Features en12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = d->has_int_dot ? &end_dot : NULL,
         .storageBuffer8BitAccess = VK_TRUE,
         .shaderFloat16 = VK_TRUE,
         .shaderInt8 = VK_TRUE,
@@ -454,6 +490,7 @@ static int32_t vk_device_open(uint64_t *out_dev, uint64_t *out_queue) {
         .pNext = &en12,
         .storageBuffer16BitAccess = VK_TRUE,
     };
+    static const char *const dev_exts[1] = { "VK_KHR_shader_integer_dot_product" };
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -466,6 +503,8 @@ static int32_t vk_device_open(uint64_t *out_dev, uint64_t *out_queue) {
         .pNext = &en11,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
+        .enabledExtensionCount = d->has_int_dot ? 1u : 0u,
+        .ppEnabledExtensionNames = d->has_int_dot ? dev_exts : NULL,
     };
     r = d->fn.vkCreateDevice(d->phys, &dci, NULL, &d->device);
     if (r != VK_SUCCESS) { vk_dev_unref(d); return vk_fail("vkCreateDevice", r); }
@@ -719,7 +758,8 @@ static int32_t vk_buffer_copy(uint64_t dst_h, uint64_t doff, uint64_t src_h, uin
     return 0;
 }
 
-static int32_t vk_make_pipeline(vk_dev *d, const uint32_t *code, size_t code_bytes, VkPipeline *out_pipe) {
+static int32_t vk_make_pipeline_spec(vk_dev *d, const uint32_t *code, size_t code_bytes,
+                                     const VkSpecializationInfo *spec, VkPipeline *out_pipe) {
     VkShaderModuleCreateInfo smci = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         .codeSize = code_bytes,
@@ -736,12 +776,38 @@ static int32_t vk_make_pipeline(vk_dev *d, const uint32_t *code, size_t code_byt
             .stage = VK_SHADER_STAGE_COMPUTE_BIT,
             .module = mod,
             .pName = "main",
+            .pSpecializationInfo = spec,
         },
         .layout = d->pipe_layout,
     };
     r = d->fn.vkCreateComputePipelines(d->device, VK_NULL_HANDLE, 1, &cpci, NULL, out_pipe);
     d->fn.vkDestroyShaderModule(d->device, mod, NULL);
     if (r != VK_SUCCESS) return vk_fail("vkCreateComputePipelines", r);
+    return 0;
+}
+
+static int32_t vk_make_pipeline(vk_dev *d, const uint32_t *code, size_t code_bytes, VkPipeline *out_pipe) {
+    return vk_make_pipeline_spec(d, code, code_bytes, NULL, out_pipe);
+}
+
+static int32_t vk_get_fitq_mm_pipe(vk_lib_t *l, int is_pre, uint32_t code_id, VkPipeline *out_pipe) {
+    if (code_id >= 16u) return bc_fail_msg("invalid FITQ code_id");
+    if (!l->dev->has_int_dot) return bc_fail_msg("Vulkan device lacks VK_KHR_shader_integer_dot_product for FITQ 2.0");
+    VkPipeline *slot = is_pre ? &l->fitq_pre_pipes[code_id] : &l->fitq_dec_pipes[code_id];
+    if (*slot == VK_NULL_HANDLE) {
+        VkSpecializationMapEntry entry = { .constantID = 0u, .offset = 0u, .size = sizeof(uint32_t) };
+        VkSpecializationInfo spec = {
+            .mapEntryCount = 1u,
+            .pMapEntries = &entry,
+            .dataSize = sizeof(uint32_t),
+            .pData = &code_id,
+        };
+        const uint32_t *spv = is_pre ? spv_fitq_mm_pre : spv_fitq_mm_dec;
+        size_t sz = is_pre ? sizeof spv_fitq_mm_pre : sizeof spv_fitq_mm_dec;
+        int32_t rc = vk_make_pipeline_spec(l->dev, spv, sz, &spec, slot);
+        if (rc != 0) return rc;
+    }
+    *out_pipe = *slot;
     return 0;
 }
 
@@ -764,11 +830,15 @@ static int32_t vk_library_new(uint64_t dev_h, uint64_t *out_lib) {
         { VK_SH_ARGMAX,       spv_argmax,       sizeof spv_argmax },
         { VK_SH_SHORTCONV,    spv_shortconv,    sizeof spv_shortconv },
         { VK_SH_MM_DEC_Q4_0,  spv_mm_dec_q4_0,  sizeof spv_mm_dec_q4_0 },
-        { VK_SH_MM_PRE_Q4_0,    spv_mm_pre_q4_0,    sizeof spv_mm_pre_q4_0 },
-        { VK_SH_MM_DEC_Q6_K,    spv_mm_dec_q6_K,    sizeof spv_mm_dec_q6_K },
-        { VK_SH_MM_GENERIC,     spv_mm_generic,     sizeof spv_mm_generic },
+        { VK_SH_MM_PRE_Q4_0,  spv_mm_pre_q4_0,  sizeof spv_mm_pre_q4_0 },
+        { VK_SH_MM_DEC_Q6_K,  spv_mm_dec_q6_K,  sizeof spv_mm_dec_q6_K },
+        { VK_SH_MM_GENERIC,   spv_mm_generic,   sizeof spv_mm_generic },
         { VK_SH_ATTN_PREFILL,   spv_attn_prefill,   sizeof spv_attn_prefill },
         { VK_SH_ATTN_DECODE,    spv_attn_decode,    sizeof spv_attn_decode },
+        { VK_SH_FITQ_ROT_A8,    spv_fitq_rot_a8,    sizeof spv_fitq_rot_a8 },
+        { VK_SH_FITQ_UNROT_OUT, spv_fitq_unrot_out, sizeof spv_fitq_unrot_out },
+        { VK_SH_FITQ_EMBED,     spv_fitq_embed,     sizeof spv_fitq_embed },
+        { VK_SH_FITQ_DECODE_U8, spv_fitq_decode_u8, sizeof spv_fitq_decode_u8 },
     };
     for (int i = 0; i < VK_SH_COUNT; i++) {
         if (vk_make_pipeline(d, table[i].code, table[i].bytes, &l->pipelines[table[i].id]) != 0) {
@@ -801,6 +871,12 @@ static int parse_vk_op(const char *name, vk_op_t *op, vk_shader_id *sh, uint32_t
     if (strcmp(name, "argmax") == 0)         { *op = VOP_ARGMAX; *sh = VK_SH_ARGMAX; return 1; }
     if (strcmp(name, "shortconv_prefill") == 0) { *op = VOP_SHORTCONV_PREFILL; *sh = VK_SH_SHORTCONV; return 1; }
     if (strcmp(name, "shortconv_decode") == 0)  { *op = VOP_SHORTCONV_DECODE; *sh = VK_SH_SHORTCONV; return 1; }
+    if (strcmp(name, "fitq_rot_a8") == 0)       { *op = VOP_FITQ_ROT_A8; *sh = VK_SH_FITQ_ROT_A8; return 1; }
+    if (strcmp(name, "fitq_unrot_out") == 0)    { *op = VOP_FITQ_UNROT_OUT; *sh = VK_SH_FITQ_UNROT_OUT; return 1; }
+    if (strcmp(name, "fitq_mm_dec") == 0)       { *op = VOP_FITQ_MM_DEC; *sh = VK_SH_FITQ_ROT_A8; return 1; }
+    if (strcmp(name, "fitq_mm_pre") == 0)       { *op = VOP_FITQ_MM_PRE; *sh = VK_SH_FITQ_ROT_A8; return 1; }
+    if (strcmp(name, "fitq_embed") == 0)        { *op = VOP_FITQ_EMBED; *sh = VK_SH_FITQ_EMBED; return 1; }
+    if (strcmp(name, "fitq_decode_u8") == 0)    { *op = VOP_FITQ_DECODE_U8; *sh = VK_SH_FITQ_DECODE_U8; return 1; }
 
     if (strncmp(name, "mul_mm_dec_q4_0_", 16) == 0) { *op = VOP_MM_DEC_Q4_0; *sh = VK_SH_MM_DEC_Q4_0; *ggml_ty = 2; return 1; }
     if (strcmp(name, "mul_mm_pre_q4_0") == 0)       { *op = VOP_MM_PRE_Q4_0; *sh = VK_SH_MM_PRE_Q4_0; *ggml_ty = 2; return 1; }
@@ -1181,6 +1257,75 @@ static int32_t vk_enc_dispatch(uint64_t enc_h, uint32_t gx_in, uint32_t gy_in, u
             pc[12] = ap[6]; pc[13] = 0u; pc[14] = 0u; pc[15] = 0u;
             pc_bytes = 16 * 4;
             gx = p->consts[0] * p->consts[1]; gy = 1; gz = 1;
+            break;
+        }
+        case VOP_FITQ_ROT_A8: {
+            for (int i = 0; i < 6; i++) bi[i] = bind_buf_aligned(d, e->slots[i].buf, e->slots[i].off, &sub[i]);
+            uint32_t M = e->slots[6].words[0], K = e->slots[6].words[1];
+            uint32_t rot_in = e->slots[6].words[2], b_a8 = e->slots[6].words[3];
+            uint32_t eff_b = (b_a8 == 0u) ? K : b_a8;
+            pc[0] = M; pc[1] = K; pc[2] = rot_in; pc[3] = b_a8;
+            pc[4] = sub[0] / 4u; pc[5] = sub[1] / 4u; pc[6] = sub[2] / 4u;
+            pc[7] = sub[3] / 4u; pc[8] = sub[4] / 4u; pc[9] = sub[5] / 4u;
+            pc_bytes = 10 * 4;
+            gx = K / eff_b; gy = M; gz = 1;
+            break;
+        }
+        case VOP_FITQ_UNROT_OUT: {
+            bi[0] = bind_buf_aligned(d, e->slots[0].buf, e->slots[0].off, &sub[0]);
+            bi[1] = bind_buf_aligned(d, e->slots[1].buf, e->slots[1].off, &sub[1]);
+            uint32_t M = e->slots[2].words[0], N = e->slots[2].words[1], rot_out = e->slots[2].words[2];
+            if (rot_out <= 1u) return 0;
+            pc[0] = M; pc[1] = N; pc[2] = rot_out; pc[3] = sub[0] / 4u; pc[4] = sub[1] / 4u;
+            pc_bytes = 5 * 4;
+            gx = N / rot_out; gy = M; gz = 1;
+            break;
+        }
+        case VOP_FITQ_MM_DEC:
+        case VOP_FITQ_MM_PRE: {
+            for (int i = 0; i < 6; i++) bi[i] = bind_buf_aligned(d, e->slots[i].buf, e->slots[i].off, &sub[i]);
+            uint32_t M = e->slots[6].words[0], N = e->slots[6].words[1], K = e->slots[6].words[2];
+            uint32_t code_id = e->slots[6].words[3], unit_bits = e->slots[6].words[4], b_a8 = e->slots[6].words[5];
+            int is_pre = (p->op == VOP_FITQ_MM_PRE) ? 1 : 0;
+            int32_t rc = vk_get_fitq_mm_pipe(p->lib, is_pre, code_id, &vpipe);
+            if (rc != 0) return rc;
+            pc[0] = M; pc[1] = N; pc[2] = K; pc[3] = code_id; pc[4] = unit_bits; pc[5] = b_a8;
+            pc[6] = sub[0] / 4u; pc[7] = sub[1] / 4u; pc[8] = sub[2] / 4u;
+            pc[9] = sub[3] / 4u; pc[10] = sub[4] / 4u; pc[11] = sub[5] / 4u;
+            pc_bytes = 12 * 4;
+            if (is_pre) {
+                gx = (N + 63u) / 64u; gy = (M + 63u) / 64u; gz = 1;
+            } else {
+                gx = (N + 15u) / 16u; gy = 1; gz = 1;
+            }
+            break;
+        }
+        case VOP_FITQ_EMBED: {
+            bi[0] = bind_buf_aligned(d, e->slots[0].buf, e->slots[0].off, &sub[0]);
+            bi[1] = bind_buf_aligned(d, e->slots[1].buf, e->slots[1].off, &sub[1]);
+            bi[2] = bind_buf_aligned(d, e->slots[2].buf, e->slots[2].off, &sub[2]);
+            bi[3] = bind_buf_aligned(d, e->slots[3].buf, e->slots[3].off, &sub[3]);
+            bi[4] = bi[1];
+            uint32_t dim = e->slots[4].words[0], n_rows = e->slots[4].words[1];
+            uint32_t kind_flag = e->slots[4].words[2], code_id = e->slots[4].words[3];
+            uint32_t unit_bits = e->slots[4].words[4], rw = e->slots[4].words[5];
+            pc[0] = dim; pc[1] = n_rows; pc[2] = kind_flag; pc[3] = code_id;
+            pc[4] = unit_bits; pc[5] = rw;
+            pc[6] = (kind_flag == 0u) ? sub[1] : (sub[1] / 4u);
+            pc[7] = sub[2] / 2u; pc[8] = sub[3] / 4u;
+            pc_bytes = 9 * 4;
+            gx = (dim + 255u) / 256u; gy = n_rows; gz = 1;
+            break;
+        }
+        case VOP_FITQ_DECODE_U8: {
+            bi[0] = bind_buf_aligned(d, e->slots[0].buf, e->slots[0].off, &sub[0]);
+            bi[1] = bind_buf_aligned(d, e->slots[1].buf, e->slots[1].off, &sub[1]);
+            uint32_t n_rings = e->slots[2].words[0], nvals = e->slots[2].words[1];
+            uint32_t code_id = e->slots[2].words[2], rw = e->slots[2].words[3];
+            pc[0] = n_rings; pc[1] = nvals; pc[2] = code_id; pc[3] = rw;
+            pc[4] = sub[0] / 4u; pc[5] = sub[1];
+            pc_bytes = 6 * 4;
+            gx = n_rings; gy = 1; gz = 1;
             break;
         }
     }

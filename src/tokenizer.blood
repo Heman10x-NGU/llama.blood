@@ -266,7 +266,10 @@ pub fn Tokenizer.from_json(path: str) -> Tokenizer needs { std.sys.Fs } fails { 
             let id = f.value.as_u64()?
             let bytes: Vec<u8> = []
             if id > 1_000_000 || !push_raw(std.bytes.of_str(json_text(f.key_raw)?), false, mut bytes) { fail GpuError { message: "token $id is outside the GPT-2 byte alphabet" } }
-            while tok.vocab.len() <= id { tok.vocab.push([]) }
+            if tok.vocab.len() <= id {
+                tok.vocab.reserve(id + 1 - tok.vocab.len())
+                while tok.vocab.len() <= id { tok.vocab.push([]) }
+            }
             tok.rank.insert(bytes.clone(), id.to_u32())
             tok.vocab[id] = move bytes
         }
@@ -274,7 +277,10 @@ pub fn Tokenizer.from_json(path: str) -> Tokenizer needs { std.sys.Fs } fails { 
         while added.next_elem()? is .Some(x) {
             let id = x.field("id")?.as_u64()?
             if id > 1_000_000 { fail GpuError { message: "$path has a bad token ID" } }
-            while tok.vocab.len() <= id { tok.vocab.push([]) }
+            if tok.vocab.len() <= id {
+                tok.vocab.reserve(id + 1 - tok.vocab.len())
+                while tok.vocab.len() <= id { tok.vocab.push([]) }
+            }
             tok.vocab[id] = std.bytes.of_str(x.field("content")?.as_str()?)
             tok.special.push(id.to_u32())
         }
@@ -307,6 +313,71 @@ pub fn Tokenizer.from_json(path: str) -> Tokenizer needs { std.sys.Fs } fails { 
     tok.eos = eos
     tok.bos = eos
     tok.eog.push(eos)
+    tok
+}
+
+/// Reads a Hugging Face byte-level BPE `tokenizer.json` (e.g. LFM3 / Llama-3 style) for FITQ 2.0 checkpoints.
+pub fn Tokenizer.from_hf_json(path: str, bos: u32, eos: u32, add_bos: bool) -> Tokenizer needs { std.sys.Fs } fails { GpuError } {
+    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail GpuError { message: "cannot read $path" } }
+    let tok = Tokenizer { rank: Map.new(), vocab: [], special: [], bos: bos, eos: eos, add_bos: add_bos, max_digits: 3, eog: [], cased: false, cased_suffix: false }
+    try {
+        let c = std.json.Cursor.new(data)
+        let model = c.field("model")?
+        if model.field("type")?.as_str()? != "BPE" { fail GpuError { message: "$path is not a BPE tokenizer" } }
+        let words = model.field("vocab")?
+        while words.next_field()? is .Some(f) {
+            let id = f.value.as_u64()?
+            let bytes: Vec<u8> = []
+            if id > 1_000_000 || !push_raw(std.bytes.of_str(json_text(f.key_raw)?), false, mut bytes) { fail GpuError { message: "token $id is outside the GPT-2 byte alphabet" } }
+            if tok.vocab.len() <= id {
+                tok.vocab.reserve(id + 1 - tok.vocab.len())
+                while tok.vocab.len() <= id { tok.vocab.push([]) }
+            }
+            tok.rank.insert(bytes.clone(), id.to_u32())
+            tok.vocab[id] = move bytes
+        }
+        let added = c.field("added_tokens")?
+        while added.next_elem()? is .Some(x) {
+            let id = x.field("id")?.as_u64()?
+            if id > 1_000_000 { fail GpuError { message: "$path has a bad token ID" } }
+            if tok.vocab.len() <= id {
+                tok.vocab.reserve(id + 1 - tok.vocab.len())
+                while tok.vocab.len() <= id { tok.vocab.push([]) }
+            }
+            tok.vocab[id] = std.bytes.of_str(x.field("content")?.as_str()?)
+            tok.special.push(id.to_u32())
+        }
+        let merges = model.field("merges")?
+        let last: u32 = 0
+        let k: u64 = 0
+        let key: Vec<u8> = []
+        while merges.next_elem()? is .Some(m) {
+            key.clear()
+            let pair = m
+            while pair.next_elem()? is .Some(part) {
+                if !push_raw(std.bytes.of_str(json_text(part.as_str_raw()?)?), false, mut key) { fail GpuError { message: "merge $k is outside the GPT-2 byte alphabet" } }
+            }
+            let .Some(id) = tok.rank.lookup(key) else { fail GpuError { message: "merge $k makes a token the vocabulary lacks" } }
+            if id < last { fail GpuError { message: "merge $k is out of token ID order" } }
+            last = id
+            k += 1
+        }
+    } catch {
+        std.json.Bad { .. } => fail GpuError { message: "$path is not a tokenizer.json" },
+        std.Malformed { .. } => fail GpuError { message: "$path is not UTF-8" },
+        GpuError { message } => fail GpuError { message },
+    }
+    for b in 0u32..256 {
+        let one: Vec<u8> = [b.to_u8()]
+        if !tok.rank.contains(one) { fail GpuError { message: "byte $b has no token" } }
+    }
+    tok.eog.push(eos)
+    for name in eog_names() {
+        if tok.special_id(name) is .Some(id) {
+            if !tok.eog.contains(id) { tok.eog.push(id) }
+        }
+    }
+    tok.eog.sort()
     tok
 }
 

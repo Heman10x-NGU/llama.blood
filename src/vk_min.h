@@ -117,6 +117,7 @@ typedef void (VKAPI_PTR *PFN_vkInternalFreeNotification)(void*, size_t, VkIntern
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES (1000094000)
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES (49)
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES (51)
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES (1000280000)
 #define VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU (1)
 #define VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU (2)
 #define VK_QUEUE_COMPUTE_BIT (0x00000002)
@@ -443,6 +444,11 @@ typedef struct VkPhysicalDeviceVulkan12Features {
     VkBool32           shaderOutputLayer;
     VkBool32           subgroupBroadcastDynamicId;
 } VkPhysicalDeviceVulkan12Features;
+typedef struct VkPhysicalDeviceShaderIntegerDotProductFeatures {
+    VkStructureType    sType;
+    void*              pNext;
+    VkBool32           shaderIntegerDotProduct;
+} VkPhysicalDeviceShaderIntegerDotProductFeatures;
 typedef struct VkPhysicalDeviceMemoryProperties {
     uint32_t        memoryTypeCount;
     VkMemoryType    memoryTypes[VK_MAX_MEMORY_TYPES];
