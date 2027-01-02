@@ -138,15 +138,23 @@ priv fn flag_u32(flag: str, v: str) -> u32 fails { GpuError } {
 /// Applies `flag v` when `flag` is a sampling flag, and returns whether it was one.
 pub fn SampleFlags.take(mut f: SampleFlags, flag: str, v: str) -> bool fails { GpuError } {
     if flag == "--temp" {
-        f.p.temperature = flag_f32(flag, v)?
+        let x = flag_f32(flag, v)?
+        if x < 0.0f32 { fail GpuError { message: "--temp must be 0 or more, got $v" } }
+        f.p.temperature = x
     } else if flag == "--top-k" {
         f.p.top_k = flag_u32(flag, v)?
     } else if flag == "--top-p" {
-        f.p.top_p = flag_f32(flag, v)?
+        let x = flag_f32(flag, v)?
+        if x < 0.0f32 || x > 1.0f32 { fail GpuError { message: "--top-p must be from 0 to 1, got $v" } }
+        f.p.top_p = x
     } else if flag == "--min-p" {
-        f.p.min_p = flag_f32(flag, v)?
+        let x = flag_f32(flag, v)?
+        if x < 0.0f32 || x > 1.0f32 { fail GpuError { message: "--min-p must be from 0 to 1, got $v" } }
+        f.p.min_p = x
     } else if flag == "--repeat-penalty" {
-        f.p.repeat_penalty = flag_f32(flag, v)?
+        let x = flag_f32(flag, v)?
+        if x <= 0.0f32 { fail GpuError { message: "--repeat-penalty must be greater than 0, got $v" } }
+        f.p.repeat_penalty = x
     } else if flag == "--repeat-last-n" {
         f.p.repeat_last_n = flag_u32(flag, v)?
     } else if flag == "--seed" {

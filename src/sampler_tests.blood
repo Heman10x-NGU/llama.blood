@@ -195,3 +195,18 @@ test "the penalty skips unknown ids and keeps bans" {
     let d = t.dist(mut big)?
     assert d.len() == 1 && d[0].id == 0 && d[0].p == 1.0f32
 }
+
+test "SampleFlags.take rejects out-of-range sampling flags" {
+    let f = SampleFlags.new(llama_defaults())
+    for pair in [("--temp", "-0.1"), ("--top-p", "-0.1"), ("--top-p", "1.5"), ("--min-p", "-0.1"), ("--min-p", "1.1"), ("--repeat-penalty", "0"), ("--repeat-penalty", "-1")] {
+        let ok = try {
+            let _ = f.take(pair.0, pair.1)?
+            true
+        } catch { GpuError { .. } => false }
+        assert !ok
+    }
+    assert f.take("--temp", "0")?
+    assert f.take("--top-p", "1.0")?
+    assert f.take("--min-p", "0.0")?
+    assert f.take("--repeat-penalty", "1.1")?
+}
