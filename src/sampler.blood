@@ -145,6 +145,12 @@ priv fn softmax(mut c: Vec<Cand>, temperature: f32) {
 /// The tokens that survive every filter, best first, with probabilities above 0 that sum to 1.
 pub fn Sampler.dist(s: Sampler, mut logits: Vec<f32>) -> Vec<Cand> fails { GpuError } {
     let p = s.params
+    if !std.f32.is_finite(p.temperature) || !std.f32.is_finite(p.top_p) || !std.f32.is_finite(p.min_p) || !std.f32.is_finite(p.repeat_penalty) {
+        fail GpuError { message: "sampling parameters must be finite" }
+    }
+    if p.repeat_penalty <= 0.0f32 {
+        fail GpuError { message: "repeat_penalty must be greater than 0, got ${p.repeat_penalty}" }
+    }
     let n = logits.len()
     if n == 0 { fail GpuError { message: "the sampler got no logits" } }
     for i in 0u64..n {
