@@ -180,9 +180,9 @@ pub fn chat_encode_tools(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tool
                         b.mark(tok, "<|start_header_id|>")?
                         b.text("assistant")
                         b.mark(tok, "<|end_header_id|>")?
-                        b.text("\n\n{\"name\": \"")
-                        b.text(c.name)
-                        b.text("\", \"parameters\": ")
+                        b.text("\n\n{\"name\": ")
+                        b.text(json_quote(c.name))
+                        b.text(", \"parameters\": ")
                         b.text(c.args)
                         b.text("}")
                         b.mark(tok, "<|eot_id|>")?
@@ -260,9 +260,9 @@ pub fn chat_encode_tools(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tool
                 for k in 0u64..m.calls.len() {
                     if k > 0 || !m.text.is_empty() { b.text("\n") }
                     b.mark(tok, "<tool_call>")?
-                    b.text("\n{\"name\": \"")
-                    b.text(m.calls[k].name)
-                    b.text("\", \"arguments\": ")
+                    b.text("\n{\"name\": ")
+                    b.text(json_quote(m.calls[k].name))
+                    b.text(", \"arguments\": ")
                     b.text(m.calls[k].args)
                     b.text("}\n")
                     b.mark(tok, "</tool_call>")?

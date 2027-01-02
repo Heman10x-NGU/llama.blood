@@ -195,3 +195,43 @@ test "a tool list and tool turns follow each template" {
         assert chat_encode_tools(tok, ChatStyle.Llama3, msgs[0..1], [])? == chat_encode(tok, ChatStyle.Llama3, msgs[0..1])?
     }
 }
+
+priv fn byte_tok_for_chat_test() -> Tokenizer {
+    let rank: Map<Vec<u8>, u32> = Map.new()
+    let vocab: Vec<Vec<u8>> = []
+    for b in 0u32..256 {
+        let one: Vec<u8> = [b.to_u8()]
+        rank.insert(one.clone(), b)
+        vocab.push(one)
+    }
+    let tok = Tokenizer {
+        rank: rank, vocab: vocab, special: [], bos: 256, eos: 257,
+        add_bos: false, max_digits: 3, eog: [257],
+    }
+    for name in ["<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>", "<|im_start|>", "<|im_end|>"] {
+        let id = tok.vocab.len().to_u32()
+        tok.vocab.push(std.bytes.of_str(name))
+        tok.special.push(id)
+    }
+    with_tool_markers(mut tok)
+    tok
+}
+
+test "tool call names are JSON-escaped in ChatML and Llama 3 templates" {
+    let tok = byte_tok_for_chat_test()
+    let tricky = "f\", \"x\": \"y\\z"
+    let msgs: Vec<ChatMsg> = [
+        msg(ChatRole.User, "Hi"),
+        ChatMsg { role: ChatRole.Assistant, text: "", calls: [ChatCall { name: tricky, args: "{}" }] },
+    ]
+    let qt = chat_text(tok, chat_encode_tools(tok, ChatStyle.ChatMl, msgs, ["T1"])?)
+    assert qt.contains("{\"name\": \"f\\\", \\\"x\\\": \\\"y\\\\z\", \"arguments\": {}}")
+    let lt = chat_text(tok, chat_encode_tools(tok, ChatStyle.Llama3, msgs, ["T1"])?)
+    assert lt.contains("{\"name\": \"f\\\", \\\"x\\\": \\\"y\\\\z\", \"parameters\": {}}")
+    let normal_msgs: Vec<ChatMsg> = [
+        msg(ChatRole.User, "Hi"),
+        ChatMsg { role: ChatRole.Assistant, text: "", calls: [ChatCall { name: "f", args: "{}" }] },
+    ]
+    assert chat_text(tok, chat_encode_tools(tok, ChatStyle.ChatMl, normal_msgs, ["T1"])?).contains("{\"name\": \"f\", \"arguments\": {}}")
+    assert chat_text(tok, chat_encode_tools(tok, ChatStyle.Llama3, normal_msgs, ["T1"])?).contains("{\"name\": \"f\", \"parameters\": {}}")
+}
