@@ -1,4 +1,4 @@
-/// Reads a GGUF header out of the mapped model buffer and turns it into a Llama or Qwen3 config and weight table.
+/// Reads a GGUF header out of the mapped model buffer and turns it into a Llama, Qwen3, or Muse Glimmer config and weight table.
 namespace bcpp
 
 priv const FIRST_HEAD_BYTES: u64 = 16_777_216
@@ -66,7 +66,7 @@ priv fn type_name(t: u32) -> str {
 }
 
 /// Types with matrix product kernels.
-priv fn weight_type_ok(t: u32) -> bool { t == 1 || t == 2 || t == 3 || t == 8 || t == 12 || t == 14 || t == 30 }
+priv fn weight_type_ok(t: u32) -> bool { t == 1 || t == 2 || t == 3 || t == 8 || (t >= 11 && t <= 14) || t == 30 }
 
 /// Norms and `rope_freqs` are read as plain floats.
 priv fn vector_type_ok(t: u32) -> bool { t == 0 }
@@ -74,7 +74,7 @@ priv fn vector_type_ok(t: u32) -> bool { t == 0 }
 priv fn need_weight(index: Map<str, u64>, refs: [TensorRef], name: str, want_in: u32, want_out: u32) -> TensorRef fails { GpuError } {
     let t = need_tensor(index, refs, name)?
     if !weight_type_ok(t.ggml_type) {
-        fail GpuError { message: "unsupported tensor type ${t.ggml_type} (${type_name(t.ggml_type)}) in $name, want F16, Q4_0, Q4_1, Q8_0, Q4_K, Q6_K, or BF16" }
+        fail GpuError { message: "unsupported tensor type ${t.ggml_type} (${type_name(t.ggml_type)}) in $name, want F16, Q4_0, Q4_1, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, or BF16" }
     }
     if t.n_in != want_in || t.n_out != want_out {
         fail GpuError { message: "unexpected shape [${t.n_in}, ${t.n_out}] for $name, want [$want_in, $want_out]" }
@@ -103,6 +103,20 @@ priv fn needs_rope_freqs(head: [u8], arch: str, rope_base: f32) -> bool {
     }
     if gguf.find_kv(head, "$arch.rope.scale_linear") is .Some(_) { return true }
     arch == "llama" && rope_base == 500000.0f32 && (gguf.get_u32(head, "llama.context_length") ?? 0) > 8192
+}
+
+/// The layers of a Muse Glimmer whose tokens see only a sliding window. Without a list in the file, all but every fourth.
+priv fn window_layers(head: [u8], arch: str, n_layers: u32) -> Vec<bool> fails { GpuError } {
+    // One rotation serves all layers.
+    if gguf.get_f32(head, "$arch.rope.freq_base_swa") is .Some(b) {
+        if b != need_f32(head, "$arch.rope.freq_base")? { fail GpuError { message: "$arch.rope.freq_base_swa differs from $arch.rope.freq_base, which is not supported" } }
+    }
+    let key = "$arch.attention.sliding_window_pattern"
+    if gguf.find_kv(head, key) is .None { return [l % 4 != 3 for l in 0u32..n_layers] }
+    let bad = "bad $key, want one bool for each of the $n_layers layers"
+    let .Some(a) = gguf.get_array_info(head, key) else { fail GpuError { message: bad } }
+    if a.elem_type != .Bool || a.count != n_layers.to_u64() || a.data_offset > head.len() || a.count > head.len() - a.data_offset { fail GpuError { message: bad } }
+    [head[a.data_offset + l.to_u64()] != 0 for l in 0u32..n_layers]
 }
 
 priv fn check_no_overlaps(names: [str], starts: [u64], ends: [u64]) -> () fails { GpuError } {
@@ -136,7 +150,8 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let .Some(arch) = gguf.get_str(head, "general.architecture") else {
         fail GpuError { message: "missing GGUF key general.architecture" }
     }
-    if arch != "llama" && arch != "qwen3" { fail GpuError { message: "unsupported architecture $arch, want llama or qwen3" } }
+    let glimmer = arch == "muse-glimmer"
+    if arch != "llama" && arch != "qwen3" && !glimmer { fail GpuError { message: "unsupported architecture $arch, want llama, qwen3, or muse-glimmer" } }
 
     let names: Vec<str> = []
     // Tensor name to its place in `refs`.
@@ -148,7 +163,7 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     while it.next(head) is .Some(t) {
         let .Some(name) = t.name.to_str(head) else { fail GpuError { message: "tensor name is not UTF-8" } }
         if !weight_type_ok(t.elem_type) && !vector_type_ok(t.elem_type) {
-            fail GpuError { message: "unsupported tensor type ${t.elem_type} (${type_name(t.elem_type)}) in $name, want F32, F16, Q4_0, Q4_1, Q8_0, Q4_K, Q6_K, or BF16" }
+            fail GpuError { message: "unsupported tensor type ${t.elem_type} (${type_name(t.elem_type)}) in $name, want F32, F16, Q4_0, Q4_1, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, or BF16" }
         }
         if t.n_dims == 0 || t.n_dims > 4 {
             fail GpuError { message: "unsupported tensor rank ${t.n_dims} in $name" }
@@ -187,7 +202,7 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let context = gguf.get_u32(head, "$arch.context_length") ?? 0
     // A window as long as the context never drops a token.
     let window = gguf.get_u32(head, "$arch.attention.sliding_window") ?? 0
-    if window > 0 && (context == 0 || window < context) {
+    if window > 0 && (context == 0 || window < context) && !glimmer {
         fail GpuError { message: "sliding-window attention ($window tokens) is not supported" }
     }
     let head_dim = gguf.get_u32(head, "$arch.attention.key_length") ?? (n_embd / heads)
@@ -205,7 +220,7 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let token_embd = need_tensor(index, refs, "token_embd.weight")?
     // Q4_1 has a matrix product kernel but no embed kernel.
     if !weight_type_ok(token_embd.ggml_type) || token_embd.ggml_type == 3 {
-        fail GpuError { message: "token_embd.weight has type ${token_embd.ggml_type} (${type_name(token_embd.ggml_type)}), want F16, Q4_0, Q8_0, Q4_K, Q6_K, or BF16" }
+        fail GpuError { message: "token_embd.weight has type ${token_embd.ggml_type} (${type_name(token_embd.ggml_type)}), want F16, Q4_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, or BF16" }
     }
     if token_embd.n_in != n_embd || token_embd.n_out == 0 {
         fail GpuError { message: "unexpected shape [${token_embd.n_in}, ${token_embd.n_out}] for token_embd.weight, want [$n_embd, >0]" }
@@ -219,13 +234,15 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
     let output_norm = need_vector(index, refs, "output_norm.weight", n_embd)?
     let output = if index.contains("output.weight") { need_weight(index, refs, "output.weight", n_embd, n_vocab)? } else { token_embd }
 
+    let windowed = if glimmer { window_layers(head, arch, n_layers)? } else { [] }
+    let qk_norm = glimmer || arch == "qwen3"
     let layers: Vec<Layer> = []
     for l in 0u32..n_layers {
         let p = "blk.$l."
         layers.push(Layer {
             attn_norm: need_vector(index, refs, "${p}attn_norm.weight", n_embd)?,
-            attn_q_norm: if arch == "qwen3" { need_vector(index, refs, "${p}attn_q_norm.weight", head_dim)? } else { none },
-            attn_k_norm: if arch == "qwen3" { need_vector(index, refs, "${p}attn_k_norm.weight", head_dim)? } else { none },
+            attn_q_norm: if qk_norm { need_vector(index, refs, "${p}attn_q_norm.weight", head_dim)? } else { none },
+            attn_k_norm: if qk_norm { need_vector(index, refs, "${p}attn_k_norm.weight", head_dim)? } else { none },
             attn_q: need_weight(index, refs, "${p}attn_q.weight", n_embd, q_dim)?,
             attn_k: need_weight(index, refs, "${p}attn_k.weight", n_embd, kv_dim)?,
             attn_v: need_weight(index, refs, "${p}attn_v.weight", n_embd, kv_dim)?,
@@ -234,6 +251,11 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
             ffn_gate: need_weight(index, refs, "${p}ffn_gate.weight", n_embd, n_ff)?,
             ffn_up: need_weight(index, refs, "${p}ffn_up.weight", n_embd, n_ff)?,
             ffn_down: need_weight(index, refs, "${p}ffn_down.weight", n_ff, n_embd)?,
+            attn_gate: if glimmer { need_weight(index, refs, "${p}attn_gate.weight", n_embd, q_dim)? } else { none },
+            attn_post_norm: if glimmer { need_vector(index, refs, "${p}post_attention_norm.weight", n_embd)? } else { none },
+            ffn_post_norm: if glimmer { need_vector(index, refs, "${p}post_ffw_norm.weight", n_embd)? } else { none },
+            window: if glimmer && windowed[l.to_u64()] { window } else { 0u32 },
+            rotated: !glimmer || windowed[l.to_u64()],
         })
     }
 
@@ -256,6 +278,9 @@ pub fn parse_meta(head: [u8], file_len: u64) -> Meta fails { GpuError } {
         norm_eps: need_f32(head, "$arch.attention.layer_norm_rms_epsilon")?,
         data_offset: info.data_offset,
         context_length: context,
+        glimmer: glimmer,
+        logit_scale: if glimmer { need_f32(head, "$arch.logit_scale")? } else { 1.0f32 },
+        logit_cap: if glimmer { gguf.get_f32(head, "$arch.final_logit_softcapping") ?? 0.0f32 } else { 0.0f32 },
     }
     Meta {
         config: config,

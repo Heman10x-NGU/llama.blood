@@ -36,6 +36,8 @@ test "chat style is detected from the template text" {
     assert chat_style("{{- \"[INST] \" + text + \"[/INST]\" }}") is .None
     assert chat_style("{{- \"[SYSTEM_PROMPT]\" + sys }}{{- \"[INST]\" + text }}") is .None
     assert chat_style_named("chatml") is .Some(ChatStyle.ChatMl)
+    assert chat_style("{{- '<|start|>assistant to=self<|message|>' -}}") is .Some(ChatStyle.Glimmer)
+    assert chat_style_named("glimmer") is .Some(ChatStyle.Glimmer)
     assert chat_style_named("mistral") is .Some(ChatStyle.Mistral)
     assert chat_style_named("alpaca") is .None
 }

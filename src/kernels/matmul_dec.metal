@@ -35,6 +35,10 @@ static inline half2 mm_code4(uint v, half bias) { return as_type<half2>((v & 0x0
 // Two 6-bit codes v at bits 4..9 and 20..25 to v - 32.
 static inline half2 mm_code6(uint v) { return as_type<half2>((v & 0x03F003F0u) | 0x54005400u) - 96.0h; }
 
+// Codes of 3 and 5 bits, one per byte of c, to v - 4 and v. Takes bytes 0 and 2. For bytes 1 and 3, pass c >> 8.
+static inline half2 mm_code3(uint c) { return as_type<half2>(((c << 7) & 0x03800380u) | 0x48004800u) - 12.0h; }
+static inline half2 mm_code5(uint c) { return as_type<half2>(((c << 5) & 0x03E003E0u) | 0x50005000u) - 32.0h; }
+
 // Four words of 6-bit codes, one code per byte, for k offsets 0, 32, 64, and 96. `a` and `b` are
 // the words at lo[i] and lo[i + 32], and `hi` is the word at hi[i].
 static inline uint4 mm_codes6(uint a, uint b, uint hi) {
@@ -367,6 +371,142 @@ struct MmQ4K {
     }
 };
 
+// Q5_K: 176 bytes per 256 weights. d @0, dmin @2, scales[12] @4, the fifth bits[32] @16, low codes[128] @48. Scales and
+// low codes are as in Q4_K. Bit j of fifth-bit byte i is for weight i of run j, and a run has 32 weights.
+struct MmQ5K {
+    static constexpr constant uint BLOCK = 176;
+    // The codes of run j in one byte each, from the word of low codes that runs j and j ^ 1 share.
+    static uint codes(uint low, uint high, uint j) { return ((low >> (4 * (j & 1))) & 0x0F0F0F0Fu) | (((high >> j) & 0x01010101u) << 4); }
+    template <uint NB, uint NF>
+    static void run(const device uchar *w, uint row_bytes, const device float *x, uint n_in, uint k0, uint k1, uint2 pos, thread float2 (&acc)[NB][NF]) {
+        const simdgroup_half8x8 ones = make_filled_simdgroup_matrix<half, 8, 8>(1.0h);
+        for (uint k = k0; k < k1; k += 128) {
+            const uint h = k / 128 % 2;
+            const device uchar *b0 = w + pos.x * row_bytes + k / 256 * BLOCK;
+            float4 ls[NF], lm[NF];
+            uint2 high[NF];
+            for (uint f = 0; f < NF; f++) {
+                const device uchar *b = b0 + f * 8 * row_bytes;
+                const uint2 sm = MmQ4K::scales(b, h);
+                ls[f] = float4(as_type<uchar4>(sm.x)) * mm_half(b);
+                lm[f] = float4(as_type<uchar4>(sm.y)) * mm_half(b + 2);
+                high[f] = uint2(mm_u32(b + 16 + 4 * pos.y), mm_u32(b + 32 + 4 * pos.y));
+            }
+            for (uint s = 0; s < 4; s++) {
+                const uint j = 4 * h + s;
+                float2 xv[NB][4], sx[NB];
+                for (uint n = 0; n < NB; n++) {
+                    const MmX8 xt(x + n * 8 * n_in, n_in, pos);
+                    xt.load(k + 32 * s, xv[n]);
+                    xt.load(k + 32 * s + 16, xv[n] + 2);
+                    simdgroup_float8x8 t;
+                    simdgroup_multiply(t, ones, mm_tile<float>(xv[n][0] + xv[n][1] + xv[n][2] + xv[n][3]));
+                    sx[n] = mm_part(t);
+                }
+                for (uint f = 0; f < NF; f++) {
+                    const device uchar *q = b0 + f * 8 * row_bytes + 48 + 32 * (j / 2) + 4 * pos.y;
+                    const uint c0 = codes(mm_u32(q), high[f].x, j), c1 = codes(mm_u32(q + 16), high[f].y, j);
+                    const simdgroup_half8x8 w0 = mm_tile<half>(mm_code5(c0)), w1 = mm_tile<half>(mm_code5(c0 >> 8));
+                    const simdgroup_half8x8 w2 = mm_tile<half>(mm_code5(c1)), w3 = mm_tile<half>(mm_code5(c1 >> 8));
+                    for (uint n = 0; n < NB; n++) {
+                        simdgroup_float8x8 t;
+                        simdgroup_multiply(t, w0, mm_tile<float>(xv[n][0]));
+                        simdgroup_multiply_accumulate(t, w1, mm_tile<float>(xv[n][1]), t);
+                        simdgroup_multiply_accumulate(t, w2, mm_tile<float>(xv[n][2]), t);
+                        simdgroup_multiply_accumulate(t, w3, mm_tile<float>(xv[n][3]), t);
+                        acc[n][f] += ls[f][s] * mm_part(t) - lm[f][s] * sx[n];
+                    }
+                }
+            }
+        }
+    }
+    MM_ENTRY_POINTS
+    static constexpr constant uint SG8 = 8;
+    static constexpr constant uint UNIT = 128;
+    // One row. A lane owns 4 weights of each of the 4 runs of one half block.
+    static void r1(const device uchar *w, uint row_bytes, const device float *x, uint n_in, uint lane, thread float *acc) {
+        const uint i = lane % 8, h = lane / 8 % 2;
+        for (uint b = lane / 16; b < n_in / 256; b += 2) {
+            float4 xv[4], sx;
+            for (uint s = 0; s < 4; s++) {
+                xv[s] = float4(*(const device packed_float4 *)(x + 256 * b + 128 * h + 32 * s + 4 * i));
+                sx[s] = dot(xv[s], float4(1.0f));
+            }
+            for (uint f = 0; f < MM_R1_OUT; f++) {
+                const device uchar *p = w + f * row_bytes + b * BLOCK;
+                const uint2 sm = MmQ4K::scales(p, h);
+                const float4 s4 = float4(as_type<uchar4>(sm.x)), m4 = float4(as_type<uchar4>(sm.y));
+                const uint high = mm_u32(p + 16 + 4 * i);
+                const uint2 low(mm_u32(p + 48 + 64 * h + 4 * i), mm_u32(p + 80 + 64 * h + 4 * i));
+                float sum = 0.0f;
+                for (uint s = 0; s < 4; s++) sum += s4[s] * dot(float4(as_type<uchar4>(codes(low[s / 2], high, 4 * h + s))), xv[s]);
+                acc[f] += mm_half(p) * sum - mm_half(p + 2) * dot(m4, sx);
+            }
+        }
+    }
+};
+
+// Q3_K: 110 bytes per 256 weights. The third bits[32] @0, low codes[64] @32, scales[12] @96, d @108. The 4 runs of 32
+// weights of a half block share its bytes: 2 bits each of a low byte, and 1 bit each of a third-bit byte.
+struct MmQ3K {
+    static constexpr constant uint BLOCK = 110;
+    // Scale i of 16, one per 16 weights.
+    static float scale(const device uchar *b, uint i) {
+        const device uchar *sc = b + 96;
+        return float(((sc[i % 8] >> (4 * (i / 8))) & 15u) | (((sc[8 + i % 4] >> (2 * (i / 4))) & 3u) << 4)) - 32.0f;
+    }
+    // The codes of run s, one per byte. `high` is shifted to its half of the block.
+    static uint codes(uint low, uint high, uint s) { return ((low >> (2 * s)) & 0x03030303u) | (((high >> s) & 0x01010101u) << 2); }
+    template <uint NB, uint NF>
+    static void run(const device uchar *w, uint row_bytes, const device float *x, uint n_in, uint k0, uint k1, uint2 pos, thread float2 (&acc)[NB][NF]) {
+        for (uint k = k0; k < k1; k += 128) {
+            const uint h = k / 128 % 2;
+            for (uint g = 0; g < 2; g++) {
+                float2 xv[NB][4][2];
+                for (uint n = 0; n < NB; n++) {
+                    const MmX8 xt(x + n * 8 * n_in, n_in, pos);
+                    for (uint s = 0; s < 4; s++) xt.load(k + 32 * s + 16 * g, xv[n][s]);
+                }
+                for (uint f = 0; f < NF; f++) {
+                    const device uchar *b = w + (f * 8 + pos.x) * row_bytes + k / 256 * BLOCK;
+                    const uint low = mm_u32(b + 32 + 32 * h + 16 * g + 4 * pos.y), high = mm_u32(b + 16 * g + 4 * pos.y) >> (4 * h);
+                    float2 sum[NB] = {};
+                    for (uint s = 0; s < 4; s++) {
+                        const uint c = codes(low, high, s);
+                        const simdgroup_half8x8 w0 = mm_tile<half>(mm_code3(c)), w1 = mm_tile<half>(mm_code3(c >> 8));
+                        const float sc = scale(b, 8 * h + 2 * s + g);
+                        for (uint n = 0; n < NB; n++) {
+                            simdgroup_float8x8 t;
+                            simdgroup_multiply(t, w0, mm_tile<float>(xv[n][s][0]));
+                            simdgroup_multiply_accumulate(t, w1, mm_tile<float>(xv[n][s][1]), t);
+                            sum[n] += sc * mm_part(t);
+                        }
+                    }
+                    for (uint n = 0; n < NB; n++) acc[n][f] += mm_half(b + 108) * sum[n];
+                }
+            }
+        }
+    }
+    MM_ENTRY_POINTS
+    static constexpr constant uint SG8 = 8;
+    static constexpr constant uint UNIT = 128;
+    // One row. A simdgroup covers 2 blocks per pass, and a lane owns 4 weights of each run of one half block.
+    static void r1(const device uchar *w, uint row_bytes, const device float *x, uint n_in, uint lane, thread float *acc) {
+        const uint i = lane % 8, h = lane / 8 % 2;
+        for (uint b = lane / 16; b < n_in / 256; b += 2) {
+            float4 xv[4];
+            for (uint s = 0; s < 4; s++) xv[s] = float4(*(const device packed_float4 *)(x + 256 * b + 128 * h + 32 * s + 4 * i));
+            for (uint f = 0; f < MM_R1_OUT; f++) {
+                const device uchar *p = w + f * row_bytes + b * BLOCK;
+                const uint low = mm_u32(p + 32 + 32 * h + 4 * i), high = mm_u32(p + 4 * i) >> (4 * h);
+                float sum = 0.0f;
+                for (uint s = 0; s < 4; s++) sum += scale(p, 8 * h + 2 * s + i / 4) * dot(float4(as_type<uchar4>(codes(low, high, s))) - 4.0f, xv[s]);
+                acc[f] += mm_half(p + 108) * sum;
+            }
+        }
+    }
+};
+
 // Q8_0: 34 bytes per 32 weights. d @0, int8 codes[32] @2.
 struct MmQ80 {
     static constexpr constant uint BLOCK = 34;
@@ -569,7 +709,9 @@ kernel void mul_mm_dec_r16(
 MM_DEC("q4_0", MmQ4<false>)
 MM_DEC("q4_1", MmQ4<true>)
 MM_DEC("q6_K", MmQ6)
+MM_DEC("q3_K", MmQ3K)
 MM_DEC("q4_K", MmQ4K)
+MM_DEC("q5_K", MmQ5K)
 MM_DEC("q8_0", MmQ80)
 MM_DEC("f16", MmFloat<half>)
 MM_DEC("bf16", MmFloat<float>)

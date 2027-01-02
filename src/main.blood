@@ -215,8 +215,12 @@ priv fn generate(a: GenArgs) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
         let msgs: Vec<ChatMsg> = []
         if a.have_system { msgs.push(ChatMsg { role: ChatRole.System, text: a.system.clone() }) }
         msgs.push(ChatMsg { role: ChatRole.User, text: text })
-        ids = chat_encode(tok, style, msgs)?
-        if a.no_think { chat_no_think(tok, style, mut ids)? }
+        if style == ChatStyle.Glimmer {
+            ids = glimmer_chat_encode(tok, msgs, if a.no_think { "none" } else { "" })?
+        } else {
+            ids = chat_encode(tok, style, msgs)?
+            if a.no_think { chat_no_think(tok, style, mut ids)? }
+        }
     } else {
         ids = tok.encode(text, tok.add_bos)
     }

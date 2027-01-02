@@ -36,6 +36,7 @@ pub struct Gen {
     pub sp: bcpp.SampleParams
     pub dec: bcpp.Utf8Decoder
     pub reader: InkReader
+    pub glimmer: GlimmerReader
     pub ignore_eos: bool
     pub filter: Filter
     pub reply: Reply
@@ -184,7 +185,7 @@ pub fn Engine.add(mut en: Engine, id: u64, api: Api, move a: Ask, created: i64) 
         id: id, phase: Phase.Waiting,
         limit: limit,
         prompt: a.prompt.clone(),
-        arrived: std.perf.now_ns(), slot: 0, fed: 0, last: 0, sampler: move sampler, sp: a.sp, dec: bcpp.Utf8Decoder.new(), reader: InkReader.new(), ignore_eos: a.ignore_eos && en.ink.len() > 0,
+        arrived: std.perf.now_ns(), slot: 0, fed: 0, last: 0, sampler: move sampler, sp: a.sp, dec: bcpp.Utf8Decoder.new(), reader: InkReader.new(), glimmer: GlimmerReader.new(), ignore_eos: a.ignore_eos && en.ink.len() > 0,
         filter: Filter.new(a.stops.clone(), a.tools, a.names.clone()), reply: move reply, sent: 0, seen: 0,
     })
 }
@@ -396,9 +397,11 @@ priv fn Engine.accept(mut en: Engine, i: u64, t: u32) {
     let evs: Vec<Ev> = []
     if en.ink.len() > 0 && en.host.tok.special.contains(t) {
         en.ink_mark(i, t)
+    } else if en.host.style == bcpp.ChatStyle.Glimmer && en.host.tok.special.contains(t) {
+        en.glimmer_mark(i, en.host.tok.special_id("<|message|>") == .Some(t))
     } else {
         let text = en.gens[i].dec.push(en.host.tok.token_bytes(t))
-        evs = if en.ink.len() > 0 { en.gens[i].reader.text(mut en.gens[i].filter, text) } else { en.gens[i].filter.push(text) }
+        evs = if en.ink.len() > 0 { en.gens[i].reader.text(mut en.gens[i].filter, text) } else if en.host.style == bcpp.ChatStyle.Glimmer { en.gens[i].glimmer.text(mut en.gens[i].filter, text) } else { en.gens[i].filter.push(text) }
     }
     for ev in evs { en.gens[i].reply.event(ev) }
     if en.gens[i].filter.hit.clone() is .Some(s) {
@@ -415,9 +418,17 @@ priv fn Engine.ink_mark(mut en: Engine, i: u64, t: u32) {
     for ev in en.gens[i].reader.mark(mut en.gens[i].filter, en.ink[0].marks, t) { en.gens[i].reply.event(ev) }
 }
 
+/// A marker token of Muse Glimmer: the end of a header when `message`, or else the end of a message.
+priv fn Engine.glimmer_mark(mut en: Engine, i: u64, message: bool) {
+    let text = en.gens[i].dec.finish()
+    for ev in en.gens[i].glimmer.text(mut en.gens[i].filter, text) { en.gens[i].reply.event(ev) }
+    for ev in en.gens[i].glimmer.mark(mut en.gens[i].filter, message) { en.gens[i].reply.event(ev) }
+}
+
 /// Ends request `i` and frees its row. The reply stays until the client has it.
 priv fn Engine.end(mut en: Engine, i: u64, why: Finish) {
     if en.ink.len() > 0 { en.ink_mark(i, 0) }
+    if en.host.style == bcpp.ChatStyle.Glimmer { en.glimmer_mark(i, false) }
     let tail = en.gens[i].dec.finish()
     let evs = en.gens[i].filter.push(tail)
     for ev in evs { en.gens[i].reply.event(ev) }

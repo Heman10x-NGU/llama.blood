@@ -1,0 +1,46 @@
+/// The parts of a reply of Muse Glimmer. Each is a message with a header that names whom it is for:
+///   ` to=self` MESSAGE thinking END_OF_MESSAGE START `assistant to=user` MESSAGE answer END_OF_TURN
+/// The prompt ends with START `assistant`, so a reply begins inside a header.
+namespace llama_blood_server
+
+@derive(Copy, Eq)
+priv enum GlimmerPart { Header, Text, Think }
+
+pub struct GlimmerReader {
+    priv part: GlimmerPart
+    priv header: str
+    /// Whether the client has text already.
+    priv said: bool
+}
+
+pub fn GlimmerReader.new() -> GlimmerReader { GlimmerReader { part: GlimmerPart.Header, header: "", said: false } }
+
+/// Adds `text` to the part that is open.
+pub fn GlimmerReader.text(mut r: GlimmerReader, mut f: Filter, text: str) -> Vec<Ev> {
+    if text.is_empty() { return [] }
+    match r.part {
+        .Header => {
+            r.header.push(text)
+            []
+        }
+        .Text => f.push(text)
+        .Think => [Ev.Think(text.clone())]
+    }
+}
+
+/// Reads a marker token. `message` says that it is the one that ends a header. Every other one ends a message.
+pub fn GlimmerReader.mark(mut r: GlimmerReader, mut f: Filter, message: bool) -> Vec<Ev> {
+    let out: Vec<Ev> = if r.part == GlimmerPart.Text { f.finish() } else { [] }
+    let header = std.mem.take(mut r.header)
+    r.part = GlimmerPart.Header
+    if !message { return out }
+    if header.contains("to=self") {
+        r.part = GlimmerPart.Think
+        return out
+    }
+    // A reply may have messages with "to=commentary" before the answer. The client gets them as one text.
+    if r.said { out.push(Ev.Text("\n\n")) }
+    r.said = true
+    r.part = GlimmerPart.Text
+    out
+}

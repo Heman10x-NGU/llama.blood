@@ -89,6 +89,38 @@ struct PreQ4_K {
     }
 };
 
+struct PreQ5_K {
+    static void decode(const device uchar *row, uint k, uint part, threadgroup float *ws_col) {
+        const device uchar *b = row + ulong(k / 256) * 176;
+        const uint j = k % 256 / 32, shift = 4 * (j & 1);
+        const device uchar *sc = b + 4;
+        const uint ls = j < 4 ? (sc[j] & 63u) : ((sc[j + 4] & 15u) | ((sc[j - 4] >> 6) << 4));
+        const uint lm = j < 4 ? (sc[j + 4] & 63u) : ((uint(sc[j + 4]) >> 4) | ((sc[j] >> 6) << 4));
+        const float d = pre_half(b) * float(ls), m = pre_half(b + 2) * float(lm);
+        const device uchar *hi = b + 16 + 8 * part, *lo = b + 48 + 32 * (j / 2) + 8 * part;
+        const uint j0 = 8 * part;
+        for (uint n = 0; n < 2; n++) {
+            const uint c = ((pre_u32(lo + 4 * n) >> shift) & 0x0F0F0F0Fu) | (((pre_u32(hi + 4 * n) >> j) & 0x01010101u) << 4);
+            const float4 v = float4(as_type<uchar4>(c)) * d - m;
+            for (uint i = 0; i < 4; i++) ws_col[(j0 + 4 * n + i) * PRE_OS] = v[i];
+        }
+    }
+};
+
+struct PreQ3_K {
+    static void decode(const device uchar *row, uint k, uint part, threadgroup float *ws_col) {
+        const device uchar *b = row + ulong(k / 256) * 110;
+        const uint j = k % 256 / 32;
+        const device uchar *hi = b + 8 * part, *lo = b + 32 + 32 * (j / 4) + 8 * part;
+        const float d = pre_half(b + 108) * MmQ3K::scale(b, 2 * j + part / 2);
+        const uint j0 = 8 * part;
+        for (uint n = 0; n < 2; n++) {
+            const float4 v = (float4(as_type<uchar4>(MmQ3K::codes(pre_u32(lo + 4 * n), pre_u32(hi + 4 * n) >> (j & 4), j % 4))) - 4.0f) * d;
+            for (uint i = 0; i < 4; i++) ws_col[(j0 + 4 * n + i) * PRE_OS] = v[i];
+        }
+    }
+};
+
 struct PreQ8_0 {
     static void decode(const device uchar *row, uint k, uint part, threadgroup float *ws_col) {
         const device uchar *b = row + ulong(k / 32) * 34;
@@ -195,7 +227,9 @@ kernel void mul_mm_pre(
 MM_PRE("q4_0", PreQ4_0)
 MM_PRE("q4_1", PreQ4_1)
 MM_PRE("q6_K", PreQ6_K)
+MM_PRE("q3_K", PreQ3_K)
 MM_PRE("q4_K", PreQ4_K)
+MM_PRE("q5_K", PreQ5_K)
 MM_PRE("q8_0", PreQ8_0)
 MM_PRE("f16", PreF16)
 MM_PRE("bf16", PreBF16)

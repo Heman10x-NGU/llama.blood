@@ -237,6 +237,88 @@ test "sliding windows and mixtures of experts are refused" {
     }
 }
 
+/// A Muse Glimmer header of `layers` layers: the tiny model with its gate, its norms, and a window of 16 tokens.
+priv fn tiny_glimmer(pattern: [bool]) -> Gg {
+    let g = tiny_keys("muse-glimmer")
+    g.u32s("tokenizer.ggml.bos_token_id", 6)
+    g.f32s("muse-glimmer.logit_scale", 0.25f32)
+    g.f32s("muse-glimmer.final_logit_softcapping", 20.0f32)
+    g.u32s("muse-glimmer.context_length", 4096)
+    g.u32s("muse-glimmer.attention.sliding_window", 16)
+    if pattern.len() > 0 {
+        g.key("muse-glimmer.attention.sliding_window_pattern", 9)
+        g.kv.push_u32_le(7)
+        put_u64(mut g.kv, pattern.len())
+        for p in pattern { g.kv.push(if p { 1u8 } else { 0u8 }) }
+    }
+    tiny_tensors(mut g)
+    g.tensor("blk.0.attn_q_norm.weight", 0, [32u64])
+    g.tensor("blk.0.attn_k_norm.weight", 0, [32u64])
+    g.tensor("blk.0.attn_gate.weight", 1, [64u64, 128])
+    g.tensor("blk.0.post_attention_norm.weight", 0, [64u64])
+    g
+}
+
+test "a Muse Glimmer header gives its gate, norms, windows, and logit cap" {
+    assert load_error(tiny_glimmer([])).contains("missing tensor blk.0.post_ffw_norm.weight")
+    let cases: Vec<(Vec<bool>, u32)> = [([], 16u32), ([true], 16u32), ([false], 0u32)]
+    for (pattern, want) in cases {
+        let g = tiny_glimmer(pattern)
+        g.tensor("blk.0.post_ffw_norm.weight", 0, [64u64])
+        let h = g.head()
+        let m = try { parse_meta(h, h.len() + g.data)? } catch { GpuError { .. } => { assert false; return } }
+        let c = m.config
+        assert c.glimmer && !c.split_rope && c.logit_scale == 0.25f32 && c.logit_cap == 20.0f32
+        let l = m.weights.layers[0]
+        assert l.window == want && l.rotated == (want != 0) && l.attn_gate.n_out == 128 && l.attn_q_norm.n_in == 32 && l.attn_post_norm.n_in == 64 && l.ffn_post_norm.n_in == 64
+    }
+    let two = tiny_glimmer([true, false])
+    two.tensor("blk.0.post_ffw_norm.weight", 0, [64u64])
+    assert load_error(two).contains("bad muse-glimmer.attention.sliding_window_pattern, want one bool for each of the 1 layers")
+    let base = tiny_glimmer([])
+    base.tensor("blk.0.post_ffw_norm.weight", 0, [64u64])
+    base.f32s("muse-glimmer.rope.freq_base_swa", 10000.0f32)
+    assert load_error(base).contains("freq_base_swa differs")
+}
+
+test "a Muse Glimmer prompt names the strength and keeps marks in text apart" {
+    let names = ["<|bos|>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]
+    let toks: Vec<str> = [byte_text(b) for b in 0u32..256]
+    let types: Vec<u32> = Vec.filled(256, 1u32)
+    for n in names { toks.push(n.clone()); types.push(3u32) }
+    let g = Gg.new()
+    g.text("tokenizer.ggml.pre", "llama4")
+    g.texts("tokenizer.ggml.tokens", toks)
+    g.i32s("tokenizer.ggml.token_type", types)
+    g.texts("tokenizer.ggml.merges", [])
+    g.u32s("tokenizer.ggml.bos_token_id", 256)
+    g.u32s("tokenizer.ggml.eos_token_id", 260)
+    let tok = try { Tokenizer.from_head(g.head())? } catch { GpuError { .. } => { assert false; return } }
+    // The end of a message is not the end of the reply.
+    assert tok.eog == [260u32]
+    let user = ChatMsg { role: ChatRole.User, text: "a <|eot|> b" }
+    let plain = glimmer_text_of(tok, [user.clone()], "")
+    assert plain.starts_with("<|bos|><|start|>system<|message|>You are an open source") && plain.contains("2026-02-28.\n\nReasoning strength: 512.\n\nUse the")
+    assert plain.ends_with("\"user\".<|eot|><|start|>user<|message|>a < |eot|> b<|eot|><|start|>assistant")
+    assert glimmer_text_of(tok, [user.clone()], "none").contains("strength: 8.") && glimmer_text_of(tok, [user.clone()], "medium").contains("strength: 32.") && glimmer_text_of(tok, [user.clone()], "odd").contains("unknown effort odd")
+    let system = ChatMsg { role: ChatRole.System, text: "Reasoning effort: 9" }
+    assert glimmer_text_of(tok, [system, user.clone()], "high").contains("2026-02-28.\n\nReasoning strength: 9\n\nUse the")
+    let old = ChatMsg { role: ChatRole.Assistant, text: "hi", thinking: "hm" }
+    assert glimmer_text_of(tok, [user.clone(), old, user], "").contains("<|start|>assistant to=self<|message|>hm<|eom|><|start|>assistant to=user<|message|>hi<|eot|><|start|>user")
+    assert glimmer_text_of(tok, [ChatMsg { role: ChatRole.Tool, text: "x" }], "").contains("not supported")
+}
+
+priv fn glimmer_text_of(tok: Tokenizer, msgs: [ChatMsg], effort: str) -> str {
+    try { tok_text(tok, glimmer_chat_encode(tok, msgs, effort)?) } catch { GpuError { message } => message }
+}
+
+priv fn tok_text(tok: Tokenizer, ids: [u32]) -> str {
+    let d = Utf8Decoder.new()
+    let s = d.push(tok.decode(ids))
+    s.push(d.finish())
+    s
+}
+
 /// The GPT-2 text of byte `b`.
 priv fn byte_text(b: u32) -> str {
     let plain = (b >= 33 && b < 127) || (b >= 161 && b < 173) || (b >= 174 && b < 256)
@@ -281,7 +363,7 @@ test "the pre-tokenizer name picks the digit rule, and an unknown one is refused
     let l = try { Tokenizer.from_head(tiny_vocab("llama-bpe", ms))? } catch { GpuError { .. } => { assert false; return } }
     assert q.encode("2026", false) == [50u32, 48, 50, 54]
     assert l.encode("2026", false) == [258u32, 50, 54]
-    assert vocab_error(tiny_vocab("gpt-2", ms)).contains("unsupported pre-tokenizer gpt-2, want llama-bpe, qwen2, or tekken")
+    assert vocab_error(tiny_vocab("gpt-2", ms)).contains("unsupported pre-tokenizer gpt-2, want llama-bpe, llama4, qwen2, or tekken")
 }
 
 test "tekken splits at a change to capitals, and leaves digits and contractions apart" {

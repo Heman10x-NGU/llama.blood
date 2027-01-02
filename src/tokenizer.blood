@@ -1,4 +1,4 @@
-/// Llama 3, Qwen, and Mistral Tekken BPE tokenizer read from the GGUF header. A port of tests/ref_tokenizer.py.
+/// Llama 3, Llama 4, Qwen, and Mistral Tekken BPE tokenizer read from the GGUF header. A port of tests/ref_tokenizer.py.
 /// The token ID is the merge rank: in these vocabularies a lower ID is always an earlier merge.
 /// `check_merges` verifies that against the file's merge list when the tokenizer is built.
 namespace bcpp
@@ -23,19 +23,19 @@ pub struct Tokenizer {
     pub eos: u32
     /// Whether a prompt starts with BOS.
     pub add_bos: bool
-    /// Most digits in one pre-token: 3 for Llama 3, 1 for Qwen and Tekken.
+    /// Most digits in one pre-token: 3 for Llama 3 and 4, 1 for Qwen and Tekken.
     pub max_digits: u64
     /// End-of-generation tokens: `eos` plus the turn and text end markers the vocabulary has.
     pub eog: Vec<u32>
-    /// Splits words where the case changes, as Inkling 2 and Tekken do. See `split_end_cased`.
+    /// Splits words where the case changes, as Inkling 2, Llama 4, and Tekken do. See `split_end_cased`.
     pub cased: bool = false
-    /// Whether a cased word takes the English contraction after it: Inkling 2 yes, Tekken no.
+    /// Whether a cased word takes the English contraction after it: Inkling 2 and Llama 4 yes, Tekken no.
     pub cased_suffix: bool = false
 }
 
 /// Special tokens that end a turn or the text, in the models we know.
 priv fn eog_names() -> Vec<str> {
-    ["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<end_of_turn>", "<eos>"]
+    ["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|eot|>", "<|im_end|>", "<|endoftext|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<end_of_turn>", "<eos>"]
 }
 
 /// Holds back an incomplete UTF-8 sequence at the end of one token until the next token completes it.
@@ -177,9 +177,9 @@ pub fn Tokenizer.from_head(head: [u8]) -> Tokenizer fails { GpuError } {
         fail GpuError { message: "missing GGUF key tokenizer.ggml.pre" }
     }
     let max_digits: u64 = match pre {
-        "llama-bpe" => 3
+        "llama-bpe" | "llama4" => 3
         "qwen2" | "tekken" => 1
-        _ => fail GpuError { message: "unsupported pre-tokenizer $pre, want llama-bpe, qwen2, or tekken" }
+        _ => fail GpuError { message: "unsupported pre-tokenizer $pre, want llama-bpe, llama4, qwen2, or tekken" }
     }
     let .Some(toks) = gguf.get_array_info(head, "tokenizer.ggml.tokens") else {
         fail GpuError { message: "missing GGUF key tokenizer.ggml.tokens" }
@@ -230,7 +230,8 @@ pub fn Tokenizer.from_head(head: [u8]) -> Tokenizer fails { GpuError } {
         add_bos: adds_bos(head),
         max_digits: max_digits,
         eog: [],
-        cased: pre == "tekken",
+        cased: pre == "tekken" || pre == "llama4",
+        cased_suffix: pre == "llama4",
     }
     let nv = tok.vocab.len()
     if tok.bos.to_u64() >= nv { fail GpuError { message: "BOS token ${tok.bos} is outside the vocabulary of $nv tokens" } }
@@ -310,7 +311,7 @@ pub fn Tokenizer.from_json(path: str) -> Tokenizer needs { std.sys.Fs } fails { 
     tok
 }
 
-/// The word split of Inkling 2, which `split_end_cased` implements.
+/// The word split of Inkling 2 and Llama 4, which `split_end_cased` implements.
 priv const CASED_SPLIT: str = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
 
 /// Fails unless BOS, EOS, and every end-of-generation id fit the model's `n_vocab` logits and

@@ -15,7 +15,9 @@ static __device__ __forceinline__ void embed(const uint32_t *token, const uint8_
     extern "C" __global__ __launch_bounds__(256) void embed_##NAME(const uint32_t *token, const uint8_t *w,  \
                                                                    float *out, VecParams p, Consts) { embed<Q>(token, w, out, p); }
 EMBED(q4_0, Q4_0)
+EMBED(q3_K, Q3_K)
 EMBED(q4_K, Q4_K)
+EMBED(q5_K, Q5_K)
 EMBED(q6_K, Q6_K)
 EMBED(q8_0, Q8_0)
 extern "C" __global__ __launch_bounds__(256) void embed_f16(const uint32_t *token, const uint8_t *w,
@@ -153,6 +155,22 @@ extern "C" __global__ __launch_bounds__(256) void add(const float4 *a, const flo
     if (i >= p.n / 4) return;
     const float4 u = a[i], v = b[i];
     out[i] = make_float4(u.x + v.x, u.y + v.y, u.z + v.z, u.w + v.w);
+}
+
+// x * sigmoid(gate), one thread per 4 values. out may be x.
+extern "C" __global__ __launch_bounds__(256) void sigmoid_mul(const float4 *x, const float4 *gate, float4 *out, VecParams p, Consts) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= p.n / 4) return;
+    const float4 v = x[i], g = gate[i];
+    out[i] = make_float4(v.x / (1.0f + expf(-g.x)), v.y / (1.0f + expf(-g.y)), v.z / (1.0f + expf(-g.z)), v.w / (1.0f + expf(-g.w)));
+}
+// x = cap * tanh(x * scale / cap) in place, or x * scale when cap is 0.
+extern "C" __global__ __launch_bounds__(256) void cap_logits(float4 *x, CapParams p, Consts) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= p.n / 4) return;
+    const float4 v = x[i];
+    const auto f = [&](float a) { return p.cap > 0.0f ? p.cap * tanhf(a * p.scale / p.cap) : a * p.scale; };
+    x[i] = make_float4(f(v.x), f(v.y), f(v.z), f(v.w));
 }
 
 struct Best { float v; uint32_t i; };
