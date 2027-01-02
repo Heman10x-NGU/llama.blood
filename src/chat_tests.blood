@@ -119,6 +119,14 @@ test "chatml chat matches the fixed text" {
     }
 }
 
+test "gemma_append_system separates multiple system messages with a blank line" {
+    let sys: str = ""
+    gemma_append_system(mut sys, "  First rule. ")
+    gemma_append_system(mut sys, "   ")
+    gemma_append_system(mut sys, "Second rule.")
+    assert sys == "First rule.\n\nSecond rule."
+}
+
 test "gemma chat matches the fixed text" {
     provide { std.sys.Host } {
         let tok = Tokenizer.from_file(CHAT_M1)?

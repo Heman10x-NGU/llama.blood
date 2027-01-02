@@ -135,6 +135,14 @@ pub fn chat_no_think(tok: Tokenizer, style: ChatStyle, mut ids: Vec<u32>) fails 
 /// A string as a JSON string literal.
 priv fn json_quote(s: str) -> str { std.json.encode<str>(s) }
 
+/// Appends a trimmed system message to `sys` for Gemma, separating non-empty entries with a blank line.
+pub fn gemma_append_system(mut sys: str, text: str) {
+    let part = text.trim()
+    if part.is_empty() { return }
+    if !sys.is_empty() { sys.push("\n\n") }
+    sys.push(part)
+}
+
 /// Prompt tokens for `msgs`, ending where the assistant starts to write.
 pub fn chat_encode(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg]) -> Vec<u32> fails { GpuError } {
     chat_encode_tools(tok, style, msgs, [])?
@@ -281,7 +289,7 @@ pub fn chat_encode_tools(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tool
             for i in 0u64..msgs.len() {
                 let r = msgs[i].role
                 if r == ChatRole.System {
-                    sys.push(msgs[i].text.trim())
+                    gemma_append_system(mut sys, msgs[i].text)
                     continue
                 }
                 let who = if r == ChatRole.Assistant { "model" } else { "user" }
