@@ -1,0 +1,80 @@
+/// Chat prompts of Muse Glimmer, as the chat template in its GGUF file renders them, without the line that names today's
+/// date: with it, no cached prompt would outlive the day. As in chat.blood, markers go in as token IDs and message text as
+/// plain text. Tools and pictures are not supported.
+namespace bcpp
+
+priv const GLIMMER_ABOUT: str = "You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\n"
+
+priv const GLIMMER_RECIPIENTS: str = "Use the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\"."
+
+/// The sampling that the GGUF files name, with llama.cpp's min-p.
+pub fn glimmer_sampling() -> SampleParams {
+    SampleParams { temperature: 1.0f32, top_k: 64, top_p: 0.95f32, min_p: 0.05f32, repeat_penalty: 1.0f32, repeat_last_n: 64, seed: 0 }
+}
+
+/// The reasoning strength for an effort. The model always reasons, so the least is that of "low".
+priv fn glimmer_strength(effort: str) -> u32 fails { GpuError } {
+    match effort {
+        "none" | "minimal" | "low" => 8
+        "medium" => 32
+        "high" => 256
+        "" | "xhigh" | "max" => 512
+        _ => fail GpuError { message: "unknown effort $effort, use none, minimal, low, medium, high, xhigh, or max" }
+    }
+}
+
+/// The template changes what looks like a marker, so that it reads as the model saw it in training.
+priv fn glimmer_text(s: str) -> str {
+    std.text.replace(std.text.replace(std.text.replace(s, "<|", "< |"), "<image>", "< image>"), "<video>", "< video>")
+}
+
+/// START head MESSAGE text END.
+priv fn ChatBuf.glimmer(mut b: ChatBuf, tok: Tokenizer, head: str, text: str, end: str) fails { GpuError } {
+    b.mark(tok, "<|start|>")?
+    b.text(head)
+    b.mark(tok, "<|message|>")?
+    b.text(text)
+    b.mark(tok, end)?
+}
+
+/// Prompt tokens for `msgs`, ending where the assistant names whom it writes to.
+pub fn glimmer_chat_encode(tok: Tokenizer, msgs: [ChatMsg], effort: str) -> Vec<u32> fails { GpuError } {
+    let last = ChatLast {}
+    glimmer_chat_encode_after(tok, mut last, msgs, effort)?
+}
+
+/// The same, for one prompt after another.
+pub fn glimmer_chat_encode_after(tok: Tokenizer, mut last: ChatLast, msgs: [ChatMsg], effort: str) -> Vec<u32> fails { GpuError } {
+    let strength = glimmer_strength(effort)?
+    let b = ChatBuf { ids: [tok.bos], plain: "", last: std.mem.replace(mut last, ChatLast {}) }
+    let start: u64 = 0
+    let system = GLIMMER_ABOUT.clone()
+    let said = false
+    if msgs.len() > 0 && msgs[0].role == ChatRole.System {
+        start = 1
+        let text = glimmer_text(msgs[0].text)
+        for (from, to) in [("Reasoning effort", "Reasoning strength"), ("Reasoning Effort", "Reasoning Strength"), ("reasoning effort", "reasoning strength"), ("REASONING EFFORT", "REASONING STRENGTH")] {
+            text = std.text.replace(text, from, to)
+        }
+        said = std.text.ascii_lower_str(text).contains("reasoning strength:")
+        if !text.is_empty() { system.push("$text\n\n") }
+    }
+    // Instructions that set a strength of their own win.
+    if !said { system.push("Reasoning strength: $strength.\n\n") }
+    system.push(GLIMMER_RECIPIENTS)
+    b.glimmer(tok, "system", system, "<|eot|>")?
+    for m in msgs[start..] {
+        if m.role == ChatRole.Tool || !m.calls.is_empty() { fail GpuError { message: "tool calls are not supported with Muse Glimmer yet" } }
+        if m.role != ChatRole.Assistant {
+            b.glimmer(tok, role_name(m.role), glimmer_text(m.text), "<|eot|>")?
+            continue
+        }
+        if m.thinking != "" { b.glimmer(tok, "assistant to=self", glimmer_text(m.thinking), "<|eom|>")? }
+        if m.text != "" || m.thinking == "" { b.glimmer(tok, "assistant to=user", glimmer_text(m.text), "<|eot|>")? }
+    }
+    b.mark(tok, "<|start|>")?
+    b.text("assistant")
+    b.flush(tok)
+    last = b.last
+    b.ids
+}

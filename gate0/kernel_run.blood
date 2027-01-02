@@ -163,7 +163,8 @@ priv fn run_argmax(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.
 /// Words 4 to 8: prefix_len, prefix_cap, tail_cap, agent_stride, tail layer offset in bytes (u64).
 /// q.bin f32 [B, H, D], k.bin and v.bin half [G, prefix_cap, D] (one layer), tk.bin and tv.bin
 /// half (the whole tail caches), tail_len.bin u32 [B].
-/// Runs attn_prefix and attn_tail, then attn_merge over every part.
+/// Runs attn_prefix and attn_tail, then attn_merge over every part. With a word 10 above 0, runs the two kernels that see
+/// only the last that many tokens.
 /// -> part_o.bin f32 [n_parts, B, H, D], part_ms.bin f32 [n_parts, B, H, 2], out.bin f32 [B, H*D].
 priv fn run_attn_tail(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
     let s = shape(w)
@@ -188,10 +189,18 @@ priv fn run_attn_tail(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, s
     let part_ms = blank(g, ms_len)?
     let out = blank(g, out_len)?
     let prefix = bcpp.AttnPipes.open(g, s)?
+    let (tk_at, tv_at) = (bcpp.At { buf: tk, off: off }, bcpp.At { buf: tv, off: off })
+    let window = if w.len() > 10 { w[10] } else { 0u32 }
+    let windowed: Option<bcpp.GlimmerPipes> = if window > 0 { .Some(bcpp.GlimmerPipes.open(g, s)?) } else { .None }
     let tail = bcpp.AttnTailPipes.open(g, s)?
     let e = g.begin()?
-    prefix.enc_prefix(e, s, a, at(q), at(k), at(v), at(part_o), at(part_ms))?
-    tail.enc_tail(e, s, a, at(q), bcpp.At { buf: tk, off: off }, bcpp.At { buf: tv, off: off }, at(part_o), at(part_ms), at(tail_len))?
+    if windowed is .Some(p) {
+        p.enc_prefix(e, s, a, at(q), at(k), at(v), at(part_o), at(part_ms), at(tail_len), window)?
+        p.enc_tail(e, s, a, at(q), tk_at, tv_at, at(part_o), at(part_ms), at(tail_len), window)?
+    } else {
+        prefix.enc_prefix(e, s, a, at(q), at(k), at(v), at(part_o), at(part_ms))?
+        tail.enc_tail(e, s, a, at(q), tk_at, tv_at, at(part_o), at(part_ms), at(tail_len))?
+    }
     e.barrier()?
     prefix.enc_merge(e, s, a, at(part_o), at(part_ms), at(out))?
     finish(e)?
@@ -201,7 +210,7 @@ priv fn run_attn_tail(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, s
 }
 
 /// Words 4 to 6: n, pos0, prefix_cap. q.bin f32 [n, H, D], k.bin and v.bin half
-/// [G, prefix_cap, D] -> out.bin f32 [n, H*D].
+/// [G, prefix_cap, D] -> out.bin f32 [n, H*D]. A word 7 above 0 is the window, as above.
 priv fn run_attn_prefill(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys, std.sys.Fs } fails { bcpp.GpuError } {
     let s = shape(w)
     let n = w[4]
@@ -215,9 +224,11 @@ priv fn run_attn_prefill(g: bcpp.Gpu, w: Vec<u32>, dir: str) needs { bcpp.GpuSys
     let k = load(g, dir, "k.bin")?
     let v = load(g, dir, "v.bin")?
     let out = blank(g, len)?
+    let window = if w.len() > 7 { w[7] } else { 0u32 }
+    let windowed: Option<bcpp.GlimmerPipes> = if window > 0 { .Some(bcpp.GlimmerPipes.open(g, s)?) } else { .None }
     let p = bcpp.AttnTailPipes.open(g, s)?
     let e = g.begin()?
-    p.enc_prefill(e, s, a, at(q), at(k), at(v), at(out), n)?
+    if windowed is .Some(x) { x.enc_prefill(e, s, a, at(q), at(k), at(v), at(out), n, window)? } else { p.enc_prefill(e, s, a, at(q), at(k), at(v), at(out), n)? }
     finish(e)?
     dump(out, len, dir, "out.bin")?
 }

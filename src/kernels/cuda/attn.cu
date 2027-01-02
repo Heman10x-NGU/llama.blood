@@ -43,8 +43,9 @@ static __device__ __forceinline__ float group_sum(float v) {
     return v;
 }
 
-// B * R rows of D columns, T threads. Row r sees tokens 0 to seen(r % B) - 1, all below `total`. When it
-// sees none, its q is not read, because it can lie past the last query. store(r, c, o, m, z) gets the sum
+// B * R rows of D columns, T threads. Row r sees tokens seen.from(r % B) to seen(r % B) - 1, all below `total`, and no
+// row sees one before seen.first(). Rounds start at multiples of C, so a row adds the same way in any company. When
+// seen(r % B) is 0, its q is not read, because it can lie past the last query. store(r, c, o, m, z) gets the sum
 // o = Σ w * v of column c, with w = exp(score - m) and z = Σ w.
 template <uint32_t B, uint32_t R, uint32_t D, uint32_t T, class Seen, class Store>
 static __device__ __forceinline__ void attend(const float *q, const __half *k, const __half *v, uint32_t heads, uint32_t total,
@@ -70,7 +71,7 @@ static __device__ __forceinline__ void attend(const float *q, const __half *k, c
         for (uint32_t n = 0; n < N; n++) m[n][0] = m[n][1] = -FLT_MAX;
         __syncthreads();
 
-        for (uint32_t t0 = 0; t0 < total; t0 += C) {
+        for (uint32_t t0 = seen.first() / C * C; t0 < total; t0 += C) {
             // A token past the end reads the first one of the round, and its weight is 0.
             uint4 kw[ATTN_TOK][2][D / 32];
             uint32_t tok[ATTN_TOK][2];
@@ -123,12 +124,12 @@ static __device__ __forceinline__ void attend(const float *q, const __half *k, c
             for (uint32_t n = 0; n < N; n++) {
 #pragma unroll
                 for (uint32_t e = 0; e < 2; e++) {
-                    const uint32_t r = first + 8 * n + 2 * t + e, end = r < M ? seen(r % B) : 0;
+                    const uint32_t r = first + 8 * n + 2 * t + e, end = r < M ? seen(r % B) : 0, from = seen.from(r % B);
                     float top = -FLT_MAX;
 #pragma unroll
                     for (uint32_t i = 0; i < 2 * ATTN_TOK; i++) {
                         float &x = s[i / 2][n][i % 2 * 2 + e];
-                        x = tok[i / 2][i % 2] < end ? __fmul_rn(x, scale) : -FLT_MAX;
+                        x = tok[i / 2][i % 2] < end && tok[i / 2][i % 2] >= from ? __fmul_rn(x, scale) : -FLT_MAX;
                         top = fmaxf(top, x);
                     }
                     top = group_max(top);
@@ -215,8 +216,14 @@ struct StorePart {
         if (c == 0) part_ms[row] = make_float2(z > 0.0f ? m : -INFINITY, z);
     }
 };
-struct SeenAll {
+// Every row sees the tokens from the first one on.
+struct FromStart {
+    __device__ __forceinline__ uint32_t first() const { return 0; }
+    __device__ __forceinline__ uint32_t from(uint32_t) const { return 0; }
+};
+struct SeenAll : FromStart {
     uint32_t n;
+    __device__ __forceinline__ explicit SeenAll(uint32_t n) : n(n) {}
     __device__ __forceinline__ uint32_t operator()(uint32_t) const { return n; }
 };
 
@@ -245,8 +252,9 @@ static __device__ __forceinline__ void attn_tail(const float *q, const __half *k
 }
 
 // Query i of a block of 8 sees the tokens up to its own. Queries past the last one see nothing.
-struct SeenCausal {
+struct SeenCausal : FromStart {
     uint32_t base, count;
+    __device__ __forceinline__ SeenCausal(uint32_t base, uint32_t count) : base(base), count(count) {}
     __device__ __forceinline__ uint32_t operator()(uint32_t i) const { return i < count ? base + i + 1 : 0; }
 };
 struct StoreOut {
@@ -265,6 +273,72 @@ static __device__ __forceinline__ void attn_prefill(const float *q, const __half
     const uint32_t count = min(8u, n - q0);
     const size_t row = ((size_t)q0 * c.heads + g * R) * D, kv = (size_t)g * p.prefix_cap * D;
     attend<8, R, D, D>(q + row, k + kv, v + kv, c.heads, p.pos0 + q0 + count, p.scale, SeenCausal{p.pos0 + q0, count},
+                       StoreOut{out + row, count, c.heads, D});
+}
+
+// Attention over a sliding window: a token sees itself and the window - 1 tokens before it. The functions above with
+// a start for each row, and the same grids, threads, and results.
+
+// The first of `n` tokens that the last one sees.
+static __device__ __forceinline__ uint32_t window_start(uint32_t n, uint32_t window) { return n > window ? n - window : 0; }
+
+// The n prefix tokens from `start` on, for agents whose newest token is number prefix_len + tail_len[b].
+template <uint32_t B>
+struct SeenPrefixWindow {
+    const uint32_t *tail_len; uint32_t prefix_len, start, n, window;
+    __device__ __forceinline__ uint32_t operator()(uint32_t) const { return n; }
+    __device__ __forceinline__ uint32_t from(uint32_t b) const {
+        const uint32_t at = window_start(prefix_len + tail_len[b], window);
+        return at > start ? at - start : 0;
+    }
+    __device__ __forceinline__ uint32_t first() const {
+        uint32_t at = from(0);
+        for (uint32_t b = 1; b < B; b++) at = min(at, from(b));
+        return at;
+    }
+};
+template <uint32_t B, uint32_t R, uint32_t D>
+static __device__ __forceinline__ void attn_window_prefix(const float *q, const __half *k, const __half *v, float *part_o, float2 *part_ms,
+                                                          const AttnParams &p, const uint32_t *tail_len, uint32_t window, const Consts &c) {
+    const uint32_t g = blockIdx.y, start = blockIdx.z * c.chunk;
+    const uint32_t n = start < p.prefix_len ? min(c.chunk, p.prefix_len - start) : 0;
+    const size_t row = (size_t)blockIdx.x * B * c.heads + g * R, out = (size_t)blockIdx.z * c.rows * c.heads + row;
+    const size_t kv = ((size_t)g * p.prefix_cap + start) * D;
+    attend<B, R, D, D>(q + row * D, k + kv, v + kv, c.heads, n, p.scale,
+                       SeenPrefixWindow<B>{tail_len + blockIdx.x * B, p.prefix_len, start, n, window},
+                       StorePart{part_o + out * D, part_ms + out, B, c.heads, D});
+}
+
+struct SeenTailWindow {
+    uint32_t n, window;
+    __device__ __forceinline__ uint32_t operator()(uint32_t) const { return n; }
+    __device__ __forceinline__ uint32_t from(uint32_t) const { return window_start(n, window); }
+    __device__ __forceinline__ uint32_t first() const { return from(0); }
+};
+template <uint32_t R, uint32_t D>
+static __device__ __forceinline__ void attn_window_tail(const float *q, const __half *k, const __half *v, float *part_o, float2 *part_ms,
+                                                        const AttnParams &p, const uint32_t *tail_len, uint32_t window, const Consts &c) {
+    const uint32_t g = blockIdx.x, a = blockIdx.y, n = tail_len[a];
+    const size_t row = (size_t)a * c.heads + g * R, out = (size_t)p.n_prefix_parts * c.rows * c.heads + row;
+    const size_t kv = (size_t)a * p.agent_stride + (size_t)g * p.tail_cap * D;
+    attend<1, R, D, TAIL_THREADS>(q + row * D, k + kv, v + kv, c.heads, n, p.scale, SeenTailWindow{n, window},
+                                  StorePart{part_o + out * D, part_ms + out, 1, c.heads, D});
+}
+
+struct SeenCausalWindow {
+    uint32_t base, count, window;
+    __device__ __forceinline__ uint32_t operator()(uint32_t i) const { return i < count ? base + i + 1 : 0; }
+    __device__ __forceinline__ uint32_t from(uint32_t i) const { return window_start(base + i + 1, window); }
+    __device__ __forceinline__ uint32_t first() const { return from(0); }
+};
+template <uint32_t R, uint32_t D>
+static __device__ __forceinline__ void attn_window_prefill(const float *q, const __half *k, const __half *v, float *out, const AttnParams &p,
+                                                           uint32_t n, uint32_t window, const Consts &c) {
+    const uint32_t g = blockIdx.x, q0 = blockIdx.y * 8;
+    if (q0 >= n) return;
+    const uint32_t count = min(8u, n - q0);
+    const size_t row = ((size_t)q0 * c.heads + g * R) * D, kv = (size_t)g * p.prefix_cap * D;
+    attend<8, R, D, D>(q + row, k + kv, v + kv, c.heads, p.pos0 + q0 + count, p.scale, SeenCausalWindow{p.pos0 + q0, count, window},
                        StoreOut{out + row, count, c.heads, D});
 }
 
@@ -291,6 +365,22 @@ ATTN_KERNELS(4, 64)
 ATTN_KERNELS(4, 128)
 ATTN_KERNELS(8, 64)
 ATTN_KERNELS(8, 128)
+ATTN_KERNELS(16, 128)
+
+// The shape of Muse Glimmer.
+#define ATTN_WINDOW_PREFIX(B, R, D)                                                                          \
+    extern "C" __global__ __launch_bounds__(D) void attn_window_prefix_b##B##_r##R##_d##D(ATTN_ARGS, float *part_o, \
+        float2 *part_ms, AttnParams p, const uint32_t *tail_len, uint32_t window, Consts c) {                \
+        attn_window_prefix<B, R, D>(q, k, v, part_o, part_ms, p, tail_len, window, c); }
+#define ATTN_WINDOW_KERNELS(R, D)                                                                            \
+    ATTN_WINDOW_PREFIX(1, R, D)                                                                              \
+    ATTN_WINDOW_PREFIX(8, R, D)                                                                              \
+    extern "C" __global__ __launch_bounds__(TAIL_THREADS) void attn_window_tail_r##R##_d##D(ATTN_ARGS, float *part_o, \
+        float2 *part_ms, AttnParams p, const uint32_t *tail_len, uint32_t window, Consts c) {                \
+        attn_window_tail<R, D>(q, k, v, part_o, part_ms, p, tail_len, window, c); }                          \
+    extern "C" __global__ __launch_bounds__(D) void attn_window_prefill_r##R##_d##D(ATTN_ARGS, float *out,   \
+        AttnParams p, uint32_t n, uint32_t window, Consts c) { attn_window_prefill<R, D>(q, k, v, out, p, n, window, c); }
+ATTN_WINDOW_KERNELS(16, 128)
 
 // One block per query row, one thread per 4 output columns.
 extern "C" __global__ void attn_merge(const float4 *part_o, const float2 *part_ms, float4 *out, AttnParams p, Consts c) {

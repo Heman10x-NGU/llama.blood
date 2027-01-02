@@ -5,6 +5,9 @@ namespace bcpp
 /// Prompt tokens per prefill command buffer, the most `mul_mm_pre` takes.
 pub const PREFILL_CHUNK: u32 = 512
 
+/// Epsilon of the norms after attention and feed-forward in Muse Glimmer. The file does not carry it.
+priv const POST_NORM_EPS: f32 = 0.00000001f32
+
 /// Engine state for one model. `max_prefix` is the shared KV capacity P, `max_tail` the
 /// private tail capacity T, `max_agents` the agent count A (PLAN.md 4.3).
 pub struct Graph {
@@ -32,8 +35,14 @@ pub struct Graph {
     priv attn: AttnPipes
     priv tail: AttnTailPipes
     priv mm: MatmulPipes
+    /// Only for Muse Glimmer.
+    priv glimmer: Option<GlimmerPipes>
     priv mm_pre: MatmulPrePipes
     priv inv_freq: Buf
+    /// [n_embd] ones, the weight of a norm that has none.
+    priv ones: Buf
+    /// The frequencies of a layer without rotation: all 0, so that every angle is 0.
+    priv no_freq: Buf
     priv shared_k: Buf
     priv shared_v: Buf
     /// K and V of each parked prefix, as large as `shared_k` and `shared_v`.
@@ -69,13 +78,14 @@ pub struct Graph {
 
 /// The pipelines that depend on the row count.
 @derive(Copy)
-priv struct RowPipes { shape: Shape, ops: OpsPipes, attn: AttnPipes, tail: AttnTailPipes, mm: MatmulPipes }
+priv struct RowPipes { shape: Shape, ops: OpsPipes, attn: AttnPipes, tail: AttnTailPipes, mm: MatmulPipes, glimmer: Option<GlimmerPipes> }
 
 priv fn open_row_pipes(g: Gpu, c: Config, rows: u32) -> RowPipes needs { GpuSys } fails { GpuError } {
+    if c.glimmer && std.os.target() is .MacOs { fail GpuError { message: "Muse Glimmer needs the CUDA build for now: its attention has no Metal kernels" } }
     let s = Shape { rows: rows, heads: c.heads, kv_heads: c.kv_heads, head_dim: c.head_dim, chunk: PREFIX_CHUNK }
     let ops = OpsPipes.open(g, s)?
     if c.split_rope { ops = ops.split_rope() }
-    RowPipes { shape: s, ops: ops, attn: AttnPipes.open(g, s)?, tail: AttnTailPipes.open(g, s)?, mm: MatmulPipes.open(g, s)? }
+    RowPipes { shape: s, ops: ops, attn: AttnPipes.open(g, s)?, tail: AttnTailPipes.open(g, s)?, mm: MatmulPipes.open(g, s)?, glimmer: if c.glimmer { .Some(GlimmerPipes.open(g, s)?) } else { .None } }
 }
 
 /// What `Graph.debug_forward` returns for `tokens` of length `n`.
@@ -123,6 +133,12 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
     }
     let inv_freq = g.buffer(half * 4)?
     inv_freq.write(0, inv)?
+    let no_freq = g.buffer(half * 4)?
+    no_freq.write(0, Vec.filled(half * 4, 0u8))?
+    let ones = g.buffer(c.n_embd.to_u64() * 4)?
+    let one: Vec<u8> = []
+    for _i in 0u32..c.n_embd { one.push_u32_le(1.0f32.to_bits()) }
+    ones.write(0, one)?
 
     let l = c.layers.to_u64()
     let gd = c.kv_heads.to_u64() * c.head_dim.to_u64()
@@ -164,8 +180,11 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
         attn: p.attn,
         tail: p.tail,
         mm: p.mm,
+        glimmer: p.glimmer,
         mm_pre: mm_pre,
         inv_freq: inv_freq,
+        ones: ones,
+        no_freq: no_freq,
         shared_k: g.buffer(shared_bytes)?,
         shared_v: g.buffer(shared_bytes)?,
         parked: [],
@@ -179,7 +198,8 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
         v: g.buffer(nb * gd * 4)?,
         att: g.buffer(nb * hd * 4)?,
         o: g.buffer(nb * e * 4)?,
-        gate: g.buffer(nb * f * 4)?,
+        // The gate of the attention output uses it too.
+        gate: g.buffer(nb * std.num.max(f, hd) * 4)?,
         up: g.buffer(nb * f * 4)?,
         act: g.buffer(nb * f * 4)?,
         logits: g.buffer(r * c.n_vocab.to_u64() * 4)?,
@@ -194,7 +214,7 @@ pub fn Graph.open(g: Gpu, m: Model, max_prefix: u32, max_tail: u32, max_agents: 
         eog: [128001u32, 128008, 128009],
         sizes: [],
     }
-    g.resident([gr.w, gr.inv_freq, gr.shared_k, gr.shared_v, gr.tail_k, gr.tail_v, gr.x, gr.xn, gr.q, gr.qr,
+    g.resident([gr.w, gr.inv_freq, gr.ones, gr.no_freq, gr.shared_k, gr.shared_v, gr.tail_k, gr.tail_v, gr.x, gr.xn, gr.q, gr.qr,
         gr.k, gr.v, gr.att, gr.o, gr.gate, gr.up, gr.act, gr.logits, gr.part_o, gr.part_ms,
         gr.tokens, gr.pos, gr.row_base, gr.tail_len, gr.argmax])?
     gr
@@ -236,6 +256,7 @@ priv fn Graph.enc_ffn(gr: Graph, e: Enc, li: u64, n: u32, pre: bool, next_norm_o
     e.barrier()?
     gr.mat(e, ly.ffn_down, gr.act, gr.o, n, pre)?
     e.barrier()?
+    gr.enc_post_norm(e, ly.ffn_post_norm, n)?
     if next_norm_off != 0 {
         gr.ops.enc_add_rms_norm(e, at(gr.x, 0), at(gr.o, 0), at(gr.w, next_norm_off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
     } else {
@@ -248,7 +269,37 @@ priv fn Graph.mat(gr: Graph, e: Enc, t: TensorRef, x: Buf, y: Buf, n: u32, pre: 
     if pre { gr.mm_pre.enc(e, gr.w, t, at(x, 0), at(y, 0), n)? } else { gr.mm.enc(e, gr.w, t, at(x, 0), at(y, 0), n)? }
 }
 
-/// Qwen3 only: RMS norm of each query and key head in place, before the rotation.
+priv fn Graph.freq(gr: Graph, ly: Layer) -> At { at(if ly.rotated { gr.inv_freq } else { gr.no_freq }, 0) }
+
+/// Token embeddings of `n` rows, with the norm that Muse Glimmer puts after them.
+priv fn Graph.enc_embed(gr: Graph, e: Enc, n: u32) needs { GpuSys } fails { GpuError } {
+    let c = gr.config
+    gr.ops.enc_embed(e, gr.w, gr.token_embd, at(gr.tokens, 0), at(gr.x, 0), n)?
+    e.barrier()?
+    if !c.glimmer { return }
+    gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.ones, 0), at(gr.x, 0), n, c.n_embd, c.norm_eps)?
+    e.barrier()?
+}
+
+/// RMS norm of `gr.o` in place, before it joins the residual, in a model that has the weight `w` for it.
+priv fn Graph.enc_post_norm(gr: Graph, e: Enc, w: TensorRef, n: u32) needs { GpuSys } fails { GpuError } {
+    if w.n_in == 0 { return }
+    gr.ops.enc_rms_norm(e, at(gr.o, 0), at(gr.w, w.off), at(gr.o, 0), n, gr.config.n_embd, POST_NORM_EPS)?
+    e.barrier()?
+}
+
+/// The attention output of `n` rows: the gate of Muse Glimmer on `gr.att`, the projection to `gr.o`, and its norm.
+priv fn Graph.enc_attn_out(gr: Graph, e: Enc, ly: Layer, n: u32, pre: bool) needs { GpuSys } fails { GpuError } {
+    if gr.glimmer is .Some(p) {
+        p.enc_gate(e, at(gr.att, 0), at(gr.gate, 0), n * gr.config.heads * gr.config.head_dim)?
+        e.barrier()?
+    }
+    gr.mat(e, ly.attn_output, gr.att, gr.o, n, pre)?
+    e.barrier()?
+    gr.enc_post_norm(e, ly.attn_post_norm, n)?
+}
+
+/// Qwen3 and Muse Glimmer: RMS norm of each query and key head in place, before the rotation.
 priv fn Graph.enc_qk_norm(gr: Graph, e: Enc, ly: Layer, n: u32) needs { GpuSys } fails { GpuError } {
     if ly.attn_q_norm.n_in == 0 { return }
     let c = gr.config
@@ -268,8 +319,7 @@ priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u
         n_prefix_parts: 0, n_parts: 0, scale: 1.0f32 / std.f32.sqrt(c.head_dim.to_f32()), pos0: pos0,
     }
     if from == 0 {
-        gr.ops.enc_embed(e, gr.w, gr.token_embd, at(gr.tokens, 0), at(gr.x, 0), n)?
-        e.barrier()?
+        gr.enc_embed(e, n)?
     }
     if from < to {
         gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.layers[from].attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
@@ -281,16 +331,20 @@ priv fn Graph.enc_prefill(gr: Graph, e: Enc, n: u32, pos0: u32, from: u64, to: u
         gr.mat(e, ly.attn_q, gr.xn, gr.q, n, true)?
         gr.mat(e, ly.attn_k, gr.xn, gr.k, n, true)?
         gr.mat(e, ly.attn_v, gr.xn, gr.v, n, true)?
+        if ly.attn_gate.n_in != 0 { gr.mat(e, ly.attn_gate, gr.xn, gr.gate, n, true)? }
         e.barrier()?
         gr.enc_qk_norm(e, ly, n)?
-        gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), at(gr.inv_freq, 0), at(gr.pos, 0), n)?
+        gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), gr.freq(ly), at(gr.pos, 0), n)?
         gr.ops.enc_kv_store_unit(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off),
-            at(gr.inv_freq, 0), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_p * c.head_dim, c.head_dim)?
+            gr.freq(ly), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_p * c.head_dim, c.head_dim)?
         e.barrier()?
-        gr.tail.enc_prefill(e, s, a, at(gr.qr, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off), at(gr.att, 0), n)?
+        if gr.glimmer is .Some(p) && ly.window != 0 {
+            p.enc_prefill(e, s, a, at(gr.qr, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off), at(gr.att, 0), n, ly.window)?
+        } else {
+            gr.tail.enc_prefill(e, s, a, at(gr.qr, 0), at(gr.shared_k, kv_off), at(gr.shared_v, kv_off), at(gr.att, 0), n)?
+        }
         e.barrier()?
-        gr.mat(e, ly.attn_output, gr.att, gr.o, n, true)?
-        e.barrier()?
+        gr.enc_attn_out(e, ly, n, true)?
         let next_norm = if li + 1 < to { gr.layers[li + 1].attn_norm.off } else { 0u64 }
         gr.enc_ffn(e, li, n, true, next_norm)?
     }
@@ -444,6 +498,7 @@ pub fn Graph.set_rows(mut gr: Graph, n: u32) fails { GpuError } {
             gr.attn = p.attn
             gr.tail = p.tail
             gr.mm = p.mm
+            gr.glimmer = p.glimmer
             return
         }
     }
@@ -512,8 +567,7 @@ priv fn Graph.enc_decode(gr: Graph, e: Enc, from: u64, to: u64, head: bool) need
         scale: 1.0f32 / std.f32.sqrt(c.head_dim.to_f32()), pos0: 0,
     }
     if from == 0 {
-        gr.ops.enc_embed(e, gr.w, gr.token_embd, at(gr.tokens, 0), at(gr.x, 0), n)?
-        e.barrier()?
+        gr.enc_embed(e, n)?
     }
     if from < to {
         gr.ops.enc_rms_norm(e, at(gr.x, 0), at(gr.w, gr.layers[from].attn_norm.off), at(gr.xn, 0), n, c.n_embd, c.norm_eps)?
@@ -526,19 +580,24 @@ priv fn Graph.enc_decode(gr: Graph, e: Enc, from: u64, to: u64, head: bool) need
         gr.mat(e, ly.attn_q, gr.xn, gr.q, n, false)?
         gr.mat(e, ly.attn_k, gr.xn, gr.k, n, false)?
         gr.mat(e, ly.attn_v, gr.xn, gr.v, n, false)?
+        if ly.attn_gate.n_in != 0 { gr.mat(e, ly.attn_gate, gr.xn, gr.gate, n, false)? }
         e.barrier()?
         gr.enc_qk_norm(e, ly, n)?
-        gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), at(gr.inv_freq, 0), at(gr.pos, 0), n)?
+        gr.ops.enc_rope_q(e, s, at(gr.q, 0), at(gr.qr, 0), gr.freq(ly), at(gr.pos, 0), n)?
         gr.ops.enc_kv_store_unit(e, s, at(gr.k, 0), at(gr.v, 0), at(gr.tail_k, tl), at(gr.tail_v, tl),
-            at(gr.inv_freq, 0), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_t * c.head_dim, c.head_dim)?
+            gr.freq(ly), at(gr.pos, 0), at(gr.row_base, 0), n, gr.cap_t * c.head_dim, c.head_dim)?
         e.barrier()?
-        gr.attn.enc_prefix(e, s, a, at(gr.qr, 0), at(gr.shared_k, sh), at(gr.shared_v, sh), at(gr.part_o, 0), at(gr.part_ms, 0))?
-        gr.tail.enc_tail(e, s, a, at(gr.qr, 0), at(gr.tail_k, tl), at(gr.tail_v, tl), at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.tail_len, 0))?
+        if gr.glimmer is .Some(p) && ly.window != 0 {
+            p.enc_prefix(e, s, a, at(gr.qr, 0), at(gr.shared_k, sh), at(gr.shared_v, sh), at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.tail_len, 0), ly.window)?
+            p.enc_tail(e, s, a, at(gr.qr, 0), at(gr.tail_k, tl), at(gr.tail_v, tl), at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.tail_len, 0), ly.window)?
+        } else {
+            gr.attn.enc_prefix(e, s, a, at(gr.qr, 0), at(gr.shared_k, sh), at(gr.shared_v, sh), at(gr.part_o, 0), at(gr.part_ms, 0))?
+            gr.tail.enc_tail(e, s, a, at(gr.qr, 0), at(gr.tail_k, tl), at(gr.tail_v, tl), at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.tail_len, 0))?
+        }
         e.barrier()?
         gr.attn.enc_merge(e, s, a, at(gr.part_o, 0), at(gr.part_ms, 0), at(gr.att, 0))?
         e.barrier()?
-        gr.mat(e, ly.attn_output, gr.att, gr.o, n, false)?
-        e.barrier()?
+        gr.enc_attn_out(e, ly, n, false)?
         let next_norm = if li + 1 < to {
             gr.layers[li + 1].attn_norm.off
         } else if head {
@@ -555,6 +614,10 @@ priv fn Graph.enc_decode(gr: Graph, e: Enc, from: u64, to: u64, head: bool) need
         }
         gr.mat(e, gr.output, gr.xn, gr.logits, n, false)?
         e.barrier()?
+        if gr.glimmer is .Some(p) {
+            p.enc_cap(e, at(gr.logits, 0), n * c.n_vocab, c.logit_scale, c.logit_cap)?
+            e.barrier()?
+        }
         gr.ops.enc_argmax(e, at(gr.logits, 0), at(gr.argmax, 0), n, c.n_vocab)?
     }
 }

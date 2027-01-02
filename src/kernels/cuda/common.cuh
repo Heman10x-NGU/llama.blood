@@ -24,6 +24,10 @@
 //                        (the parameter block is index 5 and the tail_len buffer is index 6)
 //   attn_prefill_r*_d*   q k v out AttnParams u32 n                                 G, ceil(n/8); D
 //                        (two parameter blocks, index 4 and index 5)
+//   attn_window_prefix_*, attn_window_tail_*, attn_window_prefill_*: as the three above, then u32 window at the end.
+//                        attn_window_prefix takes tail_len at index 6, before the window
+//   sigmoid_mul          x gate out VecParams{count, 1, 0}                          ceil(count/4/256); 256
+//   cap_logits           logits CapParams                                           ceil(count/4/256); 256
 //
 // H is heads, G is KV heads, D is head_dim. A Metal simdgroup is a warp: both have 32 threads.
 #pragma once
@@ -41,6 +45,7 @@ struct AttnParams { uint32_t prefix_len, prefix_cap, tail_cap, agent_stride, n_p
 struct NormParams { uint32_t n_rows, n_embd; float eps; };
 struct RopeParams { uint32_t n_rows, n_heads, head_dim, head_stride; };
 struct VecParams { uint32_t n, n_rows, row_bytes; };
+struct CapParams { uint32_t n; float scale, cap; };
 
 static_assert(sizeof(Consts) == 20 && sizeof(MmParams) == 16 && sizeof(AttnParams) == 32, "parameter layout");
 static_assert(sizeof(NormParams) == 12 && sizeof(RopeParams) == 16 && sizeof(VecParams) == 12, "parameter layout");

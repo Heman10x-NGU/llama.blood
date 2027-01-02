@@ -98,7 +98,7 @@ test "rejects an unknown architecture" {
         let mamba = std.bytes.of_str("mamba")
         assert sp.len == mamba.len()
         for i in 0u64..sp.len { h[sp.offset + i] = mamba[i] }
-        assert parse_error(h, m.file_len).contains("unsupported architecture mamba, want llama or qwen3")
+        assert parse_error(h, m.file_len).contains("unsupported architecture mamba, want llama, qwen3, or muse-glimmer")
     }
 }
 

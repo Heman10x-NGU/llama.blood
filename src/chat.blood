@@ -13,6 +13,8 @@ pub enum ChatStyle {
     Mistral
     /// Inkling 2, which ink_chat.blood writes.
     Inkling
+    /// Muse Glimmer, which glimmer_chat.blood writes.
+    Glimmer
 }
 
 @derive(Copy, Eq)
@@ -30,7 +32,8 @@ pub struct ChatCall {
     pub args: str
 }
 
-/// `thinking` is the reasoning of an assistant message, and `name` the tool that a tool message comes from. Only Inkling 2 reads them.
+/// `thinking` is the reasoning of an assistant message, and `name` the tool that a tool message comes from. Only Inkling 2 reads
+/// the name, and only it and Muse Glimmer the reasoning.
 pub struct ChatMsg {
     pub role: ChatRole
     pub text: str
@@ -40,13 +43,14 @@ pub struct ChatMsg {
 }
 
 /// What `--chat-template` accepts.
-pub const CHAT_TEMPLATE_NAMES: str = "llama3|chatml|gemma|mistral"
+pub const CHAT_TEMPLATE_NAMES: str = "llama3|chatml|gemma|mistral|glimmer"
 
 /// Picks a style from the text of `tokenizer.chat_template`.
 pub fn chat_style(template: str) -> Option<ChatStyle> {
     if template.contains("<|start_header_id|>") { return .Some(ChatStyle.Llama3) }
     if template.contains("<|im_start|>") { return .Some(ChatStyle.ChatMl) }
     if template.contains("<start_of_turn>") { return .Some(ChatStyle.Gemma) }
+    if template.contains("<|start|>assistant to=self<|message|>") { return .Some(ChatStyle.Glimmer) }
     // Other Mistral templates put spaces around [INST] or use [SYSTEM_PROMPT], which gives other tokens.
     if template.contains("\"[INST]\"") && !template.contains("[SYSTEM_PROMPT]") { return .Some(ChatStyle.Mistral) }
     .None
@@ -58,6 +62,7 @@ pub fn chat_style_named(name: str) -> Option<ChatStyle> {
     if name == "chatml" { return .Some(ChatStyle.ChatMl) }
     if name == "gemma" { return .Some(ChatStyle.Gemma) }
     if name == "mistral" { return .Some(ChatStyle.Mistral) }
+    if name == "glimmer" { return .Some(ChatStyle.Glimmer) }
     .None
 }
 
@@ -152,6 +157,10 @@ pub fn chat_encode_tools(tok: Tokenizer, style: ChatStyle, msgs: [ChatMsg], tool
     let b = ChatBuf { ids: [], plain: "" }
     match style {
         .Inkling => return ink_chat_encode(tok, msgs, if tools.len() > 0 { "[${std.text.join(tools.to_vec(), ",")}]" } else { "" }, "")?
+        .Glimmer => {
+            if tools.len() > 0 { fail GpuError { message: "tools are not supported with Muse Glimmer yet" } }
+            return glimmer_chat_encode(tok, msgs, "")?
+        }
         .Llama3 => {
             b.ids.push(tok.bos)
             // The system block is always there, with a fixed date so the same input gives the same tokens.

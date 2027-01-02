@@ -434,6 +434,24 @@ test "a reply of Inkling 2 is split at its marker tokens" {
     assert ink_says(["END"], ["9", "1", "a E", "8"]) == "a E"
 }
 
+/// What a client gets of a reply of Muse Glimmer. `M` is the marker that ends a header, and `E` any other one.
+priv fn glimmer_says(stops: Vec<str>, parts: [str]) -> str {
+    let f = Filter.new(stops.clone(), ToolStyle.Off, [])
+    let r = GlimmerReader.new()
+    let out: str = ""
+    for p in parts { out.push(seen(if p == "M" || p == "E" { r.mark(mut f, p == "M") } else { r.text(mut f, p) })) }
+    out.push(seen(r.mark(mut f, false)))
+    out
+}
+
+test "a reply of Muse Glimmer is split at its headers" {
+    assert glimmer_says([], [" to", "=self", "M", "Let me ", "think.", "E", "E", "assistant", " to=user", "M", "Hello ", "there"]) == "(Let me )(think.)Hello there"
+    // Two messages to the client are one text, and a header that was cut off is not shown.
+    assert glimmer_says([], [" to=commentary", "M", "Wait.", "E", "E", "assistant to=user", "M", "Done."]) == "Wait.\n\nDone."
+    assert glimmer_says([], [" to=self", "M", "a", "E", "E", "assistant to=us"]) == "(a)"
+    assert glimmer_says(["END"], [" to=self", "M", "an END", "E", "E", "assistant to=user", "M", "a E", "ND b"]) == "(an END)a "
+}
+
 test "thinking is a part of its own in both APIs" {
     let evs = [Ev.Think("h"), Ev.Think("m"), Ev.Text("a")]
     let r = Reply.new(Api.Anthropic, true, false, "t", "m", 7, 5)

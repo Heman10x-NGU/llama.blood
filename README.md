@@ -37,7 +37,7 @@ Reads GGUF files and raw Inkling 2 Mini checkpoints · A CLI with no network cod
 **`llama.blood`** is an LLM inference engine written in [Blood `0.0.28`](https://github.com/anomalyco/blood), with its own Metal and CUDA/PTX kernels (zero Python, zero PyTorch). It runs **Llama 3.2, Llama 3.1 8B, Qwen3, and Mistral Nemo 12B** from unmodified GGUFs on Apple Metal and NVIDIA CUDA (up to 16 shared-prefix agents), and **[Inkling 2 Mini](#inkling-2-mini-on-cuda) (26.4B Looped MoE, 128 experts, 163,840 context)** directly from original Hugging Face NVFP4/MXFP8 weights on NVIDIA RTX PRO 6000 Blackwell and H100 (up to **64 concurrent agents**, **`6,722 tok/s`** peak engine, **`3,640 tok/s`** over HTTP on a 32K repo, **`584 tok/s`** single-stream on H100).
 
 - **Two small binaries:** on macOS, the CLI is 1.3 MB (`1,331,718` bytes) with its Metal shaders inside, and the server is 2.0 MB.
-- **Unmodified GGUF files** from Hugging Face: Llama 3.2, Llama 3.1, Qwen3, and [Mistral Nemo](#mistral), with `Q3_K`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `F16`, and `BF16` weights.
+- **Unmodified GGUF files** from Hugging Face: Llama 3.2, Llama 3.1, Qwen3, [Mistral Nemo](#mistral), and, on CUDA, [Muse Glimmer 1.5](#muse-glimmer), with `Q3_K`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `F16`, and `BF16` weights.
 - **A CLI with no network code:** `src/package.blood` leaves out the `.Net` capability, so the Blood compiler rejects network calls in the CLI's Blood code. It does declare `.Process`, for Ctrl-C handling, and the native GPU bridges (Objective-C and C) are outside Blood's capability checker. So `tests/check_seal.sh` also scans the compiled binary: 0 network symbols in `blood_cpp`, and 6 in `llama-blood-server`, which needs them. Those counts are for macOS and Linux. The Windows CLI has four Winsock imports, which come from Blood's runtime and cannot open a connection.
 - **Checked against references:** every kernel is compared with NumPy, and greedy tokens with `llama-server b13707`. See [Verification](#verification).
 
@@ -475,7 +475,20 @@ bash tests/fetch_models_v2.sh mistral   # Mistral Nemo Instruct 2407, 12B, Q4_K_
 
 The loader goes by the file's metadata, not its name. A Mistral file runs when its architecture is `llama`, its tokenizer is Tekken (`tokenizer.ggml.pre` is `tekken`), and its weights are in a supported format. `--chat` and the server also need a template that writes `[INST]` with no space after it and has no `[SYSTEM_PROMPT]` (or pass `--chat-template mistral`). We checked only Mistral Nemo, on Metal (20/20 greedy parity on M1 Max) and CUDA (RTX 4090, 16/20 greedy parity against `llama-server` on the same quantized file because `llama.cpp`'s CUDA kernels round quantized products; 1,279/1,280 tokens match an exact float32 reference).
 
-These stop with an error: files with a SentencePiece tokenizer (such as Mistral 7B), sliding-window attention, mixtures of experts (Mixtral), the `mistral3` architecture, and requests with tools.
+These stop with an error: files with a SentencePiece tokenizer (such as Mistral 7B), sliding-window attention in any model but Muse Glimmer, mixtures of experts (Mixtral), the `mistral3` architecture, and requests with tools.
+
+### Muse Glimmer
+
+```sh
+./blood_cpp generate Muse-Glimmer-1.5-30B-Q3_K_M.gguf --chat --prompt "Name three rivers." -n 400
+./llama-blood-server Muse-Glimmer-1.5-30B-Q3_K_M.gguf --agents 2
+```
+
+The loader knows the model by its architecture, `muse-glimmer`, so fine-tunes of it run too. CUDA only: on a Mac it stops with an error. A `Q3_K_M` file takes 13.7 GB of GPU memory, and each token of context 53 KB more. A 16 GB RTX 5060 Ti had 1.6 GB left with `--agents 2` and the default context of 8,192 tokens.
+
+The model always reasons before it answers. The server sends that part as `reasoning_content`, and `reasoning_effort` (`low`, `medium`, `high`, or `xhigh`, the default) sets how long it is; `--no-think` gives the least. The prompt leaves out the template's line with today's date, so that cached prompts stay valid. Pictures, tools, and the draft model are not supported, and the layers with a sliding window keep the K and V of all tokens.
+
+`tests/check_glimmer.py` checks the whole graph against NumPy on a small made-up model, and `tests/kernel_cases_window.py` the attention kernels.
 
 ### HTTP server
 

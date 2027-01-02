@@ -157,6 +157,22 @@ extern "C" __global__ __launch_bounds__(256) void add(const float4 *a, const flo
     out[i] = make_float4(u.x + v.x, u.y + v.y, u.z + v.z, u.w + v.w);
 }
 
+// x * sigmoid(gate), one thread per 4 values. out may be x.
+extern "C" __global__ __launch_bounds__(256) void sigmoid_mul(const float4 *x, const float4 *gate, float4 *out, VecParams p, Consts) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= p.n / 4) return;
+    const float4 v = x[i], g = gate[i];
+    out[i] = make_float4(v.x / (1.0f + expf(-g.x)), v.y / (1.0f + expf(-g.y)), v.z / (1.0f + expf(-g.z)), v.w / (1.0f + expf(-g.w)));
+}
+// x = cap * tanh(x * scale / cap) in place, or x * scale when cap is 0.
+extern "C" __global__ __launch_bounds__(256) void cap_logits(float4 *x, CapParams p, Consts) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= p.n / 4) return;
+    const float4 v = x[i];
+    const auto f = [&](float a) { return p.cap > 0.0f ? p.cap * tanhf(a * p.scale / p.cap) : a * p.scale; };
+    x[i] = make_float4(f(v.x), f(v.y), f(v.z), f(v.w));
+}
+
 struct Best { float v; uint32_t i; };
 // Ties go to the lower ID.
 static __device__ __forceinline__ void better(Best &b, float v, uint32_t i) {

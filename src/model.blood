@@ -1,4 +1,4 @@
-/// Llama or Qwen3 model: config, the mapped file as one Metal buffer, the GGUF header bytes, and every weight.
+/// Llama, Qwen3, or Muse Glimmer model: config, the mapped file as one Metal buffer, the GGUF header bytes, and every weight.
 namespace bcpp
 
 @derive(Copy)
@@ -19,6 +19,12 @@ pub struct Config {
     pub data_offset: u64
     /// Most tokens the model was trained for, or 0 when the file does not say.
     pub context_length: u32
+    /// Muse Glimmer: a norm after the embedding, a gate on the attention output, norms after attention and feed-forward,
+    /// and the two logit fields below.
+    pub glimmer: bool = false
+    pub logit_scale: f32 = 1.0f32
+    /// Bound of the logits, 0 for none.
+    pub logit_cap: f32 = 0.0f32
 }
 
 /// Fails when `prompt` tokens plus `n` new ones do not fit the model's context. A file without a
@@ -32,7 +38,8 @@ pub fn Config.check_context(c: Config, prompt: u64, n: u32) -> () fails { GpuErr
 }
 
 /// The weights of one transformer block. `off` is an absolute byte offset into the model buffer.
-/// An absent tensor has `n_in == 0`: `attn_q_norm` and `attn_k_norm` exist only in Qwen3.
+/// An absent tensor has `n_in == 0`: `attn_q_norm` and `attn_k_norm` exist only in Qwen3 and Muse Glimmer, and
+/// `attn_gate`, `attn_post_norm`, and `ffn_post_norm` only in Muse Glimmer.
 @derive(Copy)
 pub struct Layer {
     pub attn_norm: TensorRef
@@ -46,6 +53,13 @@ pub struct Layer {
     pub ffn_gate: TensorRef
     pub ffn_up: TensorRef
     pub ffn_down: TensorRef
+    pub attn_gate: TensorRef
+    pub attn_post_norm: TensorRef
+    pub ffn_post_norm: TensorRef
+    /// Tokens that a token sees, itself included, or 0 for all before it.
+    pub window: u32
+    /// Whether Q and K are rotated by their position. The layers of Muse Glimmer that see all tokens leave them as they are.
+    pub rotated: bool
 }
 
 /// `output` is `token_embd` when the file has no `output.weight`. `rope_freqs` is absent (`n_in == 0`)
