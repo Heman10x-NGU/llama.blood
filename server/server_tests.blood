@@ -461,3 +461,24 @@ test "thinking is a part of its own in both APIs" {
     for e in evs { s.event(e) }
     assert text_at(stream_json(s)?[0], ["choices", "0", "delta", "reasoning_content"]) == "h"
 }
+
+test "repeat_last_n uses host default and accepts valid overrides" {
+    let h = Host {
+        tok: bcpp.Tokenizer { rank: Map.new(), vocab: [], special: [], bos: 0, eos: 0, add_bos: false, max_digits: 3, eog: [] },
+        style: bcpp.ChatStyle.Llama3,
+        model: "m",
+        sp: bcpp.SampleParams { temperature: 0.7f32, top_k: 40, top_p: 0.9f32, min_p: 0.05f32, repeat_penalty: 1.0f32, repeat_last_n: 128, seed: 0 },
+        no_think: false,
+        ctx: 512,
+        widest: 16,
+    }
+    let dflt = sampling(h, parse_body(std.bytes.of_str("{}"))?, 1)?
+    assert dflt.repeat_last_n == 128
+    let ov = sampling(h, parse_body(std.bytes.of_str("{\"repeat_last_n\": 0}"))?, 1)?
+    assert ov.repeat_last_n == 0
+    let bad_val = try {
+        let _ = sampling(h, parse_body(std.bytes.of_str("{\"repeat_last_n\": -1}"))?, 1)?
+        false
+    } catch { Refused { status, .. } => status == 400 }
+    assert bad_val
+}
