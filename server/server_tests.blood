@@ -461,3 +461,20 @@ test "thinking is a part of its own in both APIs" {
     for e in evs { s.event(e) }
     assert text_at(stream_json(s)?[0], ["choices", "0", "delta", "reasoning_content"]) == "h"
 }
+
+test "opt_object accepts objects and null, rejects scalars and arrays" {
+    let ok = parse_body(std.bytes.of_str("{\"stream_options\":{\"include_usage\":true},\"thinking\":null}"))?
+    assert opt_object(ok, "stream_options")? is .Some(_)
+    assert opt_object(ok, "thinking")? is .None
+    assert opt_object(ok, "missing")? is .None
+    for raw in ["{\"stream_options\":true}", "{\"chat_template_kwargs\":[]}", "{\"output_config\":\"high\"}"] {
+        let v = parse_body(std.bytes.of_str(raw))?
+        let refused = try {
+            let _ = opt_object(v, "stream_options")?
+            let _ = opt_object(v, "chat_template_kwargs")?
+            let _ = opt_object(v, "output_config")?
+            false
+        } catch { Refused { status, .. } => status == 400 }
+        assert refused
+    }
+}

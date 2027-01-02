@@ -31,9 +31,9 @@ pub fn anthropic_ask(mut h: Host, v: std.json.Value, clock: u64, count: bool) ->
     }
     // As in the API of Anthropic, the model thinks only when the request asks for it.
     let think = false
-    if field(v, "thinking") is .Some(t) { think = need_str(t, "type")? != "disabled" }
+    if opt_object(v, "thinking")? is .Some(t) { think = need_str(t, "type")? != "disabled" }
     let effort: str = "none"
-    if think { effort = effort_of(if field(v, "output_config") is .Some(o) { field(o, "effort") } else { .None })? }
+    if think { effort = effort_of(if opt_object(v, "output_config")? is .Some(o) { field(o, "effort") } else { .None })? }
     let max = opt_count(v, "max_tokens")?
     if max == 0 && !count { fail bad("max_tokens is missing") }
     Ask {
