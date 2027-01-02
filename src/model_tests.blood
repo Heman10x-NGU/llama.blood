@@ -58,6 +58,15 @@ test "1B opens with the right config and weights" {
     }
 }
 
+test "tensor_bounds_ok rejects u64 offset and length overflow" {
+    assert tensor_bounds_ok(1024, 0, 512, 2048)
+    assert !tensor_bounds_ok(1024, 1025, 0, 2048)
+    // data_offset + offset would wrap around u64::MAX to 1023 (< file_len).
+    assert !tensor_bounds_ok(1024, std.u64.MAX, 16, 2048)
+    // start + byte_len would wrap around u64::MAX.
+    assert !tensor_bounds_ok(1024, 0, std.u64.MAX, 2048)
+}
+
 /// The error `check_context` gives, or "none".
 priv fn context_error(c: Config, prompt: u64, n: u32) -> str {
     try { c.check_context(prompt, n)?; "none" } catch { GpuError { message } => message }
