@@ -8,7 +8,12 @@ priv const R_MESSAGES: u32 = 3
 priv const R_COUNT: u32 = 4
 /// OPTIONS on each path, from this id up. Every route needs its own id.
 priv const R_PREFLIGHT: u32 = 5
-priv const PREFLIGHTS: u32 = 4
+priv const PREFLIGHTS: u32 = 5
+
+/// Paths that answer CORS OPTIONS preflight requests.
+pub fn preflight_paths() -> Vec<str> {
+    ["/health", "/v1/models", "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"]
+}
 
 /// Who may talk to the server.
 pub struct Access {
@@ -105,7 +110,7 @@ pub layer Server(state: std.sync.Shared<std.sync.Mutex<Engine>>, access: Access,
         b.add(.Post, "/v1/messages", R_MESSAGES)?
         b.add(.Post, "/v1/messages/count_tokens", R_COUNT)?
         let id = R_PREFLIGHT
-        for p in ["/v1/models", "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"] {
+        for p in preflight_paths() {
             b.add(.Options, p, id)?
             id += 1
         }

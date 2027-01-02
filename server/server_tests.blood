@@ -461,3 +461,9 @@ test "thinking is a part of its own in both APIs" {
     for e in evs { s.event(e) }
     assert text_at(stream_json(s)?[0], ["choices", "0", "delta", "reasoning_content"]) == "h"
 }
+
+test "CORS preflight routes include /health" {
+    let paths = preflight_paths()
+    assert paths.contains("/health")
+    assert paths.len() == 5
+}
