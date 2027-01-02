@@ -110,8 +110,12 @@ pub fn sampling(h: Host, v: std.json.Value, clock: u64) -> bcpp.SampleParams fai
         repeat_penalty: opt_num(v, "repeat_penalty", 1.0f32, 0.01, 100.0)?,
         repeat_last_n: 64,
         seed: seed,
+        presence_penalty: opt_num(v, "presence_penalty", d.presence_penalty, -2.0, 2.0)?,
+        frequency_penalty: opt_num(v, "frequency_penalty", d.frequency_penalty, -2.0, 2.0)?,
     }
-    if h.style == bcpp.ChatStyle.Inkling && sp.repeat_penalty != 1.0f32 { fail bad("this model has no repeat_penalty") }
+    if h.style == bcpp.ChatStyle.Inkling && (sp.repeat_penalty != 1.0f32 || sp.presence_penalty != 0.0f32 || sp.frequency_penalty != 0.0f32) {
+        fail bad("this model has no repetition penalties")
+    }
     sp
 }
 

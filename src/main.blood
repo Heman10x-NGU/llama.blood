@@ -108,7 +108,7 @@ priv fn json_ids(ids: [u32]) -> str {
 }
 
 /// The sampling flags of `generate` and `agents`.
-pub const SAMPLE_USAGE: str = "[--temp T] [--top-k K] [--top-p P] [--min-p P] [--repeat-penalty R] [--repeat-last-n N] [--seed S]"
+pub const SAMPLE_USAGE: str = "[--temp T] [--top-k K] [--top-p P] [--min-p P] [--repeat-penalty R] [--repeat-last-n N] [--presence-penalty P] [--frequency-penalty F] [--seed S]"
 
 /// llama.cpp's default chain (common.h): temperature 0.8, top-k 40, top-p 0.95, min-p 0.05, no penalty.
 pub fn llama_defaults() -> SampleParams {
@@ -149,6 +149,10 @@ pub fn SampleFlags.take(mut f: SampleFlags, flag: str, v: str) -> bool fails { G
         f.p.repeat_penalty = flag_f32(flag, v)?
     } else if flag == "--repeat-last-n" {
         f.p.repeat_last_n = flag_u32(flag, v)?
+    } else if flag == "--presence-penalty" {
+        f.p.presence_penalty = flag_f32(flag, v)?
+    } else if flag == "--frequency-penalty" {
+        f.p.frequency_penalty = flag_f32(flag, v)?
     } else if flag == "--seed" {
         f.p.seed = std.num.parse_u64(v) catch { _ => fail GpuError { message: "--seed wants a whole number, got $v" } }
         f.have_seed = true

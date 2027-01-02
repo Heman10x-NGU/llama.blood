@@ -19,6 +19,10 @@ pub struct SampleParams {
     /// Number of recent tokens the penalty looks at.
     pub repeat_last_n: u32
     pub seed: u64
+    /// Subtracted once from any token that appeared in the recent window. 0 turns it off.
+    pub presence_penalty: f32 = 0.0f32
+    /// Subtracted per occurrence in the recent window. 0 turns it off.
+    pub frequency_penalty: f32 = 0.0f32
 }
 
 pub fn SampleParams.greedy() -> SampleParams {
@@ -26,7 +30,9 @@ pub fn SampleParams.greedy() -> SampleParams {
 }
 
 /// True when the GPU argmax gives the same answer, so the logits need no readback.
-pub fn SampleParams.is_plain_greedy(p: SampleParams) -> bool { p.temperature <= 0.0f32 && p.repeat_penalty == 1.0f32 }
+pub fn SampleParams.is_plain_greedy(p: SampleParams) -> bool {
+    p.temperature <= 0.0f32 && p.repeat_penalty == 1.0f32 && p.presence_penalty == 0.0f32 && p.frequency_penalty == 0.0f32
+}
 
 pub struct Sampler {
     pub params: SampleParams
@@ -162,6 +168,26 @@ pub fn Sampler.dist(s: Sampler, mut logits: Vec<f32>) -> Vec<Cand> fails { GpuEr
             let v = logits[id.to_u64()]
             if banned(v) { continue }
             let w = if v <= 0.0f32 { v * p.repeat_penalty } else { v / p.repeat_penalty }
+            logits[id.to_u64()] = if w > std.f32.MAX { std.f32.MAX } else { w }
+        }
+    }
+    if p.presence_penalty != 0.0f32 || p.frequency_penalty != 0.0f32 {
+        let counts: Map<u32, u32> = Map.new()
+        for i in 0u64..s.recent.len() {
+            let id = s.recent[i]
+            if id.to_u64() >= n { continue }
+            let cur = counts.lookup(id) ?? 0u32
+            counts.insert(id, cur + 1)
+        }
+        let applied: Map<u32, bool> = Map.new()
+        for i in 0u64..s.recent.len() {
+            let id = s.recent[i]
+            if id.to_u64() >= n || applied.contains(id) { continue }
+            applied.insert(id, true)
+            let v = logits[id.to_u64()]
+            if banned(v) { continue }
+            let count = (counts.lookup(id) ?? 0u32).to_f32()
+            let w = v - (count * p.frequency_penalty + p.presence_penalty)
             logits[id.to_u64()] = if w > std.f32.MAX { std.f32.MAX } else { w }
         }
     }
