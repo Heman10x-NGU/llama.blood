@@ -102,13 +102,18 @@ pub fn sampling(h: Host, v: std.json.Value, clock: u64) -> bcpp.SampleParams fai
         // Like llama.cpp, a negative seed means a random one.
         if x.as_u64() is .Some(s) { seed = s } else if x.as_i64() is .None { fail bad("seed must be a whole number") }
     }
+    let repeat_last_n = d.repeat_last_n
+    if field(v, "repeat_last_n") is .Some(x) {
+        let .Some(n) = x.as_u64() else { fail bad("repeat_last_n must be a whole number of 0 or more") }
+        repeat_last_n = std.num.min(n, 4_294_967_295u64).to_u32()
+    }
     let sp = bcpp.SampleParams {
         temperature: opt_num(v, "temperature", d.temperature, 0.0, 100.0)?,
         top_k: top_k,
         top_p: opt_num(v, "top_p", d.top_p, 0.0, 1.0)?,
         min_p: opt_num(v, "min_p", d.min_p, 0.0, 1.0)?,
         repeat_penalty: opt_num(v, "repeat_penalty", 1.0f32, 0.01, 100.0)?,
-        repeat_last_n: 64,
+        repeat_last_n: repeat_last_n,
         seed: seed,
     }
     if h.style == bcpp.ChatStyle.Inkling && sp.repeat_penalty != 1.0f32 { fail bad("this model has no repeat_penalty") }
