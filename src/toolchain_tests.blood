@@ -1,0 +1,50 @@
+namespace bcpp
+
+priv fn parse_workspace_toolchain(text: str) -> str {
+    let key = "toolchain: \""
+    let n = text.len()
+    let kn = key.len()
+    let i: u64 = 0
+    while i + kn < n {
+        let ok = true
+        for j in 0u64..kn {
+            if text.byte(i + j) != key.byte(j) { ok = false; break }
+        }
+        if ok {
+            let start = i + kn
+            let end = start
+            while end < n && text.byte(end) != 34u8 { end = end + 1 }
+            return text[start..end].clone()
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+test "docs and modal scripts match workspace.blood toolchain" {
+    provide { std.sys.Host } {
+        let ws = std.sys.Fs.read_text("workspace.blood")?
+        let v = parse_workspace_toolchain(ws)
+        assert v.len() > 0
+
+        let readme = std.sys.Fs.read_text("README.md")?
+        assert readme.contains("[Blood `${v}`]")
+        assert readme.contains("badge/Blood-${v}-")
+        assert readme.contains("Install Blood ${v},")
+
+        let product = std.sys.Fs.read_text("site/PRODUCT.md")?
+        assert product.contains("written from scratch in Blood ${v}")
+
+        let docs = std.sys.Fs.read_text("site/content/docs.md")?
+        assert docs.contains("Install [Blood ${v}]")
+
+        let download = std.sys.Fs.read_text("site/content/download.md")?
+        assert download.contains("Install [Blood ${v}]")
+
+        let modal_cuda = std.sys.Fs.read_text("bench/modal_cuda.py")?
+        assert modal_cuda.contains("BLOOD = \"${v}\"")
+
+        let modal_ink = std.sys.Fs.read_text("bench/modal_inkling.py")?
+        assert modal_ink.contains("BLOOD = \"${v}\"")
+    }
+}
