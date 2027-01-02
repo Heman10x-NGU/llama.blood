@@ -461,3 +461,9 @@ test "thinking is a part of its own in both APIs" {
     for e in evs { s.event(e) }
     assert text_at(stream_json(s)?[0], ["choices", "0", "delta", "reasoning_content"]) == "h"
 }
+
+test "IPv6 loopback Host header is accepted" {
+    let a = Access { port: 8080, origins: [] }
+    assert refuse(a, .Some("[::1]:8080"), .None, false, .None) is .None
+    assert refuse(a, .Some("[::1]:9090"), .None, false, .None) is .Some(Refused { status: 403, .. })
+}
