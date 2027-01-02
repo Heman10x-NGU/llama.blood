@@ -102,6 +102,46 @@ struct Q4_K {
     }
 };
 
+// 176 bytes per 256 weights: the head of Q4_K, then 32 bytes with the fifth bit of every code, then 128 bytes
+// with the low four bits as in Q4_K. Bit j of high byte i is for weight i of run j.
+struct Q5_K {
+    static __device__ __forceinline__ void decode8(const uint8_t *row, uint32_t k, uint32_t part, float *out) {
+        const uint8_t *b = row + (size_t)(k / 256) * 176, *sc = b + 4;
+        const uint32_t j = k % 256 / 32, shift = 4 * (j & 1);
+        const uint32_t ls = j < 4 ? sc[j] & 63u : (sc[j + 4] & 15u) | ((uint32_t)(sc[j - 4] >> 6) << 4);
+        const uint32_t lm = j < 4 ? sc[j + 4] & 63u : (uint32_t)(sc[j + 4] >> 4) | ((uint32_t)(sc[j] >> 6) << 4);
+        const float d = load_half(b) * (float)ls, m = load_half(b + 2) * (float)lm;
+        const uint8_t *hi = b + 16 + 8 * part, *lo = b + 48 + 32 * (j / 2) + 8 * part;
+        for (uint32_t i = 0; i < 2; i++) {
+            const uint32_t l = load_u32(lo + 4 * i) >> shift, u = load_u32(hi + 4 * i) >> j;
+            codes_u8((l & 0x0F0F0F0Fu) | ((u & 0x01010101u) << 4), out + 4 * i);
+        }
+        for (uint32_t i = 0; i < 8; i++) out[i] = out[i] * d - m;
+    }
+};
+
+// 110 bytes per 256 weights: 32 bytes with the third bit of every code, 64 bytes of low two bits, 12 bytes with 16
+// 6-bit scales (one per 16 weights), then a half scale. A weight is (code - 4) * (scale - 32) * d. Runs of 32 weights
+// share their bytes: bit s of high byte i, and bits 2s and 2s + 1 of low byte i, are for weight i of run s.
+struct Q3_K {
+    // Scale i of the 16: its low four bits are a nibble of sc[i % 8], its high two bits are in sc[8 + i % 4].
+    static __device__ __forceinline__ float scale(const uint8_t *sc, uint32_t i) {
+        const uint32_t v = (sc[i % 8] >> (4 * (i / 8)) & 15u) | (sc[8 + i % 4] >> (2 * (i / 4)) & 3u) << 4;
+        return (float)v - 32.0f;
+    }
+    static __device__ __forceinline__ void decode8(const uint8_t *row, uint32_t k, uint32_t part, float *out) {
+        const uint8_t *b = row + (size_t)(k / 256) * 110;
+        const uint32_t j = k % 256 / 32, h = j / 4, s = j % 4;
+        const uint8_t *hi = b + 8 * part, *lo = b + 32 + 32 * h + 8 * part;
+        const float d = load_half(b + 108) * scale(b + 96, 2 * j + part / 2);
+        for (uint32_t i = 0; i < 2; i++) {
+            const uint32_t l = load_u32(lo + 4 * i) >> (2 * s), u = load_u32(hi + 4 * i) >> j;
+            codes_u8((l & 0x03030303u) | ((u & 0x01010101u) << 2), out + 4 * i);
+        }
+        for (uint32_t i = 0; i < 8; i++) out[i] = (out[i] - 4.0f) * d;
+    }
+};
+
 // 210 bytes per 256 weights: 128 bytes of low four bits, 64 bytes of high two bits, 16 signed scales
 // (one per 16 weights), then a half scale. A weight is (code - 32) * scale * d.
 struct Q6_K {
