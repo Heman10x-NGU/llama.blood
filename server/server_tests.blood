@@ -461,3 +461,12 @@ test "thinking is a part of its own in both APIs" {
     for e in evs { s.event(e) }
     assert text_at(stream_json(s)?[0], ["choices", "0", "delta", "reasoning_content"]) == "h"
 }
+
+test "model_id_from_path parses /v1/models/{id} and model_object_json formats it" {
+    assert model_id_from_path("/v1/models/llama-3") is .Some("llama-3")
+    assert model_id_from_path("/v1/models/") is .None
+    assert model_id_from_path("/v1/models/a/b") is .None
+    assert model_id_from_path("/v1/chat/completions") is .None
+    let j = std.json.Value.parse(model_object_json("llama-3", 42))?
+    assert text_at(j, ["id"]) == "llama-3" && text_at(j, ["object"]) == "model" && text_at(j, ["owned_by"]) == "local"
+}

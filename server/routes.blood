@@ -68,12 +68,26 @@ priv fn ask(mut en: Engine, route: u32, body: [u8]) -> Ask fails { Refused } {
     if route == R_CHAT { openai_ask(mut en.host, v, clock)? } else { anthropic_ask(mut en.host, v, clock, route == R_COUNT)? }
 }
 
+/// Formats a single OpenAI model object.
+pub fn model_object_json(model: str, created: i64) -> str {
+    "{\"id\":${quote(model)},\"object\":\"model\",\"created\":$created,\"owned_by\":\"local\"}"
+}
+
+/// Extracts `<id>` from `/v1/models/<id>` when `<id>` is non-empty and contains no `/`.
+pub fn model_id_from_path(path: str) -> Option<str> {
+    let prefix: str = "/v1/models/"
+    if !path.starts_with(prefix) { return .None }
+    let id = path[prefix.len()..path.len()].clone()
+    if id.is_empty() || id.contains("/") { return .None }
+    .Some(id)
+}
+
 priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, created: i64) -> http.Outcome {
     let origin = req.header("origin")
     let route = meta.route_id
     let reply = match route {
         R_HEALTH => json(200, "{\"status\":\"ok\",\"active\":${en.count(Phase.Running)},\"queued\":${en.count(Phase.Waiting)},\"steps\":${en.steps}}")
-        R_MODELS => json(200, "{\"object\":\"list\",\"data\":[{\"id\":${quote(en.host.model)},\"object\":\"model\",\"created\":$created,\"owned_by\":\"local\"}]}")
+        R_MODELS => json(200, "{\"object\":\"list\",\"data\":[${model_object_json(en.host.model, created)}]}")
         r if r >= R_PREFLIGHT && r < R_PREFLIGHT + PREFLIGHTS => http.Response.no_content().with_header("Access-Control-Allow-Methods", "GET, POST").with_header("Access-Control-Allow-Headers", req.header("access-control-request-headers") ?? "content-type")
         R_CHAT | R_MESSAGES | R_COUNT => try {
             let a = ask(mut en, route, req.body_bytes())?
@@ -88,9 +102,18 @@ priv fn answer(mut en: Engine, meta: http.RequestMeta, req: http.Request, create
             r => refusal(route, r)
         }
         _ => {
-            let status = if meta.match_status == 405 { 405u16 } else { 404u16 }
-            let api = if (std.text.from_utf8_slice(req.path()) ?? "") == "/v1/messages" { Api.Anthropic } else { Api.OpenAi }
-            json(status, error_json(api, status, if status == 405 { "wrong method for this route" } else { "no such route" }))
+            let path = std.text.from_utf8_slice(req.path()) ?? ""
+            if req.method() is .Get && model_id_from_path(path) is .Some(id) {
+                if id == en.host.model {
+                    json(200, model_object_json(en.host.model, created))
+                } else {
+                    json(404, error_json(Api.OpenAi, 404, "model $id not found"))
+                }
+            } else {
+                let status = if meta.match_status == 405 { 405u16 } else { 404u16 }
+                let api = if path == "/v1/messages" { Api.Anthropic } else { Api.OpenAi }
+                json(status, error_json(api, status, if status == 405 { "wrong method for this route" } else { "no such route" }))
+            }
         }
     }
     http.Outcome.Reply(cors(move reply, origin))
