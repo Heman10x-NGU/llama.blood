@@ -126,23 +126,80 @@ template <> struct Weights<Q4_K> {
     }
 };
 
+// Like Q4_K, with the fifth bits of the same 16 weights in h. A block is 176 bytes, so it stays 16-byte aligned too.
+template <> struct Weights<Q5_K> {
+    uint4 q, h;
+    __half2 d[2], m[2];
+    __device__ __forceinline__ void load(const uint8_t *row, uint32_t c, uint32_t t) {
+        const uint8_t *b = row + (size_t)(c / 2) * 176;
+        const uint32_t half = c & 1, j = 2 * (t / 2), run = 4 * half + j;
+        const uint4 s = load_u4(b);
+        h = load_u4(b + 16 + 16 * (t & 1));
+        h = make_uint4(h.x >> run, h.y >> run, h.z >> run, h.w >> run);
+        q = load_u4(b + 48 + 64 * half + 16 * t);
+        const uint32_t ls = half ? (s.w & 0x0F0F0F0Fu) | (s.y >> 2 & 0x30303030u) : s.y & 0x3F3F3F3Fu;
+        const uint32_t lm = half ? (s.w >> 4 & 0x0F0F0F0Fu) | (s.z >> 2 & 0x30303030u) : s.z & 0x3F3F3F3Fu;
+        const float ds = half_bits(s.x & 0xFFFFu), dm = -half_bits(s.x >> 16);
+#pragma unroll
+        for (uint32_t i = 0; i < 2; i++) {
+            d[i] = twice(ds * (float)(ls >> (8 * (j + i)) & 255u));
+            m[i] = twice(dm * (float)(lm >> (8 * (j + i)) & 255u));
+        }
+    }
+    static __device__ __forceinline__ uint32_t at(uint32_t i, uint32_t t) { return Weights<Q4_K>::at(i, t); }
+    static __device__ __forceinline__ uint32_t spread(uint32_t g) { return Weights<Q4_K>::spread(g); }
+    __device__ __forceinline__ void pairs(uint32_t i, uint32_t *a, uint32_t *b) const {
+        const uint32_t w = i / 2 == 0 ? q.x : i / 2 == 1 ? q.y : i / 2 == 2 ? q.z : q.w;
+        const uint32_t u = i / 2 == 0 ? h.x : i / 2 == 1 ? h.y : i / 2 == 2 ? h.z : h.w;
+        const uint32_t v = (w >> (4 * (i & 1)) & 0x0F0F0F0Fu) | (u >> (i & 1) & 0x01010101u) << 4;
+        *a = as_u32(__hfma2(int_pair(v & 0x00FF00FFu, 0.0f), d[i & 1], m[i & 1]));
+        *b = as_u32(__hfma2(int_pair(v >> 8 & 0x00FF00FFu, 0.0f), d[i & 1], m[i & 1]));
+    }
+};
+
+// Two words at a 2-byte aligned address, from three aligned ones. More of the block always follows.
+static __device__ __forceinline__ void load_words(const uint8_t *p, uint32_t *w) {
+    const uint32_t *a = (const uint32_t *)((uintptr_t)p & ~(uintptr_t)3);
+    const uint32_t shift = 8 * ((uint32_t)(uintptr_t)p & 2u), v0 = a[0], v1 = a[1], v2 = a[2];
+    w[0] = __funnelshift_r(v0, v1, shift);
+    w[1] = __funnelshift_r(v1, v2, shift);
+}
+
+// A thread holds inputs 8t to 8t + 7 of each of the 4 runs in its half of the block. They share their bytes.
+template <> struct Weights<Q3_K> {
+    uint32_t lo[2], hi[2];
+    __half2 d[4];
+    __device__ __forceinline__ void load(const uint8_t *row, uint32_t c, uint32_t t) {
+        const uint8_t *b = row + (size_t)(c / 2) * 110;
+        const uint32_t half = c & 1;
+        load_words(b + 8 * t, hi);
+        load_words(b + 32 + 32 * half + 8 * t, lo);
+        hi[0] >>= 4 * half;
+        hi[1] >>= 4 * half;
+        const float ds = load_half(b + 108);
+#pragma unroll
+        for (uint32_t s = 0; s < 4; s++) d[s] = twice(ds * Q3_K::scale(b + 96, 8 * half + 2 * s + t / 2));
+    }
+    static __device__ __forceinline__ uint32_t at(uint32_t i, uint32_t t) { return 32 * (i / 2) + 8 * t + 4 * (i & 1); }
+    static __device__ __forceinline__ uint32_t spread(uint32_t g) { return (g & 1) | (g & 4) << 1; }
+    __device__ __forceinline__ void pairs(uint32_t i, uint32_t *a, uint32_t *b) const {
+        const uint32_t s = i / 2;
+        const uint32_t v = (lo[i & 1] >> (2 * s) & 0x03030303u) | (hi[i & 1] >> s & 0x01010101u) << 2;
+        *a = as_u32(__hmul2(int_pair(v & 0x00FF00FFu, 4.0f), d[s]));
+        *b = as_u32(__hmul2(int_pair(v >> 8 & 0x00FF00FFu, 4.0f), d[s]));
+    }
+};
+
 // A thread holds inputs 8t to 8t + 7 of each of the 4 runs in its half of the block.
 template <> struct Weights<Q6_K> {
     uint32_t lo[2][2], hi[2];
     __half2 d[4];
-    // Two words at a 2-byte aligned address, from three aligned ones. More of the block always follows.
-    static __device__ __forceinline__ void words(const uint8_t *p, uint32_t *w) {
-        const uint32_t *a = (const uint32_t *)((uintptr_t)p & ~(uintptr_t)3);
-        const uint32_t shift = 8 * ((uint32_t)(uintptr_t)p & 2u), v0 = a[0], v1 = a[1], v2 = a[2];
-        w[0] = __funnelshift_r(v0, v1, shift);
-        w[1] = __funnelshift_r(v1, v2, shift);
-    }
     __device__ __forceinline__ void load(const uint8_t *row, uint32_t c, uint32_t t) {
         const uint8_t *b = row + (size_t)(c / 2) * 210;
         const uint32_t half = c & 1;
-        words(b + 64 * half + 8 * t, lo[0]);
-        words(b + 64 * half + 32 + 8 * t, lo[1]);
-        words(b + 128 + 32 * half + 8 * t, hi);
+        load_words(b + 64 * half + 8 * t, lo[0]);
+        load_words(b + 64 * half + 32 + 8 * t, lo[1]);
+        load_words(b + 128 + 32 * half + 8 * t, hi);
         const float ds = load_half(b + 208);
 #pragma unroll
         for (uint32_t s = 0; s < 4; s++) d[s] = twice(ds * (float)((const int8_t *)(b + 192))[8 * half + 2 * s + t / 2]);
