@@ -98,7 +98,7 @@ def warm():
 # Only what a build and the checks need. models/, site/, and old binaries stay here.
 src = base
 for d in ("src", "gate0", "gate1", "server", "tests", "tools"):
-    src = src.add_local_dir(d, f"/src/{d}", copy=True, ignore=["**/__pycache__", "fixtures", "**/kernels_fatbin.h", "**/kernels.fatbin"])
+    src = src.add_local_dir(d, f"/src/{d}", copy=True, ignore=["**/__pycache__", "fixtures", "**/kernels_fatbin.h", "**/kernels.fatbin", "**/kernels_spv.h"])
 for f in ("package.blood", "workspace.blood", "package.lock"):
     src = src.add_local_file(f, f"/src/{f}", copy=True)
 src = src.workdir("/src").run_commands("blood pkg fetch")

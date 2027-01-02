@@ -14,6 +14,7 @@ llama-blood-server
 llama-blood-server.exe
 src/kernels/cuda/kernels.fatbin
 src/kernels/cuda/kernels_fatbin.h
+src/kernels/vulkan/kernels_spv.h
 
 # Large model weights & third-party baseline binaries
 models/
